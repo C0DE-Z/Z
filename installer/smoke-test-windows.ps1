@@ -16,7 +16,7 @@ try {
 
     foreach ($check in @(
         @{ Exe = 'ffmpeg.exe'; Args = '-version'; Timeout = 30 },
-        @{ Exe = 'z.exe'; Args = '--smoke-test'; Timeout = 45 }
+        @{ Exe = 'z.exe'; Args = '--package-smoke-test'; Timeout = 45 }
     )) {
         $exe = Join-Path $package $check.Exe
         $process = New-Object System.Diagnostics.Process
@@ -40,6 +40,7 @@ try {
         }
         Write-Host "$($check.Exe) passed the clean-environment smoke test."
     }
+    Write-Host "The package smoke test initializes the editor without showing it; it does not test OpenGL rendering."
 }
 finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force

@@ -55,14 +55,18 @@ GLWidget::GLWidget(QWidget* parent) : QOpenGLWidget(parent) {
 }
 
 GLWidget::~GLWidget() {
-    makeCurrent();
-    if (videoTexture) glDeleteTextures(1, &videoTexture);
-    if (videoTexture2) glDeleteTextures(1, &videoTexture2);
-    if (baseTexture) glDeleteTextures(1, &baseTexture);
-    if (maskTexture) glDeleteTextures(1, &maskTexture);
-    glDeleteBuffers(static_cast<GLsizei>(uploadPbos.size()), uploadPbos.data());
-    quadVao.destroy();
-    quadVbo.destroy();
+    const bool hasContext = context() && context()->isValid();
+    if (hasContext) makeCurrent();
+    const bool current = hasContext && QOpenGLContext::currentContext() == context();
+    if (current) {
+        if (videoTexture) glDeleteTextures(1, &videoTexture);
+        if (videoTexture2) glDeleteTextures(1, &videoTexture2);
+        if (baseTexture) glDeleteTextures(1, &baseTexture);
+        if (maskTexture) glDeleteTextures(1, &maskTexture);
+        glDeleteBuffers(static_cast<GLsizei>(uploadPbos.size()), uploadPbos.data());
+        quadVao.destroy();
+        quadVbo.destroy();
+    }
     delete passthroughShader;
     delete transparencyGridShader;
     delete maskCompositeShader;
@@ -73,7 +77,7 @@ GLWidget::~GLWidget() {
     delete fboFeedback;
     delete fboMask;
     delete exportFbo;
-    doneCurrent();
+    if (current) doneCurrent();
 }
 
 void GLWidget::initializeGL() {
@@ -620,6 +624,7 @@ void GLWidget::uploadMaskIfNeeded() {
 void GLWidget::paintEvent(QPaintEvent* event) {
     QOpenGLWidget::paintEvent(event);
 
+    if (!isValid()) return;
     if (m_guideOverlay == GuideOverlay::None && (!m_showDetections || detections.empty()) &&
         !m_activeEditMask && !m_maskDrawing) return;
 

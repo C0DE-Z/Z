@@ -123,6 +123,24 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release
 
+      - name: Verify startup without OpenGL
+        if: matrix.platform == 'windows'
+        shell: msys2 {0}
+        run: |
+          exe="$PWD/build/bin/z.exe"
+          cd "$(cygpath -u "$RUNNER_TEMP")"
+          export QT_QPA_PLATFORM=minimal
+          "$exe" --package-smoke-test
+          set +e
+          output=$("$exe" --smoke-test 2>&1)
+          status=$?
+          set -e
+          echo "$output"
+          if [[ $status -ne 1 ]] || [[ "$output" != *"Z requires desktop OpenGL 3.3"* ]]; then
+            echo "Expected a clear OpenGL startup error, got exit code $status."
+            exit 1
+          fi
+
       # --- Packaging Binaries ---
       - name: Package Windows Binary (bundle all DLLs)
         if: matrix.platform == 'windows'
