@@ -20,6 +20,8 @@ Download `Z-VideoEditor-Setup-Windows-x64.exe` from GitHub Releases and run it,
 or extract the entire Windows ZIP before opening `z.exe`. Keep the extracted
 files together: the editor needs its bundled Qt libraries, effects, and FFmpeg.
 Z requires a graphics driver supporting desktop OpenGL 3.3.
+If Z reports that OpenGL is unavailable, update your graphics driver and make
+sure hardware acceleration is enabled (including in remote desktop sessions).
 
 To build the Windows installer locally, install Inno Setup 6 and the MSYS2
 dependencies below (including `mingw-w64-x86_64-qt6-tools`), then run
