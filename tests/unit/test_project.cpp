@@ -17,6 +17,25 @@ void testProjectSaveFailure() {
     std::cout << "[PASS] testProjectSaveFailure\n";
 }
 
+void testDefaultPluginsPreserveEdits() {
+    QTemporaryDir tempDir;
+    assert(tempDir.isValid());
+    auto& pm = PluginManager::instance();
+    pm.createDefaultPlugins(tempDir.path().toStdString());
+
+    QFile plugin(tempDir.filePath("Transitions/cross_dissolve.frag"));
+    bool opened = plugin.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    assert(opened);
+    plugin.write("// customized shader\n");
+    plugin.close();
+
+    pm.createDefaultPlugins(tempDir.path().toStdString());
+    opened = plugin.open(QIODevice::ReadOnly);
+    assert(opened);
+    assert(plugin.readAll() == QByteArray("// customized shader\n"));
+    std::cout << "[PASS] testDefaultPluginsPreserveEdits\n";
+}
+
 void testProjectSerialization() {
     auto& proj = Project::instance();
     proj.clear();
@@ -353,6 +372,7 @@ void testLinkedClipSplitAndPersistence() {
 int main() {
     std::cout << "=== Running Project Serialization and Cut Precision Unit Tests ===\n";
     testProjectSaveFailure();
+    testDefaultPluginsPreserveEdits();
     testProjectSerialization();
     testAudioTrackAndLegacyCompatibility();
     testCutPrecisionMath();

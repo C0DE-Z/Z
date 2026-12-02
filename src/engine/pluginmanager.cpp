@@ -98,6 +98,7 @@ void PluginManager::createDefaultPlugins(const std::string& path) {
             info.dir().mkpath(".");
         }
         QFile fragFile(fullPath);
+        if (fragFile.exists()) return;
         if (fragFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
             QTextStream out(&fragFile);
             out << content;

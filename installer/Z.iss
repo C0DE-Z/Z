@@ -22,18 +22,23 @@ AppUpdatesURL={#MyAppURL}/releases/latest
 DefaultDirName={autopf}\Z Video Editor
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-LicenseFile=..\README.md
 OutputDir=..
 OutputBaseFilename=Z-VideoEditor-Setup-Windows-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dynamic
+WizardSizePercent=120
+DisableWelcomePage=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+WelcomeLabel2=Create, edit, and experiment with video in Z.%n%nSetup will install the editor, shader effects, and the tools needed to import and export video.%n%nClose Z before continuing, then click Next.
+FinishedLabelNoIcons=Z Video Editor is ready to use.%n%nYou can open Z from the Start menu or your desktop.
 
 [Files]
 Source: "..\release_pkg\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

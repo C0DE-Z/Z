@@ -128,64 +128,17 @@ jobs:
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
-          MINGW_BIN="/mingw64/bin"
-          mkdir -p release_pkg
-
-          # Find the exe (search build tree in case path differs)
-          EXE=$(find build -name "z.exe" | head -1)
-          if [[ -z "$EXE" ]]; then
-            echo "ERROR: z.exe not found in build tree!"
-            find build -type f | head -30
-            exit 1
-          fi
-          echo "Found exe: $EXE"
-          cp "$EXE" release_pkg/
-
-          # Copy plugins and docs
-          cp -r plugins release_pkg/ || true
-          cp -r docs release_pkg/ || true
-
-          # --- windeployqt6 for Qt DLLs ---
-          echo "=== Running windeployqt6 ==="
-          WINDEPLOYQT=$(which windeployqt6.exe 2>/dev/null || echo "$MINGW_BIN/windeployqt6.exe")
-          "$WINDEPLOYQT" \
-            --no-translations \
-            --no-system-d3d-compiler \
-            --no-opengl-sw \
-            --dir release_pkg \
-            release_pkg/z.exe && echo "windeployqt6 OK" || echo "windeployqt6 failed (continuing)"
-
-          # --- Use ldd to auto-collect ALL required mingw64 DLLs ---
-          echo "=== Collecting all DLL dependencies via ldd ==="
-          collect_deps() {
-            local bin="$1"
-            ldd "$bin" 2>/dev/null \
-              | grep -i '/mingw64/' \
-              | awk '{print $3}' \
-              | sort -u
-          }
-
-          # Collect deps of exe + any Qt plugin DLLs already in release_pkg
-          {
-            collect_deps "release_pkg/z.exe"
-            find release_pkg -name "*.dll" | while read dll; do
-              collect_deps "$dll"
-            done
-          } | sort -u | while read dep; do
-            if [[ -f "$dep" ]]; then
-              dest="release_pkg/$(basename "$dep")"
-              if [[ ! -f "$dest" ]]; then
-                cp "$dep" release_pkg/ && echo "  + $(basename $dep)"
-              fi
-            fi
-          done
-
-          echo "=== Final contents of release_pkg ==="
-          ls release_pkg/*.dll | wc -l
-          ls release_pkg/
-
-          # --- Zip ---
+          mkdir release_pkg
+          bash installer/package-windows.sh build/bin/z.exe release_pkg
           cd release_pkg && zip -r ../Z-VideoEditor-Windows-x64.zip .
+
+      - name: Verify extracted Windows ZIP without MSYS2 on PATH
+        if: matrix.platform == 'windows'
+        shell: powershell
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'z-zip-package'
+          Expand-Archive Z-VideoEditor-Windows-x64.zip -DestinationPath $package
+          .\installer\smoke-test-windows.ps1 $package
 
       - name: Install Inno Setup
         if: matrix.platform == 'windows'
@@ -201,6 +154,15 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" installer\Z.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify installed Windows package
+        if: matrix.platform == 'windows'
+        shell: powershell
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'z-installed'
+          $setup = (Resolve-Path Z-VideoEditor-Setup-Windows-x64.exe).Path
+          $process = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/NOICONS', "/DIR=`"$package`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
+          .\installer\smoke-test-windows.ps1 $package
 
       - name: Package Linux Binary
         if: matrix.platform == 'linux'
