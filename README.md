@@ -14,6 +14,17 @@ Z is a native, experimental non-linear video editor built for real-time GLSL eff
 
 ## Build from source
 
+### Installing on Windows
+
+Download `Z-VideoEditor-Setup-Windows-x64.exe` from GitHub Releases and run it,
+or extract the entire Windows ZIP before opening `z.exe`. Keep the extracted
+files together: the editor needs its bundled Qt libraries, effects, and FFmpeg.
+Z requires a graphics driver supporting desktop OpenGL 3.3.
+
+To build the Windows installer locally, install Inno Setup 6 and the MSYS2
+dependencies below (including `mingw-w64-x86_64-qt6-tools`), then run
+`build_installer.bat` from the repository root.
+
 ### Requirements
 
 - A C++20 compiler: GCC 13+, Clang 16+, or Visual Studio 2022.

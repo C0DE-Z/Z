@@ -42,49 +42,10 @@ if not exist "%EXE%" (
 echo === Bundling Z Video Editor with all required DLLs ===
 if exist %OUT% rmdir /s /q %OUT%
 mkdir "%OUT%"
-
-copy /Y "%EXE%" "%OUT%\" >nul
-if errorlevel 1 (
-    echo ERROR: failed to copy the application executable.
-    exit /b 1
-)
-
-xcopy /E /I /Y /Q plugins "%OUT%\plugins\" >nul
-xcopy /E /I /Y /Q docs "%OUT%\docs\" >nul
-xcopy /E /I /Y /Q media "%OUT%\media\" >nul
-
-echo Running windeployqt6...
-"%MINGW%\windeployqt6.exe" --no-translations --no-system-d3d-compiler --no-opengl-sw --dir "%OUT%" "%OUT%\z.exe"
-if errorlevel 1 (
-    echo ERROR: Qt deployment failed.
-    exit /b 1
-)
-
-echo Copying FFmpeg DLLs...
-copy /Y "%MINGW%\ffmpeg.exe" "%OUT%\" >nul 2>&1
-for %%f in ("%MINGW%\avcodec*.dll" "%MINGW%\avformat*.dll" "%MINGW%\avutil*.dll" "%MINGW%\swscale*.dll" "%MINGW%\swresample*.dll" "%MINGW%\avdevice*.dll" "%MINGW%\avfilter*.dll") do (
-    copy /Y "%%~f" "%OUT%\" >nul 2>&1
-)
-
-copy /Y "%MINGW%\libportaudio*.dll" "%OUT%\" >nul 2>&1
-copy /Y "%MINGW%\libsqlite3*.dll" "%OUT%\" >nul 2>&1
-
-echo Copying OpenCV YOLO inference DLLs...
-for %%f in ("%MINGW%\libopencv_core*.dll" "%MINGW%\libopencv_dnn*.dll" "%MINGW%\libopencv_imgproc*.dll") do (
-    copy /Y "%%~f" "%OUT%\" >nul 2>&1
-)
-
-copy /Y "%MINGW%\libgcc_s_seh-1.dll" "%OUT%\" >nul 2>&1
-copy /Y "%MINGW%\libstdc++-6.dll" "%OUT%\" >nul 2>&1
-copy /Y "%MINGW%\libwinpthread-1.dll" "%OUT%\" >nul 2>&1
-
-echo Collecting additional native runtime dependencies...
-for /f "tokens=3" %%d in ('ldd "%OUT%\z.exe" ^| findstr /i /c:"/mingw64/"') do (
-    if exist "%%d" copy /Y "%%d" "%OUT%\" >nul 2>&1
-)
+if errorlevel 1 exit /b 1
+"%MSYS%\bash.exe" installer/package-windows.sh "%EXE%" "%OUT%"
+if errorlevel 1 exit /b 1
 
 echo.
 echo === Done! Fresh distributable build is in: %OUT%\ ===
-echo Launching %OUT%\z.exe...
-start "" "%OUT%\z.exe"
 exit /b 0
