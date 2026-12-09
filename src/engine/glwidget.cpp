@@ -772,8 +772,8 @@ void GLWidget::paintEvent(QPaintEvent* event) {
         const QColor color = colorFor(box, static_cast<int>(i));
         const QRectF rect = previewRect(box);
 
-        const bool hasPersonOutline = m_detectionOverlayOptions.showPersonOutline &&
-            box.label == "person" && box.outline.size() >= 3;
+        const bool hasPersonOutline = box.outline.size() >= 3 &&
+            (box.outlineIsSemantic || (m_detectionOverlayOptions.showPersonOutline && box.label == "person"));
         const bool drawBox = !hasPersonOutline || !m_detectionOverlayOptions.replacePersonBoxesWithOutline;
 
         if (drawBox && m_detectionOverlayOptions.fillOpacity > 0) {
@@ -1183,7 +1183,7 @@ void GLWidget::drawDetectionExportOverlay(QPainter& painter, int targetW, int ta
             painter.drawRect(rect);
         }
 
-        if (m_detectionOverlayOptions.showPersonOutline && box.outline.size() >= 3) {
+        if (box.outline.size() >= 3 && (box.outlineIsSemantic || m_detectionOverlayOptions.showPersonOutline)) {
             QPainterPath outline(previewPoint(box.outline.front().x, box.outline.front().y));
             for (size_t point = 1; point < box.outline.size(); ++point) {
                 outline.lineTo(previewPoint(box.outline[point].x, box.outline[point].y));
