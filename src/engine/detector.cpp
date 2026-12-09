@@ -63,7 +63,10 @@ std::string describeYoloLoadFailure(const std::string& modelPath, const std::str
     const std::string fileName = lowerAscii(separator == std::string::npos
         ? modelPath : modelPath.substr(separator + 1));
     std::string message;
-    if (fileName.find("yolo11") != std::string::npos) {
+    if (fileName.find("yolo26") != std::string::npos) {
+        message = "This YOLO26 ONNX export could not be imported by OpenCV DNN. Re-export it without the "
+                  "end-to-end head: run tools\\export_yolo26x_seg.py (uses end2end=False, opset 12).";
+    } else if (fileName.find("yolo11") != std::string::npos) {
         message = "This YOLO11 ONNX export is not supported by this OpenCV DNN importer. "
                   "Use 'Download Recommended YOLOv5x6 Model' instead.";
     } else {
@@ -594,6 +597,54 @@ void Detector::updateTracksLocked(std::vector<DetectionBox>& detections) {
 }
 
 #ifdef Z_HAS_OPENCV_DNN
+namespace {
+// Decodes one instance mask (coefficients x prototypes) inside its letterbox
+// box and returns the outer contour in normalized frame coordinates.
+std::vector<DetectionBox::TrailPoint> segmentationContour(
+    const cv::Mat& protoMatrix, int protoH, int protoW, const float* coefficients,
+    const cv::Rect2f& box, int input, int padX, int padY, float scale, int frameW, int frameH) {
+    const cv::Mat coefRow(1, protoMatrix.rows, CV_32F, const_cast<float*>(coefficients));
+    const cv::Mat flat = coefRow * protoMatrix;
+    cv::Mat logits = flat.reshape(1, protoH);
+
+    const float sx = static_cast<float>(protoW) / input;
+    const float sy = static_cast<float>(protoH) / input;
+    const cv::Rect boxPx(cvFloor(box.x), cvFloor(box.y), cvCeil(box.width), cvCeil(box.height));
+    const cv::Rect clipped = boxPx & cv::Rect(0, 0, input, input);
+    if (clipped.width < 2 || clipped.height < 2) return {};
+    cv::Rect protoRoi(cvFloor(clipped.x * sx), cvFloor(clipped.y * sy),
+        std::max(1, cvCeil(clipped.width * sx)), std::max(1, cvCeil(clipped.height * sy)));
+    protoRoi &= cv::Rect(0, 0, protoW, protoH);
+    if (protoRoi.empty()) return {};
+
+    // Logits > 0 is sigmoid > 0.5; resizing logits keeps edges smooth.
+    cv::Mat roiMask;
+    cv::resize(logits(protoRoi), roiMask, clipped.size(), 0.0, 0.0, cv::INTER_LINEAR);
+    cv::Mat binary = roiMask > 0.0f;
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(binary, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    if (contours.empty()) return {};
+    const auto largest = std::max_element(contours.begin(), contours.end(), [](const auto& a, const auto& b) {
+        return cv::contourArea(a) < cv::contourArea(b);
+    });
+    if (cv::contourArea(*largest) < 4.0) return {};
+    std::vector<cv::Point> simplified;
+    cv::approxPolyDP(*largest, simplified, 1.5, true);
+    if (simplified.size() < 3) simplified = *largest;
+    if (simplified.size() < 3) return {};
+
+    std::vector<DetectionBox::TrailPoint> points;
+    points.reserve(simplified.size());
+    for (const cv::Point& p : simplified) {
+        const float fx = (static_cast<float>(p.x + clipped.x) - padX) / scale;
+        const float fy = (static_cast<float>(p.y + clipped.y) - padY) / scale;
+        points.push_back({std::clamp(fx / frameW, 0.0f, 1.0f), std::clamp(fy / frameH, 0.0f, 1.0f)});
+    }
+    return points;
+}
+} // namespace
+
 std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
     const auto& labels = cocoClassLabels();
     try {
@@ -632,8 +683,17 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
         cv::Mat blob = cv::dnn::blobFromImage(letterboxed, 1.0 / 255.0, cv::Size(), cv::Scalar(), false, false);
         net.setInput(blob);
         cv::Mat out;
+        cv::Mat protos; // [1, nm, ph, pw] mask prototypes of a -seg model
+        const auto runNet = [&]() {
+            std::vector<cv::Mat> outputs;
+            net.forward(outputs, net.getUnconnectedOutLayersNames());
+            for (cv::Mat& output : outputs) {
+                if (output.dims == 4) protos = output;
+                else if (out.empty()) out = output;
+            }
+        };
         try {
-            out = net.forward();
+            runNet();
         } catch (const cv::Exception&) {
             if (!usedOpenCL) throw;
 
@@ -643,7 +703,9 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
             cv::ocl::setUseOpenCL(false);
             net.setPreferableTarget(cv::dnn::DNN_TARGET_CPU);
             net.setInput(blob);
-            out = net.forward();
+            out = cv::Mat();
+            protos = cv::Mat();
+            runNet();
             usedOpenCL = false;
             fellBackToCpu = true;
             m_openClFallbackActive = true;
@@ -651,6 +713,7 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
 
         if (out.type() != CV_32F) { m_status = "YOLO output is not float data"; return {}; }
         if (!out.isContinuous()) out = out.clone();
+        if (!protos.empty() && !protos.isContinuous()) protos = protos.clone();
 
         cv::Mat rows;
         if (out.dims == 3) {
@@ -675,17 +738,44 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
 
         const int attributes = rows.cols;
         if (attributes < 5) { m_status = "YOLO output has no classes"; return {}; }
-        const bool hasObjectness = attributes == static_cast<int>(labels.size()) + 5;
+
+        // Segmentation models (YOLO26-seg / YOLO11-seg) add `nm` mask
+        // coefficients to each candidate and a second prototype output.
+        const int numClasses = static_cast<int>(labels.size());
+        const int maskChannels = protos.empty() ? 0 : protos.size[1];
+        const bool segmentation = maskChannels > 0 && protos.dims == 4;
+        // YOLO26 exports end-to-end by default: x1,y1,x2,y2,score,class,coefs.
+        const bool endToEnd = segmentation && attributes == 6 + maskChannels;
+        const bool hasObjectness = !segmentation && attributes == numClasses + 5;
         const int classOffset = hasObjectness ? 5 : 4;
-        if (attributes <= classOffset) { m_status = "YOLO output has no class scores"; return {}; }
+        if (!endToEnd && attributes <= classOffset) { m_status = "YOLO output has no class scores"; return {}; }
+        if (segmentation && !endToEnd && attributes != 4 + numClasses + maskChannels) {
+            m_status = "YOLO segmentation output does not match the COCO class list";
+            return {};
+        }
+        const int classEnd = segmentation ? attributes - maskChannels : attributes;
 
         std::vector<cv::Rect> rects; std::vector<float> scores; std::vector<int> classIds;
+        std::vector<cv::Rect2f> inputBoxes; // letterbox-space boxes for mask cropping
+        std::vector<int> candidateRows;
         for (int i = 0; i < rows.rows; ++i) {
             const float* d = rows.ptr<float>(i);
+            if (endToEnd) {
+                if (d[4] < m_yoloConfidence) continue;
+                const float bw = (d[2] - d[0]) / scale;
+                const float bh = (d[3] - d[1]) / scale;
+                if (bw <= 1.0f || bh <= 1.0f) continue;
+                rects.emplace_back(static_cast<int>((d[0] - padX) / scale), static_cast<int>((d[1] - padY) / scale),
+                    static_cast<int>(bw), static_cast<int>(bh));
+                scores.push_back(d[4]); classIds.push_back(static_cast<int>(d[5]));
+                inputBoxes.emplace_back(d[0], d[1], d[2] - d[0], d[3] - d[1]);
+                candidateRows.push_back(i);
+                continue;
+            }
             const float objectness = hasObjectness ? d[4] : 1.0f;
             if (objectness < m_yoloConfidence) continue;
             int bestClass = -1; float bestScore = 0.0f;
-            for (int c = classOffset; c < attributes; ++c) {
+            for (int c = classOffset; c < classEnd; ++c) {
                 const float score = d[c];
                 if (score > bestScore) { bestScore = score; bestClass = c - classOffset; }
             }
@@ -698,11 +788,23 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
             if (bw <= 1.0f || bh <= 1.0f) continue;
             rects.emplace_back(static_cast<int>(cx - bw / 2), static_cast<int>(cy - bh / 2), static_cast<int>(bw), static_cast<int>(bh));
             scores.push_back(score); classIds.push_back(bestClass);
+            inputBoxes.emplace_back(d[0] - d[2] / 2, d[1] - d[3] / 2, d[2], d[3]);
+            candidateRows.push_back(i);
         }
         std::vector<int> kept;
-        // NMSBoxes is present in older Ubuntu-packaged OpenCV DNN headers;
-        // NMSBoxesBatched is not. Class IDs still accompany every candidate.
-        cv::dnn::NMSBoxes(rects, scores, m_yoloConfidence, m_yoloNmsThreshold, kept);
+        if (endToEnd) {
+            kept.resize(rects.size());
+            std::iota(kept.begin(), kept.end(), 0);
+        } else {
+            // NMSBoxes is present in older Ubuntu-packaged OpenCV DNN headers;
+            // NMSBoxesBatched is not. Class IDs still accompany every candidate.
+            cv::dnn::NMSBoxes(rects, scores, m_yoloConfidence, m_yoloNmsThreshold, kept);
+        }
+
+        cv::Mat protoMatrix;
+        if (segmentation) {
+            protoMatrix = cv::Mat(maskChannels, protos.size[2] * protos.size[3], CV_32F, protos.ptr<float>());
+        }
         std::vector<DetectionBox> results;
         for (int i : kept) {
             const cv::Rect r = rects[i] & cv::Rect(0, 0, frame.width, frame.height);
@@ -711,7 +813,14 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
             b.w = float(r.width) / frame.width; b.h = float(r.height) / frame.height; b.confidence = scores[i];
             b.label = classIds[i] < static_cast<int>(labels.size()) ? labels[classIds[i]] : "object_" + std::to_string(classIds[i]);
             if (m_classFilterEnabled && !m_allowedClasses.contains(b.label)) continue;
-            if (b.label == "person") b.outline = personOutlineGuide(b);
+            if (segmentation) {
+                const float* d = rows.ptr<float>(candidateRows[i]);
+                b.outline = segmentationContour(protoMatrix, protos.size[2], protos.size[3],
+                    d + (attributes - maskChannels), inputBoxes[i], input, padX, padY, scale,
+                    frame.width, frame.height);
+                b.outlineIsSemantic = !b.outline.empty();
+            }
+            if (b.outline.empty() && b.label == "person") b.outline = personOutlineGuide(b);
             results.push_back(b);
         }
         std::sort(results.begin(), results.end(), [](const DetectionBox& a, const DetectionBox& b) {

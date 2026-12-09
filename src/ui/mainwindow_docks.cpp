@@ -521,7 +521,7 @@ void MainWindow::createDocks() {
     detectionShapeCombo->addItem("Rectangle", static_cast<int>(DetectionShape::Rectangle));
     detectionShapeCombo->addItem("Ellipse", static_cast<int>(DetectionShape::Ellipse));
     detectionShapeCombo->addItem("Outline", static_cast<int>(DetectionShape::Outline));
-    detectionShapeCombo->addItem("Person silhouette guide", static_cast<int>(DetectionShape::PersonOutline));
+    detectionShapeCombo->addItem("Segmentation outline / person guide", static_cast<int>(DetectionShape::PersonOutline));
     detectionShapeCombo->setToolTip("Choose the background-generated shape that limits active effects. Person silhouette uses the box-derived guide when available.");
     addCombo("Mask shape", detectionShapeCombo);
     connect(detectionShapeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
