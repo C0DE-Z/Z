@@ -2,6 +2,7 @@
 #include "core/project.h"
 #include <algorithm>
 #include <limits>
+#include <cmath>
 #include <QTime>
 #include <QDebug>
 #include <QMenu>

@@ -5,6 +5,7 @@
 #include <QPainterPathStroker>
 #include <cmath>
 #include <algorithm>
+#include <cstdlib>
 #ifdef Z_HAS_OPENCV_DNN
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>

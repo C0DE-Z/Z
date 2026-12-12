@@ -90,22 +90,22 @@ jobs:
           brew install qt6 ffmpeg opencv portaudio sqlite3 pkg-config ninja cmake
 
       # --- Windows Setup ---
-      - name: Setup MSYS2 MinGW-64 on Windows
+      - name: Setup MSYS2 UCRT64 on Windows
         if: matrix.platform == 'windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-qt6-base
-            mingw-w64-x86_64-qt6-tools
-            mingw-w64-x86_64-ffmpeg
-            mingw-w64-x86_64-opencv
-            mingw-w64-x86_64-portaudio
-            mingw-w64-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-opencv
+            mingw-w64-ucrt-x86_64-portaudio
+            mingw-w64-ucrt-x86_64-sqlite3
             zip
 
       # --- Build Process (Linux & macOS) ---
