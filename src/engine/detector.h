@@ -24,8 +24,7 @@ struct DetectionBox {
         float y = 0.0f;
     };
     std::vector<TrailPoint> trail;
-    // A box-derived guide for people. It is deliberately marked separately
-    // from a semantic segmentation contour so callers cannot mistake the two.
+    // Instance-segmentation contour from a -seg model; empty for plain boxes.
     std::vector<TrailPoint> outline;
     bool outlineIsSemantic = false;
 };
@@ -36,7 +35,8 @@ enum class DetectionShape {
     Rectangle,
     Ellipse,
     Outline,
-    PersonOutline
+    Segmentation, // model instance contour; falls back to the box
+    EspLine       // box outline plus a tracer line from the frame bottom-centre
 };
 
 // Lightweight CPU region detector (motion / contrast blobs).

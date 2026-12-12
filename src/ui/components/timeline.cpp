@@ -194,6 +194,28 @@ bool Timeline::hitTestClip(const QPoint& pos, int& trackIndex, int& clipIndex, d
     return false;
 }
 
+namespace {
+bool trackLocked(int trackIndex) {
+    const auto& tracks = Project::instance().getTracks();
+    return trackIndex >= 0 && trackIndex < static_cast<int>(tracks.size()) && tracks[trackIndex].locked;
+}
+
+// All keyframe times of a clip's masks, clip-local.
+std::vector<double> maskKeyTimes(const ProjectClip& clip) {
+    std::vector<double> times;
+    for (const auto& mask : clip.masks) {
+        for (const AnimationCurve* curve : { &mask.posXCurve, &mask.posYCurve, &mask.scaleXCurve, &mask.scaleYCurve,
+                 &mask.rotationCurve, &mask.featherCurve, &mask.opacityCurve, &mask.expansionCurve }) {
+            for (const auto& key : curve->getKeyframes()) times.push_back(key.time);
+        }
+        for (const auto& key : mask.pathKeyframes) times.push_back(key.time);
+    }
+    std::sort(times.begin(), times.end());
+    times.erase(std::unique(times.begin(), times.end(), [](double a, double b) { return std::abs(a - b) < 1e-3; }), times.end());
+    return times;
+}
+} // namespace
+
 void Timeline::paintEvent(QPaintEvent* event) {
     Q_UNUSED(event);
 
@@ -226,8 +248,16 @@ void Timeline::paintEvent(QPaintEvent* event) {
             title = (tracks[i].type == TimelineTrackType::Audio ? "A  " : "V  ") + title;
         }
         QString uppercaseTitle = title.toUpper();
+        const bool hidden = i < static_cast<int>(tracks.size()) && tracks[i].hidden;
+        const bool locked = i < static_cast<int>(tracks.size()) && tracks[i].locked;
         painter.setFont(QFont("JetBrains Mono", 9));
+        if (hidden) painter.setPen(QColor("#5E5860"));
         painter.drawText(10, y + 20, uppercaseTitle);
+        if (hidden || locked) {
+            painter.setFont(QFont("JetBrains Mono", 7));
+            painter.setPen(QColor("#918B92"));
+            painter.drawText(10, y + 31, QString(hidden ? "HIDDEN " : "") + (locked ? "LOCKED" : ""));
+        }
     }
 
     painter.fillRect(80, 0, width() - 80, 25, QColor("#111116"));
@@ -332,7 +362,11 @@ void Timeline::paintEvent(QPaintEvent* event) {
             int endX = timeToX(clip.timelineStart + clip.sourceDuration);
             QRect clipRect(startX, y + 3, endX - startX, trackHeight - 14);
             const bool isAudioTrack = tracks[tIdx].type == TimelineTrackType::Audio;
+            painter.setOpacity(tracks[tIdx].hidden ? 0.35 : 1.0);
             painter.fillRect(clipRect, isAudioTrack ? QColor(16, 51, 58, 200) : QColor(61, 18, 38, 220));
+            if (tracks[tIdx].locked) {
+                painter.fillRect(clipRect, QBrush(QColor(255, 255, 255, 18), Qt::BDiagPattern));
+            }
             
             if (static_cast<int>(tIdx) == selectedTrackIndex && cIdx == selectedClipIndex) {
                 painter.setPen(QPen(QColor("#FFB8D2"), 2.0));
@@ -349,6 +383,22 @@ void Timeline::paintEvent(QPaintEvent* event) {
                 painter.setPen(QColor("#FFB8D2"));
                 painter.drawText(clipRect.adjusted(0, 0, -5, 0), Qt::AlignRight | Qt::AlignVCenter, "[FX]");
             }
+
+            // Mask keyframes as small diamonds along the clip's bottom edge.
+            if (!isAudioTrack && !clip.masks.empty()) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor("#E855F4"));
+                for (double keyTime : maskKeyTimes(clip)) {
+                    if (keyTime < 0.0 || keyTime > clip.sourceDuration + 1e-3) continue;
+                    const int kx = timeToX(clip.timelineStart + keyTime);
+                    const int ky = clipRect.bottom();
+                    QPolygon diamond;
+                    diamond << QPoint(kx, ky - 3) << QPoint(kx + 3, ky) << QPoint(kx, ky + 3) << QPoint(kx - 3, ky);
+                    painter.drawPolygon(diamond);
+                }
+                painter.setBrush(Qt::NoBrush);
+            }
+            painter.setOpacity(1.0);
 
             const double clipEnd = clip.timelineStart + clip.sourceDuration;
             const ProjectClip* nextClip = nullptr;
@@ -677,11 +727,12 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
             selectedClipIndex = clipIndex;
             selectedTransTrackIndex = -1;
             selectedTransIndex = -1;
-            draggingClip = true;
+            // Locked tracks can be selected but not dragged.
+            draggingClip = !trackLocked(trackIndex);
             dragTrackIndex = trackIndex;
             dragClipIndex = clipIndex;
             dragClipOffsetTime = xToTime(event->pos().x()) - clipStart;
-            emit clipMoveStarted();
+            if (draggingClip) emit clipMoveStarted();
             emit clipSelected(trackIndex, clipIndex);
             update();
             return;
@@ -769,7 +820,7 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
                 }
             } else if (chosenAction == renameAction) {
                 emit renameClipRequested(trackIndex, clipIndex);
-            } else if (chosenAction == deleteAction) {
+            } else if (chosenAction == deleteAction && !trackLocked(trackIndex)) {
                 emit deleteClipRequested(trackIndex, clipIndex);
             }
         }
@@ -865,6 +916,7 @@ void Timeline::mouseMoveEvent(QMouseEvent* event) {
             }
         }
 
+        if (trackLocked(targetTrackIndex)) targetTrackIndex = dragTrackIndex;
         if (targetTrackIndex != dragTrackIndex) {
             const auto& tracks = Project::instance().getTracks();
             const bool createsSameTypeTrack = targetTrackIndex == static_cast<int>(tracks.size());
@@ -914,7 +966,7 @@ void Timeline::keyPressEvent(QKeyEvent* event) {
             event->accept();
             return;
         }
-        if (selectedTrackIndex >= 0 && selectedClipIndex >= 0) {
+        if (selectedTrackIndex >= 0 && selectedClipIndex >= 0 && !trackLocked(selectedTrackIndex)) {
             int cTrack = selectedTrackIndex;
             int cIdx = selectedClipIndex;
             selectedTrackIndex = -1;
@@ -945,6 +997,10 @@ void Timeline::dropEvent(QDropEvent* event) {
     int trackIndex = (y - 25) / 35; 
     double dropTime = (event->position().toPoint().x() - 80) / pixelsPerSecond; 
     if (dropTime < 0) dropTime = 0;
+    if (trackLocked(trackIndex)) {
+        event->ignore();
+        return;
+    }
 
     if (event->mimeData()->hasUrls()) {
         const QList<QUrl> urls = event->mimeData()->urls();

@@ -8,6 +8,51 @@
 #include <QSaveFile>
 #include <algorithm>
 
+namespace {
+
+std::vector<MaskPoint> pointsFromJson(const QJsonArray& array) {
+    std::vector<MaskPoint> points;
+    points.reserve(static_cast<size_t>(array.size()));
+    for (const QJsonValue& value : array) {
+        const QJsonObject pObj = value.toObject();
+        MaskPoint pt;
+        pt.x = static_cast<float>(pObj.value("x").toDouble(0.5));
+        pt.y = static_cast<float>(pObj.value("y").toDouble(0.5));
+        pt.inHandleX = static_cast<float>(pObj.value("inHandleX").toDouble(0.0));
+        pt.inHandleY = static_cast<float>(pObj.value("inHandleY").toDouble(0.0));
+        pt.outHandleX = static_cast<float>(pObj.value("outHandleX").toDouble(0.0));
+        pt.outHandleY = static_cast<float>(pObj.value("outHandleY").toDouble(0.0));
+        points.push_back(pt);
+    }
+    return points;
+}
+
+QJsonArray pointsToJson(const std::vector<MaskPoint>& points) {
+    QJsonArray array;
+    for (const auto& pt : points) {
+        QJsonObject pObj;
+        pObj["x"] = pt.x;
+        pObj["y"] = pt.y;
+        pObj["inHandleX"] = pt.inHandleX;
+        pObj["inHandleY"] = pt.inHandleY;
+        pObj["outHandleX"] = pt.outHandleX;
+        pObj["outHandleY"] = pt.outHandleY;
+        array.append(pObj);
+    }
+    return array;
+}
+
+} // namespace
+
+void retimeMask(ClipMask& mask, double newStart) {
+    if (newStart <= 0.0) return;
+    for (AnimationCurve* curve : { &mask.posXCurve, &mask.posYCurve, &mask.scaleXCurve, &mask.scaleYCurve,
+             &mask.rotationCurve, &mask.featherCurve, &mask.opacityCurve, &mask.expansionCurve }) {
+        MaskPath::retime(*curve, newStart);
+    }
+    MaskPath::retime(mask.pathKeyframes, mask.points, newStart);
+}
+
 bool Project::load(const std::string& filePath) {
     QFile file(QString::fromStdString(filePath));
     if (!file.open(QIODevice::ReadOnly)) {
@@ -35,6 +80,8 @@ void Project::fromJson(const QJsonObject& root) {
         track.name = trackObj.value("name").toString().toStdString();
         track.type = trackObj.value("type").toString().compare("audio", Qt::CaseInsensitive) == 0
             ? TimelineTrackType::Audio : TimelineTrackType::Video;
+        track.hidden = trackObj.value("hidden").toBool(false);
+        track.locked = trackObj.value("locked").toBool(false);
 
         QJsonArray clipsArray = trackObj.value("clips").toArray();
         for (int j = 0; j < clipsArray.size(); ++j) {
@@ -125,8 +172,14 @@ void Project::fromJson(const QJsonObject& root) {
                 ClipMask mask;
                 mask.id = mObj.value("id").toString().toStdString();
                 mask.name = mObj.value("name").toString("Mask").toStdString();
-                mask.shapeType = static_cast<MaskShapeType>(mObj.value("shapeType").toInt(0));
-                mask.mode = static_cast<MaskMode>(mObj.value("mode").toInt(0));
+                // Unknown values (corrupt or newer files) fall back to safe defaults
+                // instead of producing out-of-range enums.
+                const int shapeValue = mObj.value("shapeType").toInt(0);
+                mask.shapeType = shapeValue >= 0 && shapeValue <= static_cast<int>(MaskShapeType::Bezier)
+                    ? static_cast<MaskShapeType>(shapeValue) : MaskShapeType::Polygon;
+                const int modeValue = mObj.value("mode").toInt(0);
+                mask.mode = modeValue >= 0 && modeValue <= static_cast<int>(MaskMode::Difference)
+                    ? static_cast<MaskMode>(modeValue) : MaskMode::Add;
                 mask.enabled = mObj.value("enabled").toBool(true);
                 mask.inverted = mObj.value("inverted").toBool(false);
                 mask.closed = mObj.value("closed").toBool(true);
@@ -164,17 +217,15 @@ void Project::fromJson(const QJsonObject& root) {
                 deserializeCurve(mask.opacityCurve, mObj.value("opacityCurve").toArray());
                 deserializeCurve(mask.expansionCurve, mObj.value("expansionCurve").toArray());
 
-                QJsonArray ptsArr = mObj.value("points").toArray();
-                for (int pIdx = 0; pIdx < ptsArr.size(); ++pIdx) {
-                    QJsonObject pObj = ptsArr[pIdx].toObject();
-                    MaskPoint pt;
-                    pt.x = static_cast<float>(pObj.value("x").toDouble(0.5));
-                    pt.y = static_cast<float>(pObj.value("y").toDouble(0.5));
-                    pt.inHandleX = static_cast<float>(pObj.value("inHandleX").toDouble(0.0));
-                    pt.inHandleY = static_cast<float>(pObj.value("inHandleY").toDouble(0.0));
-                    pt.outHandleX = static_cast<float>(pObj.value("outHandleX").toDouble(0.0));
-                    pt.outHandleY = static_cast<float>(pObj.value("outHandleY").toDouble(0.0));
-                    mask.points.push_back(pt);
+                mask.points = pointsFromJson(mObj.value("points").toArray());
+                const QJsonArray pathKeysArr = mObj.value("pathKeyframes").toArray();
+                for (const QJsonValue& keyValue : pathKeysArr) {
+                    const QJsonObject keyObj = keyValue.toObject();
+                    std::vector<MaskPoint> keyPoints = pointsFromJson(keyObj.value("points").toArray());
+                    if (keyPoints.empty()) continue;
+                    const int keyMode = std::clamp(keyObj.value("mode").toInt(0), 0, static_cast<int>(InterpolationMode::Bezier));
+                    MaskPath::setKeyframe(mask.pathKeyframes, std::max(0.0, keyObj.value("time").toDouble()),
+                        keyPoints, static_cast<InterpolationMode>(keyMode));
                 }
 
                 QJsonArray effTargetArr = mObj.value("targetEffectIds").toArray();
@@ -390,6 +441,8 @@ QJsonObject Project::toJson() const {
         trackObj["id"] = track.id;
         trackObj["name"] = QString::fromStdString(track.name);
         trackObj["type"] = track.type == TimelineTrackType::Audio ? "audio" : "video";
+        if (track.hidden) trackObj["hidden"] = true;
+        if (track.locked) trackObj["locked"] = true;
 
         QJsonArray clipsArray;
         for (const auto& clip : track.clips) {
@@ -488,18 +541,18 @@ QJsonObject Project::toJson() const {
                 mObj["opacityCurve"] = serializeCurve(mask.opacityCurve);
                 mObj["expansionCurve"] = serializeCurve(mask.expansionCurve);
 
-                QJsonArray ptsArr;
-                for (const auto& pt : mask.points) {
-                    QJsonObject pObj;
-                    pObj["x"] = pt.x;
-                    pObj["y"] = pt.y;
-                    pObj["inHandleX"] = pt.inHandleX;
-                    pObj["inHandleY"] = pt.inHandleY;
-                    pObj["outHandleX"] = pt.outHandleX;
-                    pObj["outHandleY"] = pt.outHandleY;
-                    ptsArr.append(pObj);
+                mObj["points"] = pointsToJson(mask.points);
+                if (!mask.pathKeyframes.empty()) {
+                    QJsonArray pathKeysArr;
+                    for (const auto& key : mask.pathKeyframes) {
+                        QJsonObject keyObj;
+                        keyObj["time"] = key.time;
+                        keyObj["mode"] = static_cast<int>(key.mode);
+                        keyObj["points"] = pointsToJson(key.points);
+                        pathKeysArr.append(keyObj);
+                    }
+                    mObj["pathKeyframes"] = pathKeysArr;
                 }
-                mObj["points"] = ptsArr;
 
                 QJsonArray effTargetArr;
                 for (const auto& eId : mask.targetEffectIds) {
@@ -679,6 +732,9 @@ bool splitLinkedClips(std::vector<TimelineTrack>& tracks, const std::string& cli
             right.timelineStart = cutTime;
             right.effects.clear();
             right.useClipEffects = true;
+            // Mask keys are clip-local; shift them so the right half continues
+            // the animation from the cut instead of restarting it.
+            for (auto& mask : right.masks) retimeMask(mask, leftDuration);
             c.sourceDuration = leftDuration;
             rights.push_back(std::move(right));
         }

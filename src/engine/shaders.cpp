@@ -277,6 +277,19 @@ void main() {
 }
 )";
 
+// Applies clip-level masks ("Mask clip" in the Masks panel) to the layer's
+// alpha. Output stays straight alpha like every other pass.
+const char* clipAlphaMaskShaderSource = R"(#version 330 core
+in vec2 TexCoord;
+out vec4 FragColor;
+uniform sampler2D sourceTexture;
+uniform sampler2D maskTexture;
+void main() {
+    vec4 color = texture(sourceTexture, TexCoord);
+    FragColor = vec4(color.rgb, color.a * texture(maskTexture, TexCoord).r);
+}
+)";
+
 const char* milkdropShaderSource = R"(#version 330 core
 in vec2 TexCoord;
 out vec4 FragColor;

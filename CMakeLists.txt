@@ -39,6 +39,7 @@ endif()
 set(Z_SOURCES
     src/main.cpp
     src/core/keyframe.cpp
+    src/core/maskpath.cpp
     src/core/project.cpp
     src/core/appstate.cpp
     src/core/shortcutmanager.cpp
@@ -70,6 +71,7 @@ set(Z_SOURCES
 set(Z_HEADERS
     src/core/logging.h
     src/core/keyframe.h
+    src/core/maskpath.h
     src/core/project.h
     src/core/appstate.h
     src/core/shortcutmanager.h
@@ -86,6 +88,7 @@ set(Z_HEADERS
     src/engine/audioengine.h
     src/engine/glwidget.h
     src/engine/maskgenerator.h
+    src/engine/compositing.h
     src/engine/shaders.h
     src/ui/mainwindow.h
     src/ui/vector_icons.h

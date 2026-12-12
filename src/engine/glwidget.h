@@ -18,11 +18,13 @@
 #include <unordered_map>
 #include <array>
 #include <memory>
+#include <optional>
 #include "engine/pluginmanager.h"
 #include "engine/videoengine.h"
 #include "engine/detector.h"
 #include "engine/renderbackend.h"
 #include "core/project.h"
+#include "engine/maskgenerator.h"
 
 enum class DetectionOverlayStyle {
     Rectangle,
@@ -54,8 +56,8 @@ struct DetectionOverlayOptions {
     bool showTrails = true;
     bool showLinks = false;
     bool showCenters = false;
-    bool showPersonOutline = true;
-    bool replacePersonBoxesWithOutline = true;
+    bool showEspLines = false;
+    bool replaceBoxesWithOutline = true;
     int lineWidth = 2;
     int labelPointSize = 15;
     int maxDetections = 64;
@@ -118,19 +120,34 @@ public:
     QImage grabRenderedFrame();
     bool renderExportFrame(int targetW, int targetH, std::vector<uint8_t>& outRgbaBuffer);
 
-    // Interactive Mask Editing
+    // Interactive mask editing. The widget keeps its own copy of the edited
+    // mask (refreshed by setClipMasks), so project reloads such as undo can
+    // never leave it pointing at freed memory.
     void setActiveEditMask(const ClipMask* mask);
-    void beginMaskDrawing(MaskShapeType shape);
-    const ClipMask* activeEditMask() const { return m_activeEditMask; }
+    // Polygon: click corners. Bezier (Pen): click for corners, drag for smooth
+    // points. freehand: drag a stroke. Rectangle/Ellipse: drag a box.
+    void beginMaskDrawing(MaskShapeType shape, bool freehand = false);
+    void cancelMaskDrawing();
+    bool isDrawingMask() const { return m_maskDrawing; }
+    const ClipMask* activeEditMask() const { return m_editMask ? &*m_editMask : nullptr; }
+    int selectedMaskVertex() const { return m_selectedPointIndex; }
     void setEditMaskClipTime(double localTime) { m_editMaskClipTime = localTime; update(); }
 
 signals:
-    void maskPointMoved(int pointIndex, float newX, float newY);
-    void maskPointHandleMoved(int pointIndex, bool incoming, float offsetX, float offsetY);
+    // Whole-path edits: vertex/handle moves, insert, delete, corner/smooth.
+    // `curved` asks the owner to store the mask as a Bezier path.
+    void maskPathEdited(const std::vector<MaskPoint>& points, bool closed, bool curved);
     void maskTransformChanged(double posX, double posY, double scaleX, double scaleY, double rotation);
     void maskDrawn(MaskShapeType shape, double posX, double posY, double scaleX, double scaleY);
-    void maskPathDrawn(const std::vector<MaskPoint>& points);
+    void maskPathDrawn(const std::vector<MaskPoint>& points, MaskShapeType shape);
+    // Topology edits are separate so the owner can apply them to every path
+    // keyframe and keep the animation interpolable.
+    void maskVertexInserted(int segment, float t);
+    void maskVertexRemoved(int index);
+    void maskConvertToPathRequested();
     void maskEditStarted();
+    void maskEditHint(const QString& message);
+    void maskFeatherChanged(double feather);
 
 public:
 
@@ -145,9 +162,11 @@ protected:
     void resizeGL(int w, int h) override;
     void paintGL() override;
     void paintEvent(QPaintEvent* event) override;
+    bool event(QEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
@@ -217,15 +236,17 @@ private:
     QOpenGLShaderProgram* transparencyGridShader = nullptr;
     QOpenGLShaderProgram* maskCompositeShader = nullptr;
     QOpenGLShaderProgram* alphaGuardShader = nullptr;
+    QOpenGLShaderProgram* clipAlphaMaskShader = nullptr;
     QOpenGLShaderProgram* exportBlitShader = nullptr;
     void renderPipeline(int w, int h, bool toScreen, bool isExport);
     void uploadMaskPixels(const std::vector<uint8_t>& pixels, int width, int height, bool flipVertical = false);
     void drawDetectionExportOverlay(QPainter& painter, int targetW, int targetH) const;
 
     // Mask editing state
-    const ClipMask* m_activeEditMask = nullptr;
+    std::optional<ClipMask> m_editMask;
     double m_editMaskClipTime = 0.0;
     int m_hoveredPointIndex = -1;
+    int m_selectedPointIndex = -1;
     int m_draggedPointIndex = -1;
     int m_draggedHandlePointIndex = -1;
     bool m_draggingIncomingHandle = false;
@@ -234,19 +255,32 @@ private:
     bool m_draggingMaskScale = false;
     bool m_maskDrawing = false;
     bool m_maskDrawInProgress = false;
+    bool m_maskFreehand = false;
     MaskShapeType m_maskDrawingShape = MaskShapeType::Rectangle;
     QPointF m_maskDrawStart;
     QPointF m_maskDrawCurrent;
     std::vector<MaskPoint> m_maskDrawPath;
+    std::vector<MaskPoint> m_editPoints; // evaluated path being edited
     QPointF m_dragStartPos;
     double m_dragStartPosX = 0.5;
     double m_dragStartPosY = 0.5;
     double m_dragStartScaleX = 1.0;
     double m_dragStartScaleY = 1.0;
     double m_dragStartRotation = 0.0;
+    QPointF m_dragScaleAnchor;      // mask-local corner grabbed by the scale handle
+    bool m_draggingFeather = false;
+    double m_featherDragTop = 0.0;  // view y of the outline top when feather drag began
     void finishMaskPath();
     void renderMaskDirectOverlay(QPainter& painter);
-
+    void renderMaskDrawingPreview(QPainter& painter);
+    void resetMaskDragState();
+    MaskGenerator::Sample editMaskSample() const;
+    QSize maskRasterSize(int targetW, int targetH) const;
+    // Maps mask-local pixels (MaskGenerator::localPath space) to widget pixels.
+    QTransform maskLocalToView(const MaskGenerator::Sample& sample) const;
+    QPointF viewToMaskRaster(const QPointF& viewPoint) const;
+    QPointF vertexToView(const MaskGenerator::Sample& sample, float x, float y) const;
+    bool viewToVertex(const MaskGenerator::Sample& sample, const QPointF& viewPoint, float& x, float& y) const;
 
     std::vector<AppliedEffect> activeEffects;
 

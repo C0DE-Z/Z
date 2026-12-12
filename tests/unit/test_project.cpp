@@ -369,6 +369,109 @@ void testLinkedClipSplitAndPersistence() {
     std::cout << "[PASS] testLinkedClipSplitAndPersistence\n";
 }
 
+void testMaskAndTrackPersistence() {
+    auto& proj = Project::instance();
+    proj.clear();
+    TimelineTrack track;
+    track.id = 1;
+    track.name = "V1";
+    track.hidden = true;
+    track.locked = true;
+    ProjectClip clip;
+    clip.id = "c1";
+    clip.sourceStart = 0.0;
+    clip.sourceDuration = 10.0;
+    clip.timelineStart = 0.0;
+    ClipMask mask;
+    mask.id = "m1";
+    mask.name = "Pen 1";
+    mask.shapeType = MaskShapeType::Bezier;
+    mask.mode = MaskMode::Difference;
+    mask.closed = false;
+    mask.points = MaskPath::ellipsePoints();
+    auto moved = MaskPath::ellipsePoints();
+    for (auto& p : moved) p.y += 0.1f;
+    MaskPath::setKeyframe(mask.pathKeyframes, 1.0, mask.points);
+    MaskPath::setKeyframe(mask.pathKeyframes, 3.0, moved, InterpolationMode::Bezier);
+    mask.featherCurve.insertKeyframe(2.0, 12.0);
+    mask.targetEffectIds = {"fx-1"};
+    clip.masks.push_back(mask);
+    track.clips.push_back(clip);
+    proj.getTracks().push_back(track);
+
+    const QJsonObject json = proj.toJson();
+    proj.clear();
+    proj.fromJson(json);
+    const auto& loadedTrack = proj.getTracks().at(0);
+    assert(loadedTrack.hidden && loadedTrack.locked);
+    const ClipMask& loaded = loadedTrack.clips.at(0).masks.at(0);
+    assert(loaded.shapeType == MaskShapeType::Bezier && loaded.mode == MaskMode::Difference && !loaded.closed);
+    assert(loaded.points.size() == 4 && loaded.pathKeyframes.size() == 2);
+    assert(loaded.pathKeyframes[1].mode == InterpolationMode::Bezier);
+    assert(std::abs(loaded.pathKeyframes[1].points[0].y - moved[0].y) < 1e-6);
+    assert(loaded.featherCurve.getKeyframes().size() == 1);
+
+    // Old projects have no flags or path keys; corrupt enums fall back safely.
+    QJsonObject legacyMask;
+    legacyMask["id"] = "legacy";
+    legacyMask["shapeType"] = 42;
+    legacyMask["mode"] = -3;
+    QJsonObject legacyClip;
+    legacyClip["id"] = "old";
+    legacyClip["masks"] = QJsonArray { legacyMask };
+    QJsonObject legacyTrack;
+    legacyTrack["id"] = 1;
+    legacyTrack["clips"] = QJsonArray { legacyClip };
+    QJsonObject root;
+    root["tracks"] = QJsonArray { legacyTrack };
+    proj.clear();
+    proj.fromJson(root);
+    const auto& legacy = proj.getTracks()[0];
+    assert(!legacy.hidden && !legacy.locked);
+    assert(legacy.clips[0].masks[0].shapeType == MaskShapeType::Polygon);
+    assert(legacy.clips[0].masks[0].mode == MaskMode::Add);
+    assert(legacy.clips[0].masks[0].pathKeyframes.empty());
+    proj.clear();
+    std::cout << "[PASS] testMaskAndTrackPersistence\n";
+}
+
+void testCutRetimesMaskAnimation() {
+    std::vector<TimelineTrack> tracks(1);
+    tracks[0].id = 1;
+    ProjectClip clip;
+    clip.id = "clip";
+    clip.sourceStart = 0.0;
+    clip.sourceDuration = 10.0;
+    clip.timelineStart = 2.0;
+    ClipMask mask;
+    mask.id = "mask";
+    mask.shapeType = MaskShapeType::Polygon;
+    mask.points = MaskPath::rectanglePoints();
+    mask.posXCurve.insertKeyframe(0.0, 0.2);
+    mask.posXCurve.insertKeyframe(10.0, 0.8);
+    auto shifted = MaskPath::rectanglePoints();
+    for (auto& p : shifted) p.x += 0.2f;
+    MaskPath::setKeyframe(mask.pathKeyframes, 0.0, mask.points);
+    MaskPath::setKeyframe(mask.pathKeyframes, 10.0, shifted);
+    clip.masks.push_back(mask);
+    tracks[0].clips.push_back(clip);
+
+    const double timelineSample = 8.0; // clip-local 6.0
+    const double expectedPos = tracks[0].clips[0].masks[0].posXCurve.evaluate(timelineSample - 2.0);
+    const float expectedPathX = tracks[0].clips[0].masks[0].evalPoints(timelineSample - 2.0)[0].x;
+
+    assert(splitLinkedClips(tracks, "clip", 5.0)); // clip-local cut at 3.0
+    const ProjectClip& right = tracks[0].clips[1];
+    assert(right.timelineStart == 5.0);
+    const ClipMask& rightMask = right.masks[0];
+    const double localOnRight = timelineSample - right.timelineStart;
+    assert(std::abs(rightMask.posXCurve.evaluate(localOnRight) - expectedPos) < 1e-9);
+    assert(std::abs(rightMask.evalPoints(localOnRight)[0].x - expectedPathX) < 1e-5);
+    // The left half keeps its original timing.
+    assert(std::abs(tracks[0].clips[0].masks[0].posXCurve.evaluate(1.0) - (0.2 + 0.06)) < 1e-9);
+    std::cout << "[PASS] testCutRetimesMaskAnimation\n";
+}
+
 int main() {
     std::cout << "=== Running Project Serialization and Cut Precision Unit Tests ===\n";
     testProjectSaveFailure();
@@ -378,6 +481,8 @@ int main() {
     testCutPrecisionMath();
     testLinkedClipSplitAndPersistence();
     testAnalogShaderPlugins();
+    testMaskAndTrackPersistence();
+    testCutRetimesMaskAnimation();
     std::cout << "=== All Project Tests Passed ===\n";
     return 0;
 }
