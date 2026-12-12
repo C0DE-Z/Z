@@ -14,8 +14,15 @@ if [[ ! -f "$exe" || ! -d "$out" || -n "$(ls -A "$out")" ]]; then
 fi
 out=$(cd "$out" && pwd)
 
+# The active MSYS2 environment (e.g. /ucrt64), set by the MSYS2 shell.
+prefix="${MINGW_PREFIX:-/ucrt64}"
+if [[ ! -d "$prefix/bin" ]]; then
+    echo "MSYS2 environment not found at $prefix. Run from an MSYS2 UCRT64 shell." >&2
+    exit 1
+fi
+
 cp "$exe" "$out/z.exe"
-cp /mingw64/bin/ffmpeg.exe "$out/"
+cp "$prefix/bin/ffmpeg.exe" "$out/"
 cp -r plugins docs "$out/"
 
 windeployqt6.exe --no-translations --no-system-d3d-compiler --dir "$out" "$out/z.exe"
@@ -33,7 +40,7 @@ while IFS= read -r -d '' binary; do
     while IFS= read -r dep; do
         [[ -z "$dep" ]] && continue
         cp -n "$dep" "$out/"
-    done < <(awk '$3 ~ /^\/mingw64\/bin\// { print $3 }' <<< "$deps")
+    done < <(awk -v bin="$prefix/bin/" 'index($3, bin) == 1 { print $3 }' <<< "$deps")
 done < <(find "$out" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0)
 
 echo "Windows package staged in $out"

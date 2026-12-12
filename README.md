@@ -24,7 +24,7 @@ If Z reports that OpenGL is unavailable, update your graphics driver and make
 sure hardware acceleration is enabled (including in remote desktop sessions).
 
 To build the Windows installer locally, install Inno Setup 6 and the MSYS2
-dependencies below (including `mingw-w64-x86_64-qt6-tools`), then run
+dependencies below (including `mingw-w64-ucrt-x86_64-qt6-tools`), then run
 `build_installer.bat` from the repository root.
 
 ### Requirements
@@ -36,12 +36,12 @@ dependencies below (including `mingw-w64-x86_64-qt6-tools`), then run
 - PortAudio, SQLite 3, and desktop OpenGL 3.3+.
 - Optional: OpenCV with `core`, `dnn`, and `imgproc` for YOLO detection.
 
-### Windows — MSYS2 MinGW64
+### Windows — MSYS2 UCRT64
 
-Run the following from an MSYS2 MinGW64 shell:
+Run the following from an MSYS2 UCRT64 shell (MSYS2 is retiring the MINGW64 environment):
 
 ```powershell
-pacman -S --needed mingw-w64-x86_64-toolchain mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-qt6-base mingw-w64-x86_64-ffmpeg mingw-w64-x86_64-portaudio mingw-w64-x86_64-sqlite3
+pacman -S --needed mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-tools mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-portaudio mingw-w64-ucrt-x86_64-sqlite3
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure

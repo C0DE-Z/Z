@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 
 namespace {
 
@@ -235,7 +236,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     widget.updateFrame(greyFrame());
-    if (!widget.renderExportFrame(kSourceW, kSourceH, *new std::vector<uint8_t>())) {
+    std::vector<uint8_t> probe;
+    if (!widget.renderExportFrame(kSourceW, kSourceH, probe)) {
         std::cout << "[SKIP] Renderer unavailable (OpenGL 3.3 shaders failed)\n";
         return 0;
     }
