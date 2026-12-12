@@ -68,10 +68,10 @@ std::string describeYoloLoadFailure(const std::string& modelPath, const std::str
                   "end-to-end head: run tools\\export_yolo26x_seg.py (uses end2end=False, opset 12).";
     } else if (fileName.find("yolo11") != std::string::npos) {
         message = "This YOLO11 ONNX export is not supported by this OpenCV DNN importer. "
-                  "Use 'Download Recommended YOLOv5x6 Model' instead.";
+                  "Use 'Download Recommended YOLO26x-seg Model' instead.";
     } else {
         message = "OpenCV DNN could not import this ONNX model. Use a static YOLOv5-style COCO ONNX model "
-                  "or 'Download Recommended YOLOv5x6 Model'.";
+                  "or 'Download Recommended YOLO26x-seg Model'.";
     }
     if (!detail.empty()) {
         message += " Details: " + compactErrorDetail(detail);
@@ -85,29 +85,6 @@ int automaticInputSizeForModel(const std::filesystem::path&) {
     // evaluate that graph at 1280 (its Reshape node fails). It is verified at
     // 640px, so this is the automatic compatibility input for all models.
     return 640;
-}
-
-std::vector<DetectionBox::TrailPoint> personOutlineGuide(const DetectionBox& box) {
-    const auto point = [&box](float x, float y) {
-        return DetectionBox::TrailPoint {
-            std::clamp(box.x + box.w * x, 0.0f, 1.0f),
-            std::clamp(box.y + box.h * y, 0.0f, 1.0f)
-        };
-    };
-
-    // A legible human-shaped guide is more useful than another rectangle for
-    // a person detection. It is intentionally not advertised as a real mask:
-    // a bounding-box detector cannot know the subject's exact silhouette.
-    return {
-        point(0.50f, 0.02f), point(0.38f, 0.05f), point(0.31f, 0.15f),
-        point(0.32f, 0.26f), point(0.22f, 0.32f), point(0.16f, 0.47f),
-        point(0.24f, 0.53f), point(0.31f, 0.42f), point(0.34f, 0.62f),
-        point(0.25f, 0.97f), point(0.40f, 0.98f), point(0.50f, 0.72f),
-        point(0.60f, 0.98f), point(0.75f, 0.97f), point(0.66f, 0.62f),
-        point(0.69f, 0.42f), point(0.76f, 0.53f), point(0.84f, 0.47f),
-        point(0.78f, 0.32f), point(0.68f, 0.26f), point(0.69f, 0.15f),
-        point(0.62f, 0.05f)
-    };
 }
 
 bool pointInPolygon(float x, float y, const std::vector<DetectionBox::TrailPoint>& polygon) {
@@ -224,7 +201,7 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
         m_yoloInputSize = m_defaultYoloInputSize;
         m_yoloNet = cv::dnn::readNetFromONNX(modelPath);
         if (m_yoloNet.empty()) {
-            m_status = "OpenCV DNN imported an empty YOLO network. Use 'Download Recommended YOLOv5x6 Model'.";
+            m_status = "OpenCV DNN imported an empty YOLO network. Use 'Download Recommended YOLO26x-seg Model'.";
             if (error) *error = m_status;
             return false;
         }
@@ -820,7 +797,6 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
                     frame.width, frame.height);
                 b.outlineIsSemantic = !b.outline.empty();
             }
-            if (b.outline.empty() && b.label == "person") b.outline = personOutlineGuide(b);
             results.push_back(b);
         }
         std::sort(results.begin(), results.end(), [](const DetectionBox& a, const DetectionBox& b) {
@@ -869,7 +845,8 @@ std::vector<uint8_t> Detector::buildMaskFromBoxes(
         const float centerY = (y0 + y1 - 1) * 0.5f;
         const float radiusX = std::max(0.5f, (x1 - x0) * 0.5f);
         const float radiusY = std::max(0.5f, (y1 - y0) * 0.5f);
-        const bool hasPersonOutline = shape == DetectionShape::PersonOutline && box.outline.size() >= 3;
+        const bool hasPersonOutline = shape == DetectionShape::Segmentation &&
+            box.outlineIsSemantic && box.outline.size() >= 3;
 
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
@@ -904,7 +881,7 @@ std::vector<uint8_t> Detector::buildMaskFromBoxes(
                     const float d = std::min(dx, dy);
                     alpha = std::min(alpha, std::clamp(d / feather, 0.0f, 1.0f));
                 }
-                if (shape == DetectionShape::Outline) {
+                if (shape == DetectionShape::Outline || shape == DetectionShape::EspLine) {
                     const float edgeDistance = std::min(
                         std::min(static_cast<float>(x - x0), static_cast<float>(x1 - 1 - x)),
                         std::min(static_cast<float>(y - y0), static_cast<float>(y1 - 1 - y)));
@@ -915,6 +892,30 @@ std::vector<uint8_t> Detector::buildMaskFromBoxes(
                 }
                 const size_t idx = static_cast<size_t>(y * width + x);
                 mask[idx] = static_cast<uint8_t>(std::max<int>(mask[idx], static_cast<int>(alpha * 255.0f)));
+            }
+        }
+
+        if (shape == DetectionShape::EspLine) {
+            // Tracer from the bottom-centre of the frame (detector y=0) to the
+            // bottom-centre of the box, drawn as a thick line.
+            const DetectionBox::TrailPoint from {0.5f, 0.0f};
+            const DetectionBox::TrailPoint to {
+                std::clamp(box.x + box.w * 0.5f, 0.0f, 1.0f), std::clamp(box.y, 0.0f, 1.0f)};
+            const float halfWidth = std::max(0.5f, outlineWidthPx * 0.5f);
+            const int lx0 = std::clamp(static_cast<int>(std::floor(std::min(from.x, to.x) * width - halfWidth - 1.0f)), 0, width - 1);
+            const int lx1 = std::clamp(static_cast<int>(std::ceil(std::max(from.x, to.x) * width + halfWidth + 1.0f)), 0, width);
+            const int ly0 = std::clamp(static_cast<int>(std::floor(std::min(from.y, to.y) * height - halfWidth - 1.0f)), 0, height - 1);
+            const int ly1 = std::clamp(static_cast<int>(std::ceil(std::max(from.y, to.y) * height + halfWidth + 1.0f)), 0, height);
+            for (int y = ly0; y < ly1; ++y) {
+                for (int x = lx0; x < lx1; ++x) {
+                    const float distance = distanceToSegmentPixels(
+                        static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, from, to, width, height);
+                    if (distance > halfWidth) continue;
+                    const float alpha = feather > 0.0f
+                        ? std::clamp((halfWidth - distance) / feather, 0.0f, 1.0f) : 1.0f;
+                    const size_t idx = static_cast<size_t>(y * width + x);
+                    mask[idx] = static_cast<uint8_t>(std::max<int>(mask[idx], static_cast<int>(alpha * 255.0f)));
+                }
             }
         }
     }

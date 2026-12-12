@@ -3,6 +3,7 @@
 #include "core/project.h"
 #include "utils/logging.h"
 #include "engine/glwidget.h"
+#include "engine/compositing.h"
 #include "ui/preferencesdialog.h"
 #include <QFileDialog>
 #include <QFile>
@@ -369,6 +370,9 @@ void MediaExporter::exportVideo(
             if (wasPlaying) togglePlaybackCallback();
             QMessageBox::critical(parentWindow, "Export Error", QString("Failed to capture GPU frame %1 of %2.").arg(i + 1).arg(totalFrames));
             return;
+        }
+        if (!settings.preserveAlpha) {
+            flattenRgbaOntoBlack(rgbaBuffer.data(), rgbaBuffer.size() / 4);
         }
         renderAndReadbackNs += stageTimer.nsecsElapsed();
 

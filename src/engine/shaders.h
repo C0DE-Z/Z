@@ -9,6 +9,7 @@ extern const char* passthroughShaderSource;
 extern const char* transparencyGridShaderSource;
 extern const char* maskCompositeShaderSource;
 extern const char* alphaGuardShaderSource;
+extern const char* clipAlphaMaskShaderSource;
 extern const char* milkdropShaderSource;
 extern const char* xorShaderSource;
 extern const char* exportVertexShaderSource;

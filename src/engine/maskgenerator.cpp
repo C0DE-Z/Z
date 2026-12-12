@@ -14,6 +14,98 @@
 #endif
 #endif
 
+MaskGenerator::Sample MaskGenerator::sample(const ClipMask& mask, double t) {
+    Sample s;
+    s.posX = mask.evalProp(mask.posXCurve, mask.posX, t);
+    s.posY = mask.evalProp(mask.posYCurve, mask.posY, t);
+    s.scaleX = mask.evalProp(mask.scaleXCurve, mask.scaleX, t);
+    s.scaleY = mask.evalProp(mask.scaleYCurve, mask.scaleY, t);
+    s.rotation = mask.evalProp(mask.rotationCurve, mask.rotation, t);
+    s.feather = std::max(0.0, mask.evalProp(mask.featherCurve, mask.feather, t));
+    s.opacity = std::clamp(mask.evalProp(mask.opacityCurve, mask.opacity, t), 0.0, 1.0);
+    s.expansion = mask.evalProp(mask.expansionCurve, mask.expansion, t);
+    if (mask.hasEditablePath()) s.points = mask.evalPoints(t, &s.topologyHeld);
+    return s;
+}
+
+QTransform MaskGenerator::transformFor(const Sample& s, int width, int height) {
+    QTransform transform;
+    transform.translate(s.posX * width, s.posY * height);
+    transform.rotate(s.rotation);
+    transform.scale(s.scaleX, s.scaleY);
+    return transform;
+}
+
+QPainterPath MaskGenerator::localPath(const ClipMask& mask, const Sample& s, int width, int height) {
+    QPainterPath path;
+    if (mask.shapeType == MaskShapeType::Rectangle) {
+        path.addRect(-0.25 * width, -0.25 * height, 0.5 * width, 0.5 * height);
+        return path;
+    }
+    if (mask.shapeType == MaskShapeType::Ellipse) {
+        path.addEllipse(QPointF(0.0, 0.0), 0.25 * width, 0.25 * height);
+        return path;
+    }
+    const auto& points = s.points;
+    if (points.empty()) return path;
+    const auto toLocal = [width, height](float x, float y) {
+        return QPointF((x - 0.5) * width, (y - 0.5) * height);
+    };
+    const bool curves = mask.shapeType == MaskShapeType::Bezier;
+    const auto segmentTo = [&](const MaskPoint& prev, const MaskPoint& curr) {
+        if (curves && (MaskPath::isSmooth(prev) || MaskPath::isSmooth(curr))) {
+            path.cubicTo(toLocal(prev.x + prev.outHandleX, prev.y + prev.outHandleY),
+                toLocal(curr.x + curr.inHandleX, curr.y + curr.inHandleY),
+                toLocal(curr.x, curr.y));
+        } else {
+            path.lineTo(toLocal(curr.x, curr.y));
+        }
+    };
+    path.moveTo(toLocal(points[0].x, points[0].y));
+    for (size_t i = 1; i < points.size(); ++i) segmentTo(points[i - 1], points[i]);
+    if (mask.closed && points.size() > 2) {
+        segmentTo(points.back(), points.front());
+        path.closeSubpath();
+    }
+    return path;
+}
+
+bool MaskGenerator::coversArea(const ClipMask& mask, const Sample& s) {
+    if (!mask.hasEditablePath()) return true;
+    return mask.closed && s.points.size() >= 3;
+}
+
+QPainterPath MaskGenerator::outlinePath(const ClipMask& mask, const Sample& s, int width, int height, double pixelScale) {
+    if (width <= 0 || height <= 0 || !coversArea(mask, s)) return {};
+    QPainterPath path = transformFor(s, width, height).map(localPath(mask, s, width, height));
+    const double expansionPx = s.expansion * pixelScale;
+    if (std::abs(expansionPx) > 0.01) {
+        QPainterPathStroker stroker;
+        stroker.setWidth(std::abs(expansionPx) * 2.0);
+        stroker.setJoinStyle(Qt::RoundJoin);
+        const QPainterPath border = stroker.createStroke(path);
+        path = expansionPx > 0.0 ? path.united(border) : path.subtracted(border);
+    }
+    return path;
+}
+
+QSize MaskGenerator::rasterSize(int targetWidth, int targetHeight, int sourceWidth, int sourceHeight) {
+    if (targetWidth <= 0 || targetHeight <= 0) return {};
+    if (sourceWidth <= 0 || sourceHeight <= 0) return {targetWidth, targetHeight};
+    const double aspect = static_cast<double>(sourceWidth) / sourceHeight;
+    const int width = std::max(1, static_cast<int>(std::lround(targetHeight * aspect)));
+    return {width, targetHeight};
+}
+
+bool MaskGenerator::appliesTo(const ClipMask& m, const std::string& targetEffectId,
+    bool targetSourceClip, const std::string& targetPluginId) {
+    if (!m.enabled || m.maskSourceClip != targetSourceClip) return false;
+    if (targetSourceClip || targetEffectId.empty() || m.targetEffectIds.empty()) return true;
+    const auto& targets = m.targetEffectIds;
+    return std::find(targets.begin(), targets.end(), targetEffectId) != targets.end() ||
+        (!targetPluginId.empty() && std::find(targets.begin(), targets.end(), targetPluginId) != targets.end());
+}
+
 uint64_t MaskGenerator::signature(
     int width,
     int height,
@@ -21,7 +113,8 @@ uint64_t MaskGenerator::signature(
     double clipLocalTime,
     const std::string& targetEffectId,
     bool targetSourceClip,
-    const std::string& targetPluginId
+    const std::string& targetPluginId,
+    double pixelScale
 ) {
     if (width <= 0 || height <= 0) return 0;
     uint64_t hash = 1469598103934665603ull;
@@ -34,36 +127,35 @@ uint64_t MaskGenerator::signature(
 
     mixValue(width);
     mixValue(height);
+    mixValue(pixelScale);
+    mixValue(targetSourceClip);
+    mix(targetEffectId.data(), targetEffectId.size());
+    mix(targetPluginId.data(), targetPluginId.size());
     for (const auto& m : masks) {
-        if (!m.enabled || m.maskSourceClip != targetSourceClip) continue;
-        const bool targetsEffect = m.targetEffectIds.empty() ||
-            std::find(m.targetEffectIds.begin(), m.targetEffectIds.end(), targetEffectId) != m.targetEffectIds.end() ||
-            (!targetPluginId.empty() &&
-                std::find(m.targetEffectIds.begin(), m.targetEffectIds.end(), targetPluginId) != m.targetEffectIds.end());
-        if (!targetSourceClip && !targetEffectId.empty() && !targetsEffect) {
-            continue;
-        }
+        if (!appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) continue;
         any = true;
+        const Sample s = sample(m, clipLocalTime);
         mixValue(static_cast<int>(m.shapeType));
         mixValue(static_cast<int>(m.mode));
-        mix(targetEffectId.data(), targetEffectId.size());
-        mix(targetPluginId.data(), targetPluginId.size());
         mixValue(m.inverted);
         mixValue(m.closed);
-        mixValue(m.evalProp(m.posXCurve, m.posX, clipLocalTime));
-        mixValue(m.evalProp(m.posYCurve, m.posY, clipLocalTime));
-        mixValue(m.evalProp(m.scaleXCurve, m.scaleX, clipLocalTime));
-        mixValue(m.evalProp(m.scaleYCurve, m.scaleY, clipLocalTime));
-        mixValue(m.evalProp(m.rotationCurve, m.rotation, clipLocalTime));
-        mixValue(m.evalProp(m.featherCurve, m.feather, clipLocalTime));
-        mixValue(m.evalProp(m.opacityCurve, m.opacity, clipLocalTime));
-        mixValue(m.evalProp(m.expansionCurve, m.expansion, clipLocalTime));
-        for (const auto& p : m.points) {
-            mixValue(p.x); mixValue(p.y);
-            mixValue(p.inHandleX); mixValue(p.inHandleY);
-            mixValue(p.outHandleX); mixValue(p.outHandleY);
+        mixValue(s.posX);
+        mixValue(s.posY);
+        mixValue(s.scaleX);
+        mixValue(s.scaleY);
+        mixValue(s.rotation);
+        mixValue(s.feather);
+        mixValue(s.opacity);
+        mixValue(s.expansion);
+        for (const auto& p : s.points) {
+            mixValue(p.x);
+            mixValue(p.y);
+            mixValue(p.inHandleX);
+            mixValue(p.inHandleY);
+            mixValue(p.outHandleX);
+            mixValue(p.outHandleY);
         }
-        mixValue(m.points.size());
+        mixValue(s.points.size());
     }
     return any ? (hash | 1ull) : 0;
 }
@@ -75,167 +167,83 @@ std::vector<uint8_t> MaskGenerator::renderMask(
     double clipLocalTime,
     const std::string& targetEffectId,
     bool targetSourceClip,
-    const std::string& targetPluginId
+    const std::string& targetPluginId,
+    double pixelScale
 ) {
     if (width <= 0 || height <= 0 || masks.empty()) return {};
 
     std::vector<const ClipMask*> activeMasks;
     for (const auto& m : masks) {
-        if (!m.enabled) continue;
-        if (targetSourceClip) {
-            if (!m.maskSourceClip) continue;
-        } else {
-            if (m.maskSourceClip) continue;
-        }
-        if (!targetSourceClip && !targetEffectId.empty()) {
-            const bool targetsEffect = m.targetEffectIds.empty() ||
-                std::find(m.targetEffectIds.begin(), m.targetEffectIds.end(), targetEffectId) != m.targetEffectIds.end() ||
-                (!targetPluginId.empty() &&
-                    std::find(m.targetEffectIds.begin(), m.targetEffectIds.end(), targetPluginId) != m.targetEffectIds.end());
-            if (!targetsEffect) {
-                continue;
-            }
-        }
-        activeMasks.push_back(&m);
+        if (appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) activeMasks.push_back(&m);
     }
-
     if (activeMasks.empty()) return {};
 
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
-    std::vector<uint8_t> composite(pixelCount, 0);
-    bool firstMask = true;
+    // Subtract/Intersect as the first operation act on the whole frame.
+    const MaskMode firstMode = activeMasks.front()->mode;
+    const uint8_t initial = (firstMode == MaskMode::Subtract || firstMode == MaskMode::Intersect) ? 255 : 0;
+    std::vector<uint8_t> composite(pixelCount, initial);
+    std::vector<uint8_t> layerData(pixelCount);
 
     for (const auto* mask : activeMasks) {
-        double px = mask->evalProp(mask->posXCurve, mask->posX, clipLocalTime);
-        double py = mask->evalProp(mask->posYCurve, mask->posY, clipLocalTime);
-        double sx = mask->evalProp(mask->scaleXCurve, mask->scaleX, clipLocalTime);
-        double sy = mask->evalProp(mask->scaleYCurve, mask->scaleY, clipLocalTime);
-        double rot = mask->evalProp(mask->rotationCurve, mask->rotation, clipLocalTime);
-        double feather = std::max(0.0, mask->evalProp(mask->featherCurve, mask->feather, clipLocalTime));
-        double opacity = std::clamp(mask->evalProp(mask->opacityCurve, mask->opacity, clipLocalTime), 0.0, 1.0);
-        double expPx = mask->evalProp(mask->expansionCurve, mask->expansion, clipLocalTime);
+        const Sample s = sample(*mask, clipLocalTime);
+        const QPainterPath path = outlinePath(*mask, s, width, height, pixelScale);
 
         QImage layer(width, height, QImage::Format_Grayscale8);
         layer.fill(0);
-
-        {
+        if (!path.isEmpty()) {
             QPainter painter(&layer);
             painter.setRenderHint(QPainter::Antialiasing, true);
             painter.setPen(Qt::NoPen);
             painter.setBrush(QColor(255, 255, 255));
-
-            float centerX = static_cast<float>(px * width);
-            float centerY = static_cast<float>(py * height);
-
-            QTransform transform;
-            transform.translate(centerX, centerY);
-            transform.rotate(rot);
-            transform.scale(sx, sy);
-            painter.setTransform(transform);
-
-            QPainterPath path;
-
-            if (mask->shapeType == MaskShapeType::Rectangle) {
-                float halfW = 0.25f * width;
-                float halfH = 0.25f * height;
-                path.addRect(-halfW, -halfH, halfW * 2.0f, halfH * 2.0f);
-            } else if (mask->shapeType == MaskShapeType::Ellipse) {
-                float rx = 0.25f * width;
-                float ry = 0.25f * height;
-                path.addEllipse(QPointF(0.0, 0.0), rx, ry);
-            } else if (mask->shapeType == MaskShapeType::Polygon || mask->shapeType == MaskShapeType::Bezier) {
-                if (!mask->points.empty()) {
-                    path.moveTo((mask->points[0].x - 0.5f) * width, (mask->points[0].y - 0.5f) * height);
-                    for (size_t i = 1; i < mask->points.size(); ++i) {
-                        const auto& prev = mask->points[i - 1];
-                        const auto& curr = mask->points[i];
-                        if (mask->shapeType == MaskShapeType::Bezier &&
-                            (prev.outHandleX != 0 || prev.outHandleY != 0 || curr.inHandleX != 0 || curr.inHandleY != 0)) {
-                            QPointF c1((prev.x - 0.5f + prev.outHandleX) * width, (prev.y - 0.5f + prev.outHandleY) * height);
-                            QPointF c2((curr.x - 0.5f + curr.inHandleX) * width, (curr.y - 0.5f + curr.inHandleY) * height);
-                            QPointF end((curr.x - 0.5f) * width, (curr.y - 0.5f) * height);
-                            path.cubicTo(c1, c2, end);
-                        } else {
-                            path.lineTo((curr.x - 0.5f) * width, (curr.y - 0.5f) * height);
-                        }
-                    }
-                    if (mask->closed && mask->points.size() > 2) {
-                        const auto& prev = mask->points.back();
-                        const auto& curr = mask->points.front();
-                        if (mask->shapeType == MaskShapeType::Bezier &&
-                            (prev.outHandleX != 0 || prev.outHandleY != 0 || curr.inHandleX != 0 || curr.inHandleY != 0)) {
-                            QPointF c1((prev.x - 0.5f + prev.outHandleX) * width, (prev.y - 0.5f + prev.outHandleY) * height);
-                            QPointF c2((curr.x - 0.5f + curr.inHandleX) * width, (curr.y - 0.5f + curr.inHandleY) * height);
-                            QPointF end((curr.x - 0.5f) * width, (curr.y - 0.5f) * height);
-                            path.cubicTo(c1, c2, end);
-                        } else {
-                            path.closeSubpath();
-                        }
-                    }
-                }
-            }
-
-            path = transform.map(path);
-            if (std::abs(expPx) > 0.01) {
-                QPainterPathStroker stroker;
-                stroker.setWidth(std::abs(expPx) * 2.0);
-                const QPainterPath border = stroker.createStroke(path);
-                path = expPx > 0.0 ? path.united(border) : path.subtracted(border);
-            }
-            painter.resetTransform();
             painter.drawPath(path);
         }
 
         // QImage scanlines are padded to a 4-byte boundary for odd widths.
         // Copy rows into packed storage before applying full-frame operations;
         // treating constBits() as width*height contiguous bytes corrupts masks.
-        std::vector<uint8_t> layerData(pixelCount);
         for (int y = 0; y < height; ++y) {
             std::copy_n(layer.constScanLine(y), width,
                 layerData.begin() + static_cast<size_t>(y) * static_cast<size_t>(width));
         }
 
-        if (feather > 0.5) {
-            applyFeather(layerData.data(), width, height, static_cast<float>(feather));
+        const double featherPx = s.feather * pixelScale;
+        if (featherPx > 0.5) {
+            applyFeather(layerData.data(), width, height, static_cast<float>(featherPx));
         }
-
         if (mask->inverted) {
             for (auto& value : layerData) value = static_cast<uint8_t>(255 - value);
         }
-
-        if (opacity < 0.999) {
-            const float op = static_cast<float>(opacity);
-            for (auto& value : layerData) {
-                value = static_cast<uint8_t>(value * op);
-            }
+        if (s.opacity < 0.999) {
+            const float op = static_cast<float>(s.opacity);
+            for (auto& value : layerData) value = static_cast<uint8_t>(value * op);
         }
 
-        if (firstMask) {
-            composite = std::move(layerData);
-            firstMask = false;
-            continue;
-        }
-
-        if (mask->mode == MaskMode::Add) {
-            for (size_t i = 0; i < pixelCount; ++i) {
-                const int a = composite[i];
-                const int b = layerData[i];
-                composite[i] = static_cast<uint8_t>(a + b - (a * b + 127) / 255);
-            }
-        } else if (mask->mode == MaskMode::Subtract) {
-            for (size_t i = 0; i < pixelCount; ++i) {
-                composite[i] = static_cast<uint8_t>((composite[i] * (255 - layerData[i]) + 127) / 255);
-            }
-        } else if (mask->mode == MaskMode::Intersect) {
-            for (size_t i = 0; i < pixelCount; ++i) {
-                composite[i] = static_cast<uint8_t>((composite[i] * layerData[i] + 127) / 255);
-            }
-        } else if (mask->mode == MaskMode::Difference) {
-            for (size_t i = 0; i < pixelCount; ++i) {
-                const int a = composite[i];
-                const int b = layerData[i];
-                composite[i] = static_cast<uint8_t>((a * (255 - b) + b * (255 - a) + 127) / 255);
-            }
+        switch (mask->mode) {
+            case MaskMode::Add:
+                for (size_t i = 0; i < pixelCount; ++i) {
+                    const int a = composite[i];
+                    const int b = layerData[i];
+                    composite[i] = static_cast<uint8_t>(a + b - (a * b + 127) / 255);
+                }
+                break;
+            case MaskMode::Subtract:
+                for (size_t i = 0; i < pixelCount; ++i) {
+                    composite[i] = static_cast<uint8_t>((composite[i] * (255 - layerData[i]) + 127) / 255);
+                }
+                break;
+            case MaskMode::Intersect:
+                for (size_t i = 0; i < pixelCount; ++i) {
+                    composite[i] = static_cast<uint8_t>((composite[i] * layerData[i] + 127) / 255);
+                }
+                break;
+            case MaskMode::Difference:
+                for (size_t i = 0; i < pixelCount; ++i) {
+                    const int a = composite[i];
+                    const int b = layerData[i];
+                    composite[i] = static_cast<uint8_t>((a * (255 - b) + b * (255 - a) + 127) / 255);
+                }
+                break;
         }
     }
 
@@ -247,21 +255,9 @@ ClipMask MaskGenerator::createRectangleMask(const std::string& id, const std::st
     m.id = id;
     m.name = name;
     m.shapeType = MaskShapeType::Rectangle;
-    m.posX = 0.5;
-    m.posY = 0.5;
-    m.scaleX = 1.0;
-    m.scaleY = 1.0;
     m.feather = 6.0;
-    m.opacity = 1.0;
     m.closed = true;
-
-    // 4 corners normalized
-    m.points = {
-        { 0.25f, 0.25f, 0, 0, 0, 0 },
-        { 0.75f, 0.25f, 0, 0, 0, 0 },
-        { 0.75f, 0.75f, 0, 0, 0, 0 },
-        { 0.25f, 0.75f, 0, 0, 0, 0 }
-    };
+    m.points = MaskPath::rectanglePoints();
     return m;
 }
 
@@ -270,12 +266,7 @@ ClipMask MaskGenerator::createEllipseMask(const std::string& id, const std::stri
     m.id = id;
     m.name = name;
     m.shapeType = MaskShapeType::Ellipse;
-    m.posX = 0.5;
-    m.posY = 0.5;
-    m.scaleX = 1.0;
-    m.scaleY = 1.0;
     m.feather = 8.0;
-    m.opacity = 1.0;
     m.closed = true;
     return m;
 }
@@ -285,15 +276,24 @@ ClipMask MaskGenerator::createPolygonMask(const std::string& id, const std::vect
     m.id = id;
     m.name = name;
     m.shapeType = MaskShapeType::Polygon;
-    m.posX = 0.5;
-    m.posY = 0.5;
-    m.scaleX = 1.0;
-    m.scaleY = 1.0;
     m.feather = 4.0;
-    m.opacity = 1.0;
     m.points = points;
     m.closed = true;
     return m;
+}
+
+void MaskGenerator::convertToPath(ClipMask& mask) {
+    if (mask.shapeType == MaskShapeType::Rectangle) {
+        mask.points = MaskPath::rectanglePoints();
+        mask.shapeType = MaskShapeType::Polygon;
+    } else if (mask.shapeType == MaskShapeType::Ellipse) {
+        mask.points = MaskPath::ellipsePoints();
+        mask.shapeType = MaskShapeType::Bezier;
+    } else {
+        return;
+    }
+    mask.closed = true;
+    mask.pathKeyframes.clear();
 }
 
 std::vector<MaskPoint> MaskGenerator::traceObjectOutline(

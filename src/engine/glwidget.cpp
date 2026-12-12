@@ -71,6 +71,7 @@ GLWidget::~GLWidget() {
     delete transparencyGridShader;
     delete maskCompositeShader;
     delete alphaGuardShader;
+    delete clipAlphaMaskShader;
     delete exportBlitShader;
     delete fboPing;
     delete fboPong;
@@ -93,6 +94,7 @@ void GLWidget::initializeGL() {
     transparencyGridShader = nullptr;
     maskCompositeShader = nullptr;
     alphaGuardShader = nullptr;
+    clipAlphaMaskShader = nullptr;
     exportBlitShader = nullptr;
     uniformLocations.clear();
     for (auto& plugin : PluginManager::instance().getPlugins()) {
@@ -193,6 +195,13 @@ void GLWidget::initShaders() {
     alphaGuardShader->addShaderFromSourceCode(QOpenGLShader::Fragment, alphaGuardShaderSource);
     if (!alphaGuardShader->link()) {
         qWarning() << "Failed to link alpha guard shader:" << alphaGuardShader->log();
+    }
+
+    clipAlphaMaskShader = new QOpenGLShaderProgram(this);
+    clipAlphaMaskShader->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
+    clipAlphaMaskShader->addShaderFromSourceCode(QOpenGLShader::Fragment, clipAlphaMaskShaderSource);
+    if (!clipAlphaMaskShader->link()) {
+        qWarning() << "Failed to link clip alpha mask shader:" << clipAlphaMaskShader->log();
     }
 
     exportBlitShader = new QOpenGLShaderProgram(this);
@@ -567,6 +576,18 @@ void GLWidget::setMaskData(int width, int height, std::vector<uint8_t>&& maskR) 
 void GLWidget::setClipMasks(const std::vector<ClipMask>& masks, double clipLocalTime) {
     m_clipMasks = masks;
     m_clipMaskLocalTime = clipLocalTime;
+    // Keep the edited copy in sync with the project. A mask from another clip
+    // (the playhead moved off the selected clip) leaves the copy untouched.
+    if (m_editMask) {
+        const auto it = std::find_if(masks.begin(), masks.end(),
+            [this](const ClipMask& mask) { return mask.id == m_editMask->id; });
+        if (it != masks.end()) {
+            m_editMask = *it;
+            if (m_selectedPointIndex >= static_cast<int>(m_editMask->evalPoints(m_editMaskClipTime).size())) {
+                m_selectedPointIndex = -1;
+            }
+        }
+    }
     update();
 }
 
@@ -626,7 +647,7 @@ void GLWidget::paintEvent(QPaintEvent* event) {
 
     if (!isValid()) return;
     if (m_guideOverlay == GuideOverlay::None && (!m_showDetections || detections.empty()) &&
-        !m_activeEditMask && !m_maskDrawing) return;
+        !m_editMask && !m_maskDrawing) return;
 
     QPainter painter(this);
     // The renderer leaves custom programs, textures and framebuffer state
@@ -772,9 +793,8 @@ void GLWidget::paintEvent(QPaintEvent* event) {
         const QColor color = colorFor(box, static_cast<int>(i));
         const QRectF rect = previewRect(box);
 
-        const bool hasPersonOutline = box.outline.size() >= 3 &&
-            (box.outlineIsSemantic || (m_detectionOverlayOptions.showPersonOutline && box.label == "person"));
-        const bool drawBox = !hasPersonOutline || !m_detectionOverlayOptions.replacePersonBoxesWithOutline;
+        const bool hasPersonOutline = box.outlineIsSemantic && box.outline.size() >= 3;
+        const bool drawBox = !hasPersonOutline || !m_detectionOverlayOptions.replaceBoxesWithOutline;
 
         if (drawBox && m_detectionOverlayOptions.fillOpacity > 0) {
             QColor fill = color;
@@ -811,6 +831,10 @@ void GLWidget::paintEvent(QPaintEvent* event) {
             } else {
                 painter.drawRect(rect);
             }
+        }
+        if (m_detectionOverlayOptions.showEspLines) {
+            // ESP tracer: frame bottom-centre (detector y=0) to the box's bottom-centre.
+            painter.drawLine(previewPoint(0.5f, 0.0f), previewPoint(box.x + box.w * 0.5f, box.y));
         }
         if (hasPersonOutline) {
             QPainterPath outlinePath(previewPoint(box.outline.front().x, box.outline.front().y));
@@ -910,60 +934,73 @@ void GLWidget::paintEvent(QPaintEvent* event) {
 
     }
 
-    if (m_activeEditMask) {
-        renderMaskDirectOverlay(painter);
-    }
-
-    if (m_maskDrawing && m_maskDrawInProgress) {
-        const QPointF current = m_maskDrawCurrent;
-        const QRectF drawRect(m_maskDrawStart, current);
-        painter.save();
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        painter.setPen(QPen(QColor("#e855f4"), 2.0, Qt::DashLine));
-        painter.setBrush(QColor(232, 85, 244, 28));
-        if (m_maskDrawingShape == MaskShapeType::Bezier) {
-            QPainterPath path;
-            if (!m_maskDrawPath.empty()) {
-                path.moveTo(m_maskDrawPath.front().x * width(), m_maskDrawPath.front().y * height());
-                for (size_t i = 1; i < m_maskDrawPath.size(); ++i) {
-                    path.lineTo(m_maskDrawPath[i].x * width(), m_maskDrawPath[i].y * height());
-                }
-                path.lineTo(current);
-                painter.drawPath(path);
-                for (const auto& point : m_maskDrawPath) {
-                    painter.setBrush(QColor("#e855f4"));
-                    painter.drawEllipse(QPointF(point.x * width(), point.y * height()), 4.0, 4.0);
-                }
-            }
-            painter.setBrush(QColor("#ffffff"));
-            painter.drawEllipse(current, 4.0, 4.0);
-        } else if (m_maskDrawingShape == MaskShapeType::Ellipse) {
-            painter.drawEllipse(drawRect.normalized());
-        } else {
-            painter.drawRect(drawRect.normalized());
-        }
-        painter.restore();
-    }
+    if (m_editMask) renderMaskDirectOverlay(painter);
+    renderMaskDrawingPreview(painter);
 }
 
-void GLWidget::setActiveEditMask(const ClipMask* mask) {
-    m_activeEditMask = mask;
-    m_maskDrawing = false;
-    m_maskDrawInProgress = false;
-    m_maskDrawPath.clear();
-    unsetCursor();
-    m_hoveredPointIndex = -1;
+// ---------------------------------------------------------------------------
+// Mask editing
+//
+// Geometry comes from MaskGenerator (the renderer's own path builder), mapped
+// from the mask raster to the widget, so the overlay always matches output.
+
+namespace {
+const QColor kMaskColor(232, 85, 244);
+const QColor kMaskAccent(56, 189, 248);
+constexpr double kVertexHitRadius = 8.0;
+constexpr double kHandleHitRadius = 8.0;
+constexpr double kSegmentHitRadius = 7.0;
+constexpr double kRotateHandleDistance = 42.0;
+// Keeps the feather handle clear of the outline so it is never grabbed instead of an edge.
+constexpr double kFeatherHandleGap = 16.0;
+// The scale handle sits outside the bounding-box corner so it never covers a vertex.
+constexpr double kScaleHandleGap = 16.0;
+
+QPointF scaleHandlePosition(const QTransform& localToView, const QRectF& localBounds) {
+    const QPointF center = localToView.map(QPointF(0.0, 0.0));
+    const QPointF corner = localToView.map(localBounds.bottomRight());
+    QPointF direction = corner - center;
+    const double length = std::hypot(direction.x(), direction.y());
+    if (length < 1e-6) return corner;
+    return corner + direction / length * kScaleHandleGap;
+}
+
+QPointF clampToWidget(const QPointF& point, int width, int height) {
+    return {std::clamp(point.x(), 0.0, static_cast<double>(width)),
+            std::clamp(point.y(), 0.0, static_cast<double>(height))};
+}
+} // namespace
+
+void GLWidget::resetMaskDragState() {
     m_draggedPointIndex = -1;
     m_draggedHandlePointIndex = -1;
     m_draggingMaskCenter = false;
     m_draggingMaskRotate = false;
     m_draggingMaskScale = false;
+    m_draggingFeather = false;
+}
+
+void GLWidget::setActiveEditMask(const ClipMask* mask) {
+    const bool sameMask = mask && m_editMask && m_editMask->id == mask->id;
+    if (mask) {
+        m_editMask = *mask;
+    } else {
+        m_editMask.reset();
+    }
+    m_maskDrawing = false;
+    m_maskDrawInProgress = false;
+    m_maskDrawPath.clear();
+    unsetCursor();
+    m_hoveredPointIndex = -1;
+    if (!sameMask) m_selectedPointIndex = -1;
+    resetMaskDragState();
     update();
 }
 
-void GLWidget::beginMaskDrawing(MaskShapeType shape) {
+void GLWidget::beginMaskDrawing(MaskShapeType shape, bool freehand) {
     setActiveEditMask(nullptr);
     m_maskDrawingShape = shape;
+    m_maskFreehand = freehand;
     m_maskDrawing = true;
     m_maskDrawInProgress = false;
     m_maskDrawPath.clear();
@@ -972,159 +1009,254 @@ void GLWidget::beginMaskDrawing(MaskShapeType shape) {
     update();
 }
 
-void GLWidget::finishMaskPath() {
-    if (!m_maskDrawing || m_maskDrawingShape != MaskShapeType::Bezier) return;
-    const std::vector<MaskPoint> points = m_maskDrawPath;
+void GLWidget::cancelMaskDrawing() {
+    if (!m_maskDrawing) return;
     m_maskDrawing = false;
     m_maskDrawInProgress = false;
     m_maskDrawPath.clear();
     unsetCursor();
-    if (points.size() >= 3) emit maskPathDrawn(points);
     update();
 }
 
-void GLWidget::renderMaskDirectOverlay(QPainter& painter) {
-    if (!m_activeEditMask || width() <= 0 || height() <= 0) return;
+void GLWidget::finishMaskPath() {
+    if (!m_maskDrawing) return;
+    const std::vector<MaskPoint> points = m_maskDrawPath;
+    const MaskShapeType shape = m_maskDrawingShape;
+    cancelMaskDrawing();
+    if (points.size() >= 3) {
+        emit maskPathDrawn(points, shape);
+    } else {
+        emit maskEditHint("A mask path needs at least 3 points.");
+    }
+}
 
+MaskGenerator::Sample GLWidget::editMaskSample() const {
+    return m_editMask ? MaskGenerator::sample(*m_editMask, m_editMaskClipTime) : MaskGenerator::Sample{};
+}
+
+QSize GLWidget::maskRasterSize(int targetW, int targetH) const {
+    return MaskGenerator::rasterSize(targetW, targetH, lastFrameWidth, lastFrameHeight);
+}
+
+QTransform GLWidget::maskLocalToView(const MaskGenerator::Sample& sample) const {
+    const QSize raster = maskRasterSize(width(), height());
+    if (raster.isEmpty()) return {};
+    return MaskGenerator::transformFor(sample, raster.width(), raster.height()) *
+        QTransform::fromScale(static_cast<double>(width()) / raster.width(),
+            static_cast<double>(height()) / raster.height());
+}
+
+QPointF GLWidget::viewToMaskRaster(const QPointF& viewPoint) const {
+    const QSize raster = maskRasterSize(width(), height());
+    if (raster.isEmpty() || width() <= 0 || height() <= 0) return viewPoint;
+    return {viewPoint.x() * raster.width() / width(), viewPoint.y() * raster.height() / height()};
+}
+
+QPointF GLWidget::vertexToView(const MaskGenerator::Sample& sample, float x, float y) const {
+    const QSize raster = maskRasterSize(width(), height());
+    return maskLocalToView(sample).map(QPointF((x - 0.5) * raster.width(), (y - 0.5) * raster.height()));
+}
+
+bool GLWidget::viewToVertex(const MaskGenerator::Sample& sample, const QPointF& viewPoint, float& x, float& y) const {
+    const QSize raster = maskRasterSize(width(), height());
+    if (raster.isEmpty()) return false;
+    bool invertible = false;
+    const QTransform inverse = maskLocalToView(sample).inverted(&invertible);
+    if (!invertible) return false;
+    const QPointF local = inverse.map(viewPoint);
+    x = static_cast<float>(local.x() / raster.width() + 0.5);
+    y = static_cast<float>(local.y() / raster.height() + 0.5);
+    return true;
+}
+
+void GLWidget::renderMaskDrawingPreview(QPainter& painter) {
+    if (!m_maskDrawing) return;
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
+    const QPen guidePen(kMaskColor, 2.0, Qt::DashLine);
+    painter.setPen(guidePen);
+    painter.setBrush(QColor(232, 85, 244, 28));
+    const auto toView = [this](const MaskPoint& p) { return QPointF(p.x * width(), p.y * height()); };
 
-    const int w = width();
-    const int h = height();
-    const double px = m_activeEditMask->evalProp(m_activeEditMask->posXCurve, m_activeEditMask->posX, m_editMaskClipTime);
-    const double py = m_activeEditMask->evalProp(m_activeEditMask->posYCurve, m_activeEditMask->posY, m_editMaskClipTime);
-    const double sx = m_activeEditMask->evalProp(m_activeEditMask->scaleXCurve, m_activeEditMask->scaleX, m_editMaskClipTime);
-    const double sy = m_activeEditMask->evalProp(m_activeEditMask->scaleYCurve, m_activeEditMask->scaleY, m_editMaskClipTime);
-    const double rot = m_activeEditMask->evalProp(m_activeEditMask->rotationCurve, m_activeEditMask->rotation, m_editMaskClipTime);
-    const double feather = std::max(0.0, m_activeEditMask->evalProp(m_activeEditMask->featherCurve, m_activeEditMask->feather, m_editMaskClipTime));
-    const double expPx = m_activeEditMask->evalProp(m_activeEditMask->expansionCurve, m_activeEditMask->expansion, m_editMaskClipTime);
-
-    const float cx = static_cast<float>(px * w);
-    const float cy = static_cast<float>(py * h);
-
-    QTransform transform;
-    transform.translate(cx, cy);
-    transform.rotate(rot);
-    transform.scale(sx, sy);
-
-    QPen outlinePen(QColor("#e855f4"), 2.0);
-    outlinePen.setStyle(Qt::SolidLine);
-    painter.setPen(outlinePen);
-    painter.setBrush(Qt::NoBrush);
-
-    QPainterPath path;
-    if (m_activeEditMask->shapeType == MaskShapeType::Rectangle) {
-        float halfW = 0.25f * w;
-        float halfH = 0.25f * h;
-        path.addRect(-halfW, -halfH, halfW * 2.0f, halfH * 2.0f);
-    } else if (m_activeEditMask->shapeType == MaskShapeType::Ellipse) {
-        float rx = 0.25f * w;
-        float ry = 0.25f * h;
-        path.addEllipse(QPointF(0.0, 0.0), rx, ry);
-    } else if (!m_activeEditMask->points.empty()) {
-        path.moveTo((m_activeEditMask->points[0].x - 0.5f) * w, (m_activeEditMask->points[0].y - 0.5f) * h);
-        for (size_t i = 1; i < m_activeEditMask->points.size(); ++i) {
-            const auto& prev = m_activeEditMask->points[i - 1];
-            const auto& curr = m_activeEditMask->points[i];
-            if (m_activeEditMask->shapeType == MaskShapeType::Bezier &&
-                (prev.outHandleX != 0 || prev.outHandleY != 0 || curr.inHandleX != 0 || curr.inHandleY != 0)) {
-                QPointF c1((prev.x - 0.5f + prev.outHandleX) * w, (prev.y - 0.5f + prev.outHandleY) * h);
-                QPointF c2((curr.x - 0.5f + curr.inHandleX) * w, (curr.y - 0.5f + curr.inHandleY) * h);
-                path.cubicTo(c1, c2, QPointF((curr.x - 0.5f) * w, (curr.y - 0.5f) * h));
-            } else {
-                path.lineTo((curr.x - 0.5f) * w, (curr.y - 0.5f) * h);
-            }
+    if (m_maskFreehand) {
+        if (m_maskDrawPath.size() >= 2) {
+            QPainterPath stroke(toView(m_maskDrawPath.front()));
+            for (size_t i = 1; i < m_maskDrawPath.size(); ++i) stroke.lineTo(toView(m_maskDrawPath[i]));
+            painter.drawPath(stroke);
         }
-        if (m_activeEditMask->closed) {
-            const auto& prev = m_activeEditMask->points.back();
-            const auto& curr = m_activeEditMask->points.front();
-            if (m_activeEditMask->shapeType == MaskShapeType::Bezier &&
-                (prev.outHandleX != 0 || prev.outHandleY != 0 || curr.inHandleX != 0 || curr.inHandleY != 0)) {
-                path.cubicTo(
-                    QPointF((prev.x - 0.5f + prev.outHandleX) * w, (prev.y - 0.5f + prev.outHandleY) * h),
-                    QPointF((curr.x - 0.5f + curr.inHandleX) * w, (curr.y - 0.5f + curr.inHandleY) * h),
-                    QPointF((curr.x - 0.5f) * w, (curr.y - 0.5f) * h));
-            } else {
-                path.closeSubpath();
-            }
-        }
-    }
-
-    QPainterPath transformedPath = transform.map(path);
-    if (std::abs(expPx) > 0.01) {
-        QPainterPathStroker stroker;
-        stroker.setWidth(std::abs(expPx) * 2.0);
-        const QPainterPath border = stroker.createStroke(transformedPath);
-        transformedPath = expPx > 0.0 ? transformedPath.united(border) : transformedPath.subtracted(border);
-    }
-    painter.setBrush(QColor(232, 85, 244, 38));
-    painter.drawPath(transformedPath);
-    painter.setBrush(Qt::NoBrush);
-    painter.drawPath(transformedPath);
-
-    if (feather > 1.0) {
-        QPen featherPen(QColor(232, 85, 244, 90), 1.0, Qt::DashLine);
-        painter.setPen(featherPen);
-        painter.drawPath(transformedPath);
-    }
-
-    QPen vertexPen(QColor("#ffffff"), 1.5);
-    QBrush vertexBrush(QColor("#e855f4"));
-    QBrush hoverBrush(QColor("#38bdf8"));
-
-    if (m_activeEditMask->shapeType == MaskShapeType::Polygon || m_activeEditMask->shapeType == MaskShapeType::Bezier) {
-        for (size_t i = 0; i < m_activeEditMask->points.size(); ++i) {
-            const auto& pt = m_activeEditMask->points[i];
-            QPointF rawPt((pt.x - 0.5) * w, (pt.y - 0.5) * h);
-            QPointF screenPt = transform.map(rawPt);
-
-            bool isHovered = (static_cast<int>(i) == m_hoveredPointIndex || static_cast<int>(i) == m_draggedPointIndex);
-            painter.setPen(vertexPen);
-            painter.setBrush(isHovered ? hoverBrush : vertexBrush);
-            const float r = isHovered ? 6.0f : 4.5f;
-            painter.drawEllipse(screenPt, r, r);
-
-            if (m_activeEditMask->shapeType == MaskShapeType::Bezier) {
-                if (pt.inHandleX != 0 || pt.inHandleY != 0) {
-                    QPointF inPt = transform.map(QPointF((pt.x - 0.5 + pt.inHandleX) * w, (pt.y - 0.5 + pt.inHandleY) * h));
-                    painter.setPen(QPen(QColor(255, 255, 255, 140), 1.0));
-                    painter.drawLine(screenPt, inPt);
-                    painter.setBrush(QColor("#38bdf8"));
-                    painter.drawEllipse(inPt, 3.0f, 3.0f);
-                }
-                if (pt.outHandleX != 0 || pt.outHandleY != 0) {
-                    QPointF outPt = transform.map(QPointF((pt.x - 0.5 + pt.outHandleX) * w, (pt.y - 0.5 + pt.outHandleY) * h));
-                    painter.setPen(QPen(QColor(255, 255, 255, 140), 1.0));
-                    painter.drawLine(screenPt, outPt);
-                    painter.setBrush(QColor("#38bdf8"));
-                    painter.drawEllipse(outPt, 3.0f, 3.0f);
+    } else if (m_maskDrawingShape == MaskShapeType::Bezier || m_maskDrawingShape == MaskShapeType::Polygon) {
+        const bool curves = m_maskDrawingShape == MaskShapeType::Bezier;
+        QPainterPath path;
+        if (!m_maskDrawPath.empty()) {
+            path.moveTo(toView(m_maskDrawPath.front()));
+            for (size_t i = 1; i < m_maskDrawPath.size(); ++i) {
+                const MaskPoint& a = m_maskDrawPath[i - 1];
+                const MaskPoint& b = m_maskDrawPath[i];
+                if (curves && (MaskPath::isSmooth(a) || MaskPath::isSmooth(b))) {
+                    path.cubicTo(QPointF((a.x + a.outHandleX) * width(), (a.y + a.outHandleY) * height()),
+                        QPointF((b.x + b.inHandleX) * width(), (b.y + b.inHandleY) * height()), toView(b));
+                } else {
+                    path.lineTo(toView(b));
                 }
             }
+            // Rubber band to the cursor (or the drag start while placing a point).
+            path.lineTo(m_maskDrawInProgress ? m_maskDrawStart : m_maskDrawCurrent);
+            painter.setBrush(Qt::NoBrush);
+            painter.drawPath(path);
+        }
+        if (m_maskDrawInProgress && curves && QLineF(m_maskDrawStart, m_maskDrawCurrent).length() >= 3.0) {
+            const QPointF mirrored = m_maskDrawStart * 2.0 - m_maskDrawCurrent;
+            painter.setPen(QPen(QColor(255, 255, 255, 160), 1.0));
+            painter.drawLine(mirrored, m_maskDrawCurrent);
+            painter.setBrush(kMaskAccent);
+            painter.drawEllipse(m_maskDrawCurrent, 3.0, 3.0);
+            painter.drawEllipse(mirrored, 3.0, 3.0);
+        }
+        painter.setPen(QPen(Qt::white, 1.5));
+        for (size_t i = 0; i < m_maskDrawPath.size(); ++i) {
+            const QPointF point = toView(m_maskDrawPath[i]);
+            const bool closeTarget = i == 0 && m_maskDrawPath.size() >= 3 &&
+                QLineF(point, m_maskDrawCurrent).length() <= 12.0;
+            painter.setBrush(closeTarget ? kMaskAccent : kMaskColor);
+            painter.drawRect(QRectF(point.x() - 4.0, point.y() - 4.0, 8.0, 8.0));
+        }
+    } else if (m_maskDrawInProgress) {
+        const QRectF drawRect = QRectF(m_maskDrawStart, m_maskDrawCurrent).normalized();
+        if (m_maskDrawingShape == MaskShapeType::Ellipse) {
+            painter.drawEllipse(drawRect);
+        } else {
+            painter.drawRect(drawRect);
         }
     }
-
-    painter.setPen(QPen(QColor("#ffffff"), 1.5));
-    painter.setBrush(QColor(232, 85, 244, 180));
-    painter.drawEllipse(QPointF(cx, cy), 5.0, 5.0);
-    painter.drawLine(QPointF(cx - 8, cy), QPointF(cx + 8, cy));
-    painter.drawLine(QPointF(cx, cy - 8), QPointF(cx, cy + 8));
-
-    QPointF rotHandle(0.0, -35.0f);
-    QPointF transformedRot = transform.map(rotHandle);
-    painter.setPen(QPen(QColor("#e855f4"), 1.0, Qt::DashLine));
-    painter.drawLine(QPointF(cx, cy), transformedRot);
-    painter.setPen(vertexPen);
-    painter.setBrush(m_draggingMaskRotate ? hoverBrush : QColor("#a855f7"));
-    painter.drawEllipse(transformedRot, 5.0, 5.0);
-
-    const QPointF transformedScale = transform.map(QPointF(0.25 * w, 0.25 * h));
-    painter.setPen(QPen(QColor("#ffffff"), 1.5));
-    painter.setBrush(m_draggingMaskScale ? hoverBrush : QColor("#e855f4"));
-    painter.drawRect(QRectF(transformedScale.x() - 5.0, transformedScale.y() - 5.0, 10.0, 10.0));
-
     painter.restore();
 }
 
+void GLWidget::renderMaskDirectOverlay(QPainter& painter) {
+    if (!m_editMask || width() <= 0 || height() <= 0) return;
+    const ClipMask& mask = *m_editMask;
+    const MaskGenerator::Sample sample = editMaskSample();
+    const QSize raster = maskRasterSize(width(), height());
+    if (raster.isEmpty()) return;
+    const double pixelScale = raster.height() / MaskGenerator::kReferenceHeight;
+    const QTransform rasterToView = QTransform::fromScale(
+        static_cast<double>(width()) / raster.width(), static_cast<double>(height()) / raster.height());
+    const QTransform localToView = maskLocalToView(sample);
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const QColor color = mask.enabled ? kMaskColor : QColor(160, 160, 170);
+
+    // Effective selection (with expansion) as a light fill, then the editable
+    // outline drawn twice (dark under-stroke keeps it legible on bright video).
+    const QPainterPath shapeOutline = localToView.map(
+        MaskGenerator::localPath(mask, sample, raster.width(), raster.height()));
+    const QPainterPath rasterEffective = MaskGenerator::outlinePath(mask, sample, raster.width(), raster.height(), pixelScale);
+    const QPainterPath effective = rasterToView.map(rasterEffective);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor(color.red(), color.green(), color.blue(), mask.inverted ? 14 : 34));
+    painter.drawPath(effective);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(QColor(0, 0, 0, 150), 3.5));
+    painter.drawPath(shapeOutline);
+    const bool openPath = mask.hasEditablePath() && !mask.closed;
+    painter.setPen(QPen(color, 1.8, openPath ? Qt::DashLine : Qt::SolidLine));
+    painter.drawPath(shapeOutline);
+    if (std::abs(sample.expansion) > 0.01 && !effective.isEmpty()) {
+        painter.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 170), 1.0, Qt::DashLine));
+        painter.drawPath(effective);
+    }
+
+    // Feather extent and its drag handle (above the selection).
+    const double featherRaster = sample.feather * pixelScale;
+    if (!rasterEffective.isEmpty()) {
+        if (featherRaster > 0.5) {
+            QPainterPathStroker stroker;
+            stroker.setWidth(featherRaster * 2.0);
+            stroker.setJoinStyle(Qt::RoundJoin);
+            const QPainterPath featherOuter = rasterToView.map(
+                rasterEffective.united(stroker.createStroke(rasterEffective)));
+            painter.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 110), 1.0, Qt::DotLine));
+            painter.drawPath(featherOuter);
+        }
+        const QRectF bounds = effective.boundingRect();
+        const double featherView = sample.feather * height() / MaskGenerator::kReferenceHeight;
+        const QPointF featherHandle(bounds.center().x(), bounds.top() - featherView - kFeatherHandleGap);
+        painter.setPen(QPen(Qt::white, 1.2));
+        painter.setBrush(m_draggingFeather ? kMaskAccent : QColor(color.red(), color.green(), color.blue(), 200));
+        QPolygonF diamond;
+        diamond << featherHandle + QPointF(0, -5) << featherHandle + QPointF(5, 0)
+                << featherHandle + QPointF(0, 5) << featherHandle + QPointF(-5, 0);
+        painter.drawPolygon(diamond);
+    }
+
+    // Vertices. Corners are squares, smooth points circles. Only the selected
+    // vertex shows its tangent handles, so handles are never grabbed by accident.
+    if (mask.hasEditablePath()) {
+        const auto& points = sample.points;
+        const bool curves = mask.shapeType == MaskShapeType::Bezier;
+        for (size_t i = 0; i < points.size(); ++i) {
+            const MaskPoint& point = points[i];
+            const QPointF screen = vertexToView(sample, point.x, point.y);
+            const bool selected = static_cast<int>(i) == m_selectedPointIndex;
+            const bool hovered = static_cast<int>(i) == m_hoveredPointIndex || static_cast<int>(i) == m_draggedPointIndex;
+            if (selected && curves) {
+                for (const bool incoming : {true, false}) {
+                    const float hx = incoming ? point.inHandleX : point.outHandleX;
+                    const float hy = incoming ? point.inHandleY : point.outHandleY;
+                    if (hx == 0.0f && hy == 0.0f) continue;
+                    const QPointF handle = vertexToView(sample, point.x + hx, point.y + hy);
+                    painter.setPen(QPen(QColor(255, 255, 255, 170), 1.0));
+                    painter.drawLine(screen, handle);
+                    painter.setBrush(kMaskAccent);
+                    painter.drawEllipse(handle, 3.5, 3.5);
+                }
+            }
+            const double r = selected ? 5.5 : (hovered ? 5.0 : 4.0);
+            painter.setPen(QPen(selected ? QColor(Qt::black) : QColor(Qt::white), 1.3));
+            painter.setBrush(selected ? QColor(Qt::white) : (hovered ? kMaskAccent : color));
+            if (curves && MaskPath::isSmooth(point)) {
+                painter.drawEllipse(screen, r, r);
+            } else {
+                painter.drawRect(QRectF(screen.x() - r, screen.y() - r, r * 2.0, r * 2.0));
+            }
+        }
+    }
+
+    // Centre, rotation and scale handles.
+    const QPointF center = localToView.map(QPointF(0.0, 0.0));
+    painter.setPen(QPen(Qt::white, 1.5));
+    painter.setBrush(QColor(color.red(), color.green(), color.blue(), 180));
+    painter.drawEllipse(center, 4.0, 4.0);
+    painter.drawLine(center - QPointF(8, 0), center + QPointF(8, 0));
+    painter.drawLine(center - QPointF(0, 8), center + QPointF(0, 8));
+
+    QPointF up = localToView.map(QPointF(0.0, -1.0)) - center;
+    const double upLength = std::hypot(up.x(), up.y());
+    if (upLength > 1e-6) up /= upLength;
+    const QPointF rotateHandle = center + up * kRotateHandleDistance;
+    painter.setPen(QPen(color, 1.0, Qt::DashLine));
+    painter.drawLine(center, rotateHandle);
+    painter.setPen(QPen(Qt::white, 1.5));
+    painter.setBrush(m_draggingMaskRotate ? kMaskAccent : QColor(168, 85, 247));
+    painter.drawEllipse(rotateHandle, 5.0, 5.0);
+
+    const QRectF localBounds = MaskGenerator::localPath(mask, sample, raster.width(), raster.height()).boundingRect();
+    if (!localBounds.isEmpty()) {
+        const QPointF scaleHandle = scaleHandlePosition(localToView, localBounds);
+        painter.setPen(QPen(color, 1.0, Qt::DotLine));
+        painter.drawLine(localToView.map(localBounds.bottomRight()), scaleHandle);
+        painter.setPen(QPen(Qt::white, 1.5));
+        painter.setBrush(m_draggingMaskScale ? kMaskAccent : color);
+        painter.drawRect(QRectF(scaleHandle.x() - 5.0, scaleHandle.y() - 5.0, 10.0, 10.0));
+    }
+
+    if (sample.topologyHeld) {
+        painter.setPen(QColor(255, 196, 120));
+        painter.drawText(QPointF(10, height() - 12),
+            "Path keys have different point counts — holding the previous shape.");
+    }
+    painter.restore();
+}
 void GLWidget::drawDetectionExportOverlay(QPainter& painter, int targetW, int targetH) const {
     if (targetW <= 0 || targetH <= 0 || width() <= 0 || height() <= 0 || detections.empty()) return;
     const qreal scaleX = static_cast<qreal>(targetW) / width();
@@ -1183,7 +1315,11 @@ void GLWidget::drawDetectionExportOverlay(QPainter& painter, int targetW, int ta
             painter.drawRect(rect);
         }
 
-        if (box.outline.size() >= 3 && (box.outlineIsSemantic || m_detectionOverlayOptions.showPersonOutline)) {
+        if (m_detectionOverlayOptions.showEspLines) {
+            painter.setPen(QPen(color, lineWidth, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(previewPoint(0.5f, 0.0f), previewPoint(box.x + box.w * 0.5f, box.y));
+        }
+        if (box.outlineIsSemantic && box.outline.size() >= 3) {
             QPainterPath outline(previewPoint(box.outline.front().x, box.outline.front().y));
             for (size_t point = 1; point < box.outline.size(); ++point) {
                 outline.lineTo(previewPoint(box.outline[point].x, box.outline[point].y));
@@ -1235,323 +1371,370 @@ void GLWidget::drawDetectionExportOverlay(QPainter& painter, int targetW, int ta
 }
 
 void GLWidget::mousePressEvent(QMouseEvent* event) {
-    if (m_maskDrawing && m_maskDrawingShape == MaskShapeType::Bezier) {
-        if (event->button() == Qt::RightButton) {
+    const QPointF position = clampToWidget(event->position(), width(), height());
+
+    // --- Drawing a new mask ---
+    if (m_maskDrawing) {
+        if (event->button() == Qt::RightButton && !m_maskFreehand) {
             finishMaskPath();
             event->accept();
             return;
         }
-        if (event->button() == Qt::LeftButton) {
-            const QPointF position(
-                std::clamp(event->position().x(), 0.0, static_cast<double>(width())),
-                std::clamp(event->position().y(), 0.0, static_cast<double>(height())));
-            if (m_maskDrawPath.size() >= 3) {
-                const QPointF first(m_maskDrawPath.front().x * width(), m_maskDrawPath.front().y * height());
-                if (QLineF(position, first).length() <= 12.0) {
-                    finishMaskPath();
-                    event->accept();
-                    return;
-                }
-            }
-            m_maskDrawStart = position;
-            m_maskDrawCurrent = position;
-            m_maskDrawInProgress = true;
-            update();
+        if (event->button() != Qt::LeftButton) {
             event->accept();
             return;
         }
-    }
-
-    if (m_maskDrawing && event->button() == Qt::LeftButton) {
-        m_maskDrawStart = QPointF(
-            std::clamp(event->position().x(), 0.0, static_cast<double>(width())),
-            std::clamp(event->position().y(), 0.0, static_cast<double>(height())));
-        m_maskDrawCurrent = m_maskDrawStart;
+        const bool pathTool = m_maskDrawingShape == MaskShapeType::Bezier || m_maskDrawingShape == MaskShapeType::Polygon;
+        if (pathTool && !m_maskFreehand && m_maskDrawPath.size() >= 3) {
+            const QPointF first(m_maskDrawPath.front().x * width(), m_maskDrawPath.front().y * height());
+            if (QLineF(position, first).length() <= 12.0) {
+                finishMaskPath();
+                event->accept();
+                return;
+            }
+        }
+        m_maskDrawStart = position;
+        m_maskDrawCurrent = position;
         m_maskDrawInProgress = true;
+        if (m_maskFreehand && width() > 0 && height() > 0) {
+            m_maskDrawPath.clear();
+            MaskPoint point;
+            point.x = static_cast<float>(position.x() / width());
+            point.y = static_cast<float>(position.y() / height());
+            m_maskDrawPath.push_back(point);
+        }
         update();
         event->accept();
         return;
     }
 
-    if (m_activeEditMask && event->button() == Qt::LeftButton) {
-        const int w = width();
-        const int h = height();
-        if (w > 0 && h > 0) {
-            const double px = m_activeEditMask->evalProp(m_activeEditMask->posXCurve, m_activeEditMask->posX, m_editMaskClipTime);
-            const double py = m_activeEditMask->evalProp(m_activeEditMask->posYCurve, m_activeEditMask->posY, m_editMaskClipTime);
-            const double sx = m_activeEditMask->evalProp(m_activeEditMask->scaleXCurve, m_activeEditMask->scaleX, m_editMaskClipTime);
-            const double sy = m_activeEditMask->evalProp(m_activeEditMask->scaleYCurve, m_activeEditMask->scaleY, m_editMaskClipTime);
-            const double rot = m_activeEditMask->evalProp(m_activeEditMask->rotationCurve, m_activeEditMask->rotation, m_editMaskClipTime);
+    if (!m_editMask || event->button() != Qt::LeftButton || width() <= 0 || height() <= 0) {
+        QOpenGLWidget::mousePressEvent(event);
+        return;
+    }
 
-            const float cx = static_cast<float>(px * w);
-            const float cy = static_cast<float>(py * h);
+    // --- Editing the selected mask ---
+    const ClipMask& mask = *m_editMask;
+    const MaskGenerator::Sample sample = editMaskSample();
+    const QSize raster = maskRasterSize(width(), height());
+    const QTransform localToView = maskLocalToView(sample);
+    const QPointF center = localToView.map(QPointF(0.0, 0.0));
+    m_dragStartPos = event->position();
+    m_dragStartPosX = sample.posX;
+    m_dragStartPosY = sample.posY;
+    m_dragStartScaleX = sample.scaleX;
+    m_dragStartScaleY = sample.scaleY;
+    m_dragStartRotation = sample.rotation;
+    m_editPoints = sample.points;
 
-            QTransform transform;
-            transform.translate(cx, cy);
-            transform.rotate(rot);
-            transform.scale(sx, sy);
+    const auto beginDrag = [this, event](bool& flag) {
+        flag = true;
+        emit maskEditStarted();
+        event->accept();
+    };
 
-            m_dragStartPos = event->position();
-            m_dragStartPosX = px;
-            m_dragStartPosY = py;
-            m_dragStartScaleX = sx;
-            m_dragStartScaleY = sy;
-            m_dragStartRotation = rot;
+    QPointF up = localToView.map(QPointF(0.0, -1.0)) - center;
+    const double upLength = std::hypot(up.x(), up.y());
+    if (upLength > 1e-6) up /= upLength;
+    if (QLineF(position, center + up * kRotateHandleDistance).length() <= 9.0) {
+        beginDrag(m_draggingMaskRotate);
+        return;
+    }
+    const QRectF localBounds = MaskGenerator::localPath(mask, sample, raster.width(), raster.height()).boundingRect();
+    if (!localBounds.isEmpty()) {
+        const QPointF scaleHandle = scaleHandlePosition(localToView, localBounds);
+        bool invertible = false;
+        const QTransform viewToLocal = localToView.inverted(&invertible);
+        if (invertible && QLineF(position, scaleHandle).length() <= 9.0) {
+            // Scale relative to the grabbed point so the handle tracks the cursor.
+            m_dragScaleAnchor = viewToLocal.map(scaleHandle);
+            beginDrag(m_draggingMaskScale);
+            return;
+        }
+    }
+    const QPainterPath effective = QTransform::fromScale(
+        static_cast<double>(width()) / raster.width(), static_cast<double>(height()) / raster.height())
+        .map(MaskGenerator::outlinePath(mask, sample, raster.width(), raster.height(),
+            raster.height() / MaskGenerator::kReferenceHeight));
+    if (!effective.isEmpty()) {
+        const QRectF bounds = effective.boundingRect();
+        const double featherView = sample.feather * height() / MaskGenerator::kReferenceHeight;
+        if (QLineF(position, QPointF(bounds.center().x(), bounds.top() - featherView - kFeatherHandleGap)).length() <= 8.0) {
+            m_featherDragTop = bounds.top() - kFeatherHandleGap;
+            beginDrag(m_draggingFeather);
+            return;
+        }
+    }
 
-            QPointF rotHandle = transform.map(QPointF(0.0, -35.0f));
-            if (QLineF(event->position(), rotHandle).length() <= 10.0) {
-                m_draggingMaskRotate = true;
-                emit maskEditStarted();
-                event->accept();
-                return;
+    if (mask.hasEditablePath()) {
+        const auto& points = sample.points;
+        // Tangent handles of the selected vertex take priority over vertices.
+        if (mask.shapeType == MaskShapeType::Bezier && m_selectedPointIndex >= 0 &&
+            m_selectedPointIndex < static_cast<int>(points.size())) {
+            const MaskPoint& point = points[static_cast<size_t>(m_selectedPointIndex)];
+            for (const bool incoming : {true, false}) {
+                const float hx = incoming ? point.inHandleX : point.outHandleX;
+                const float hy = incoming ? point.inHandleY : point.outHandleY;
+                if (hx == 0.0f && hy == 0.0f) continue;
+                if (QLineF(position, vertexToView(sample, point.x + hx, point.y + hy)).length() <= kHandleHitRadius) {
+                    m_draggedHandlePointIndex = m_selectedPointIndex;
+                    m_draggingIncomingHandle = incoming;
+                    emit maskEditStarted();
+                    event->accept();
+                    return;
+                }
             }
-
-            const QPointF scaleHandle = transform.map(QPointF(0.25 * w, 0.25 * h));
-            if (QLineF(event->position(), scaleHandle).length() <= 10.0) {
-                m_draggingMaskScale = true;
+        }
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (QLineF(position, vertexToView(sample, points[i].x, points[i].y)).length() > kVertexHitRadius) continue;
+            m_selectedPointIndex = static_cast<int>(i);
+            if (event->modifiers() & Qt::AltModifier) {
+                // Alt-click converts between corner and smooth.
                 emit maskEditStarted();
-                event->accept();
-                return;
+                MaskPath::toggleSmooth(m_editPoints, mask.closed, static_cast<int>(i));
+                emit maskPathEdited(m_editPoints, mask.closed, true);
+            } else {
+                m_draggedPointIndex = static_cast<int>(i);
+                emit maskEditStarted();
             }
-
-            const bool editablePath = m_activeEditMask->shapeType == MaskShapeType::Polygon ||
-                m_activeEditMask->shapeType == MaskShapeType::Bezier;
-            if (editablePath) {
-                for (size_t i = 0; i < m_activeEditMask->points.size(); ++i) {
-                    if (m_activeEditMask->shapeType == MaskShapeType::Bezier) {
-                        const auto& point = m_activeEditMask->points[i];
-                        const QPointF incomingScreen = transform.map(QPointF(
-                            (point.x - 0.5 + point.inHandleX) * w,
-                            (point.y - 0.5 + point.inHandleY) * h));
-                        const QPointF outgoingScreen = transform.map(QPointF(
-                            (point.x - 0.5 + point.outHandleX) * w,
-                            (point.y - 0.5 + point.outHandleY) * h));
-                        if ((point.inHandleX != 0 || point.inHandleY != 0) &&
-                            QLineF(event->position(), incomingScreen).length() <= 9.0) {
-                            m_draggedHandlePointIndex = static_cast<int>(i);
-                            m_draggingIncomingHandle = true;
-                            emit maskEditStarted();
-                            event->accept();
-                            return;
-                        }
-                        if ((point.outHandleX != 0 || point.outHandleY != 0) &&
-                            QLineF(event->position(), outgoingScreen).length() <= 9.0) {
-                            m_draggedHandlePointIndex = static_cast<int>(i);
-                            m_draggingIncomingHandle = false;
-                            emit maskEditStarted();
-                            event->accept();
-                            return;
-                        }
-                    }
-                    QPointF pt = transform.map(QPointF(
-                        (m_activeEditMask->points[i].x - 0.5) * w,
-                        (m_activeEditMask->points[i].y - 0.5) * h));
-                    if (QLineF(event->position(), pt).length() <= 8.0) {
-                        m_draggedPointIndex = static_cast<int>(i);
+            update();
+            event->accept();
+            return;
+        }
+        // Ctrl-click on the outline inserts a vertex there and starts dragging it.
+        if (event->modifiers() & Qt::ControlModifier) {
+            float vx = 0.0f;
+            float vy = 0.0f;
+            if (viewToVertex(sample, position, vx, vy)) {
+                float t = 0.0f;
+                const int segment = MaskPath::nearestSegment(points, mask.closed, vx, vy, &t);
+                if (segment >= 0) {
+                    std::vector<MaskPoint> edited = points;
+                    const int index = MaskPath::insertPoint(edited, mask.closed, segment, t);
+                    const QPointF inserted = index >= 0
+                        ? vertexToView(sample, edited[static_cast<size_t>(index)].x, edited[static_cast<size_t>(index)].y)
+                        : QPointF();
+                    if (index >= 0 && QLineF(position, inserted).length() <= kSegmentHitRadius * 2.0) {
                         emit maskEditStarted();
+                        m_editPoints = edited;
+                        m_selectedPointIndex = index;
+                        m_draggedPointIndex = index;
+                        emit maskVertexInserted(segment, t);
+                        update();
                         event->accept();
                         return;
                     }
                 }
             }
-
-            QPainterPath hitPath;
-            if (m_activeEditMask->shapeType == MaskShapeType::Ellipse) {
-                hitPath.addEllipse(QRectF(-0.25 * w, -0.25 * h, 0.5 * w, 0.5 * h));
-            } else if (editablePath && !m_activeEditMask->points.empty()) {
-                hitPath.moveTo((m_activeEditMask->points.front().x - 0.5) * w,
-                    (m_activeEditMask->points.front().y - 0.5) * h);
-                for (size_t i = 1; i < m_activeEditMask->points.size(); ++i) {
-                    hitPath.lineTo((m_activeEditMask->points[i].x - 0.5) * w,
-                        (m_activeEditMask->points[i].y - 0.5) * h);
-                }
-                if (m_activeEditMask->closed) hitPath.closeSubpath();
-            } else {
-                hitPath.addRect(QRectF(-0.25 * w, -0.25 * h, 0.5 * w, 0.5 * h));
-            }
-            if (transform.map(hitPath).contains(event->position())) {
-                m_draggingMaskCenter = true;
-                emit maskEditStarted();
-                event->accept();
-                return;
-            }
         }
+    }
+
+    // Anywhere on the selection moves the whole mask.
+    QPainterPathStroker hitStroker;
+    hitStroker.setWidth(kSegmentHitRadius * 2.0);
+    const QPainterPath outline = localToView.map(MaskGenerator::localPath(mask, sample, raster.width(), raster.height()));
+    if (outline.contains(position) || effective.contains(position) || hitStroker.createStroke(outline).contains(position)) {
+        m_selectedPointIndex = -1;
+        beginDrag(m_draggingMaskCenter);
+        update();
+        return;
+    }
+
+    // Clicking empty space only clears the vertex selection; it never creates
+    // or deletes anything.
+    if (m_selectedPointIndex >= 0) {
+        m_selectedPointIndex = -1;
+        update();
     }
     QOpenGLWidget::mousePressEvent(event);
 }
 
 void GLWidget::mouseMoveEvent(QMouseEvent* event) {
-    if (m_maskDrawing && m_maskDrawInProgress) {
-        m_maskDrawCurrent = QPointF(
-            std::clamp(event->position().x(), 0.0, static_cast<double>(width())),
-            std::clamp(event->position().y(), 0.0, static_cast<double>(height())));
+    const QPointF position = clampToWidget(event->position(), width(), height());
+    if (m_maskDrawing) {
+        m_maskDrawCurrent = position;
+        if (m_maskFreehand && m_maskDrawInProgress && width() > 0 && height() > 0 && !m_maskDrawPath.empty()) {
+            const QPointF last(m_maskDrawPath.back().x * width(), m_maskDrawPath.back().y * height());
+            if (QLineF(last, position).length() >= 2.0) {
+                MaskPoint point;
+                point.x = static_cast<float>(position.x() / width());
+                point.y = static_cast<float>(position.y() / height());
+                m_maskDrawPath.push_back(point);
+            }
+        }
         update();
         event->accept();
         return;
     }
 
-    if (m_activeEditMask) {
-        const int w = width();
-        const int h = height();
-        if (w > 0 && h > 0) {
-            if (m_draggedPointIndex >= 0 && m_draggedPointIndex < static_cast<int>(m_activeEditMask->points.size())) {
-                const double px = m_activeEditMask->evalProp(m_activeEditMask->posXCurve, m_activeEditMask->posX, m_editMaskClipTime);
-                const double py = m_activeEditMask->evalProp(m_activeEditMask->posYCurve, m_activeEditMask->posY, m_editMaskClipTime);
-                const double sx = m_activeEditMask->evalProp(m_activeEditMask->scaleXCurve, m_activeEditMask->scaleX, m_editMaskClipTime);
-                const double sy = m_activeEditMask->evalProp(m_activeEditMask->scaleYCurve, m_activeEditMask->scaleY, m_editMaskClipTime);
-                const double rotation = m_activeEditMask->evalProp(m_activeEditMask->rotationCurve, m_activeEditMask->rotation, m_editMaskClipTime);
-                QTransform transform;
-                transform.translate(px * w, py * h);
-                transform.rotate(rotation);
-                transform.scale(sx, sy);
-                bool invertible = false;
-                const QTransform inverse = transform.inverted(&invertible);
-                if (!invertible) return;
-                const QPointF localPoint = inverse.map(event->position());
-                float nx = std::clamp(static_cast<float>(localPoint.x() / w + 0.5), 0.0f, 1.0f);
-                float ny = std::clamp(static_cast<float>(localPoint.y() / h + 0.5), 0.0f, 1.0f);
-                emit maskPointMoved(m_draggedPointIndex, nx, ny);
-                update();
-                event->accept();
-                return;
-            } else if (m_draggedHandlePointIndex >= 0 &&
-                m_draggedHandlePointIndex < static_cast<int>(m_activeEditMask->points.size())) {
-                const double px = m_activeEditMask->evalProp(m_activeEditMask->posXCurve, m_activeEditMask->posX, m_editMaskClipTime);
-                const double py = m_activeEditMask->evalProp(m_activeEditMask->posYCurve, m_activeEditMask->posY, m_editMaskClipTime);
-                const double sx = m_activeEditMask->evalProp(m_activeEditMask->scaleXCurve, m_activeEditMask->scaleX, m_editMaskClipTime);
-                const double sy = m_activeEditMask->evalProp(m_activeEditMask->scaleYCurve, m_activeEditMask->scaleY, m_editMaskClipTime);
-                const double rotation = m_activeEditMask->evalProp(m_activeEditMask->rotationCurve, m_activeEditMask->rotation, m_editMaskClipTime);
-                QTransform transform;
-                transform.translate(px * w, py * h);
-                transform.rotate(rotation);
-                transform.scale(sx, sy);
-                bool invertible = false;
-                const QTransform inverse = transform.inverted(&invertible);
-                if (!invertible) return;
-                const QPointF localPoint = inverse.map(event->position());
-                const auto& point = m_activeEditMask->points[static_cast<size_t>(m_draggedHandlePointIndex)];
-                emit maskPointHandleMoved(m_draggedHandlePointIndex, m_draggingIncomingHandle,
-                    static_cast<float>(localPoint.x() / w - (point.x - 0.5)),
-                    static_cast<float>(localPoint.y() / h - (point.y - 0.5)));
-                update();
-                event->accept();
-                return;
-            } else if (m_draggingMaskCenter) {
-                double dx = (event->position().x() - m_dragStartPos.x()) / w;
-                double dy = (event->position().y() - m_dragStartPos.y()) / h;
-                emit maskTransformChanged(m_dragStartPosX + dx, m_dragStartPosY + dy, m_dragStartScaleX, m_dragStartScaleY, m_dragStartRotation);
-                update();
-                event->accept();
-                return;
-            } else if (m_draggingMaskScale) {
-                QTransform startTransform;
-                startTransform.translate(m_dragStartPosX * w, m_dragStartPosY * h);
-                startTransform.rotate(m_dragStartRotation);
-                startTransform.scale(m_dragStartScaleX, m_dragStartScaleY);
-                bool invertible = false;
-                const QTransform inverse = startTransform.inverted(&invertible);
-                if (!invertible) return;
-                const QPointF localPoint = inverse.map(event->position());
-                const double scaleX = std::clamp(m_dragStartScaleX * std::abs(localPoint.x()) / (0.25 * w), 0.01, 4.0);
-                const double scaleY = std::clamp(m_dragStartScaleY * std::abs(localPoint.y()) / (0.25 * h), 0.01, 4.0);
-                emit maskTransformChanged(m_dragStartPosX, m_dragStartPosY, scaleX, scaleY, m_dragStartRotation);
-                update();
-                event->accept();
-                return;
-            } else if (m_draggingMaskRotate) {
-                float cx = static_cast<float>(m_dragStartPosX * w);
-                float cy = static_cast<float>(m_dragStartPosY * h);
-                double angleNow = std::atan2(event->position().y() - cy, event->position().x() - cx) * 180.0 / M_PI;
-                double angleStart = std::atan2(m_dragStartPos.y() - cy, m_dragStartPos.x() - cx) * 180.0 / M_PI;
-                double dAngle = angleNow - angleStart;
-                emit maskTransformChanged(m_dragStartPosX, m_dragStartPosY, m_dragStartScaleX, m_dragStartScaleY, m_dragStartRotation + dAngle);
-                update();
-                event->accept();
-                return;
-            }
+    if (!m_editMask || width() <= 0 || height() <= 0) {
+        QOpenGLWidget::mouseMoveEvent(event);
+        return;
+    }
+    const ClipMask& mask = *m_editMask;
+    const MaskGenerator::Sample sample = editMaskSample();
 
-            int oldHover = m_hoveredPointIndex;
-            m_hoveredPointIndex = -1;
-            const double px = m_activeEditMask->evalProp(m_activeEditMask->posXCurve, m_activeEditMask->posX, m_editMaskClipTime);
-            const double py = m_activeEditMask->evalProp(m_activeEditMask->posYCurve, m_activeEditMask->posY, m_editMaskClipTime);
-            const double sx = m_activeEditMask->evalProp(m_activeEditMask->scaleXCurve, m_activeEditMask->scaleX, m_editMaskClipTime);
-            const double sy = m_activeEditMask->evalProp(m_activeEditMask->scaleYCurve, m_activeEditMask->scaleY, m_editMaskClipTime);
-            const double rotation = m_activeEditMask->evalProp(m_activeEditMask->rotationCurve, m_activeEditMask->rotation, m_editMaskClipTime);
-            QTransform transform;
-            transform.translate(px * w, py * h);
-            transform.rotate(rotation);
-            transform.scale(sx, sy);
-            for (size_t i = 0; i < m_activeEditMask->points.size(); ++i) {
-                QPointF pt = transform.map(QPointF(
-                    (m_activeEditMask->points[i].x - 0.5) * w,
-                    (m_activeEditMask->points[i].y - 0.5) * h));
-                if (QLineF(event->position(), pt).length() <= 8.0) {
-                    m_hoveredPointIndex = static_cast<int>(i);
-                    break;
+    if (m_draggedPointIndex >= 0 && m_draggedPointIndex < static_cast<int>(m_editPoints.size())) {
+        float x = 0.0f;
+        float y = 0.0f;
+        if (viewToVertex(sample, position, x, y)) {
+            auto& point = m_editPoints[static_cast<size_t>(m_draggedPointIndex)];
+            point.x = x;
+            point.y = y;
+            emit maskPathEdited(m_editPoints, mask.closed, mask.shapeType == MaskShapeType::Bezier);
+        }
+        event->accept();
+        return;
+    }
+    if (m_draggedHandlePointIndex >= 0 && m_draggedHandlePointIndex < static_cast<int>(m_editPoints.size())) {
+        float x = 0.0f;
+        float y = 0.0f;
+        if (viewToVertex(sample, position, x, y)) {
+            auto& point = m_editPoints[static_cast<size_t>(m_draggedHandlePointIndex)];
+            const float dx = x - point.x;
+            const float dy = y - point.y;
+            float& ax = m_draggingIncomingHandle ? point.inHandleX : point.outHandleX;
+            float& ay = m_draggingIncomingHandle ? point.inHandleY : point.outHandleY;
+            float& bx = m_draggingIncomingHandle ? point.outHandleX : point.inHandleX;
+            float& by = m_draggingIncomingHandle ? point.outHandleY : point.inHandleY;
+            ax = dx;
+            ay = dy;
+            // Smooth points keep their tangents aligned; Alt breaks them.
+            if (!(event->modifiers() & Qt::AltModifier)) {
+                const float opposite = std::hypot(bx, by);
+                const float length = std::hypot(dx, dy);
+                if (opposite > 1e-6f && length > 1e-6f) {
+                    bx = -dx / length * opposite;
+                    by = -dy / length * opposite;
                 }
             }
-            if (oldHover != m_hoveredPointIndex) update();
+            emit maskPathEdited(m_editPoints, mask.closed, true);
+        }
+        event->accept();
+        return;
+    }
+    if (m_draggingMaskCenter) {
+        const double dx = (event->position().x() - m_dragStartPos.x()) / width();
+        const double dy = (event->position().y() - m_dragStartPos.y()) / height();
+        emit maskTransformChanged(m_dragStartPosX + dx, m_dragStartPosY + dy,
+            m_dragStartScaleX, m_dragStartScaleY, m_dragStartRotation);
+        event->accept();
+        return;
+    }
+    if (m_draggingMaskScale) {
+        MaskGenerator::Sample start = sample;
+        start.posX = m_dragStartPosX;
+        start.posY = m_dragStartPosY;
+        start.scaleX = m_dragStartScaleX;
+        start.scaleY = m_dragStartScaleY;
+        start.rotation = m_dragStartRotation;
+        bool invertible = false;
+        const QTransform inverse = maskLocalToView(start).inverted(&invertible);
+        if (invertible && std::abs(m_dragScaleAnchor.x()) > 1e-6 && std::abs(m_dragScaleAnchor.y()) > 1e-6) {
+            const QPointF local = inverse.map(event->position());
+            double scaleX = std::clamp(m_dragStartScaleX * local.x() / m_dragScaleAnchor.x(), 0.01, 8.0);
+            double scaleY = std::clamp(m_dragStartScaleY * local.y() / m_dragScaleAnchor.y(), 0.01, 8.0);
+            if (event->modifiers() & Qt::ShiftModifier) {
+                const double uniform = std::max(scaleX / m_dragStartScaleX, scaleY / m_dragStartScaleY);
+                scaleX = std::clamp(m_dragStartScaleX * uniform, 0.01, 8.0);
+                scaleY = std::clamp(m_dragStartScaleY * uniform, 0.01, 8.0);
+            }
+            emit maskTransformChanged(m_dragStartPosX, m_dragStartPosY, scaleX, scaleY, m_dragStartRotation);
+        }
+        event->accept();
+        return;
+    }
+    if (m_draggingMaskRotate) {
+        // Angles are measured in mask-raster space so a stretched preview
+        // still rotates the mask the way it renders.
+        const QSize raster = maskRasterSize(width(), height());
+        const QPointF centerRaster(m_dragStartPosX * raster.width(), m_dragStartPosY * raster.height());
+        const QPointF now = viewToMaskRaster(event->position()) - centerRaster;
+        const QPointF start = viewToMaskRaster(m_dragStartPos) - centerRaster;
+        double delta = (std::atan2(now.y(), now.x()) - std::atan2(start.y(), start.x())) * 180.0 / M_PI;
+        double rotation = m_dragStartRotation + delta;
+        if (event->modifiers() & Qt::ShiftModifier) rotation = std::round(rotation / 15.0) * 15.0;
+        emit maskTransformChanged(m_dragStartPosX, m_dragStartPosY, m_dragStartScaleX, m_dragStartScaleY, rotation);
+        event->accept();
+        return;
+    }
+    if (m_draggingFeather) {
+        const double feather = std::max(0.0, (m_featherDragTop - event->position().y()) *
+            MaskGenerator::kReferenceHeight / std::max(1, height()));
+        emit maskFeatherChanged(std::round(feather));
+        event->accept();
+        return;
+    }
+
+    // Hover feedback.
+    const int oldHover = m_hoveredPointIndex;
+    m_hoveredPointIndex = -1;
+    if (mask.hasEditablePath()) {
+        for (size_t i = 0; i < sample.points.size(); ++i) {
+            if (QLineF(position, vertexToView(sample, sample.points[i].x, sample.points[i].y)).length() <= kVertexHitRadius) {
+                m_hoveredPointIndex = static_cast<int>(i);
+                break;
+            }
         }
     }
+    if (m_hoveredPointIndex >= 0) {
+        setCursor(Qt::PointingHandCursor);
+    } else if ((event->modifiers() & Qt::ControlModifier) && mask.hasEditablePath()) {
+        setCursor(Qt::CrossCursor);
+    } else {
+        unsetCursor();
+    }
+    if (oldHover != m_hoveredPointIndex) update();
     QOpenGLWidget::mouseMoveEvent(event);
 }
 
 void GLWidget::mouseReleaseEvent(QMouseEvent* event) {
-    if (m_maskDrawing && m_maskDrawingShape == MaskShapeType::Bezier &&
-        m_maskDrawInProgress && event->button() == Qt::LeftButton) {
-        m_maskDrawCurrent = QPointF(
-            std::clamp(event->position().x(), 0.0, static_cast<double>(width())),
-            std::clamp(event->position().y(), 0.0, static_cast<double>(height())));
-        if (width() > 0 && height() > 0) {
-            const float dx = static_cast<float>((m_maskDrawCurrent.x() - m_maskDrawStart.x()) / width());
-            const float dy = static_cast<float>((m_maskDrawCurrent.y() - m_maskDrawStart.y()) / height());
+    if (m_maskDrawing && m_maskDrawInProgress && event->button() == Qt::LeftButton) {
+        m_maskDrawCurrent = clampToWidget(event->position(), width(), height());
+        m_maskDrawInProgress = false;
+        if (width() <= 0 || height() <= 0) {
+            cancelMaskDrawing();
+            event->accept();
+            return;
+        }
+        if (m_maskFreehand) {
+            const std::vector<MaskPoint> stroke = m_maskDrawPath;
+            m_maskDrawPath = MaskPath::simplify(stroke, static_cast<float>(1.5 / std::max(width(), height())), 96);
+            finishMaskPath();
+        } else if (m_maskDrawingShape == MaskShapeType::Bezier || m_maskDrawingShape == MaskShapeType::Polygon) {
             MaskPoint point;
             point.x = static_cast<float>(m_maskDrawStart.x() / width());
             point.y = static_cast<float>(m_maskDrawStart.y() / height());
-            if (std::hypot(dx * width(), dy * height()) >= 3.0f) {
+            const float dx = static_cast<float>((m_maskDrawCurrent.x() - m_maskDrawStart.x()) / width());
+            const float dy = static_cast<float>((m_maskDrawCurrent.y() - m_maskDrawStart.y()) / height());
+            // Pen: dragging while placing a point creates a smooth vertex.
+            if (m_maskDrawingShape == MaskShapeType::Bezier &&
+                QLineF(m_maskDrawStart, m_maskDrawCurrent).length() >= 3.0) {
                 point.inHandleX = -dx;
                 point.inHandleY = -dy;
                 point.outHandleX = dx;
                 point.outHandleY = dy;
             }
             m_maskDrawPath.push_back(point);
+            update();
+        } else {
+            const QRectF rect = QRectF(m_maskDrawStart, m_maskDrawCurrent).normalized();
+            const MaskShapeType shape = m_maskDrawingShape;
+            cancelMaskDrawing();
+            if (rect.width() >= 4.0 && rect.height() >= 4.0) {
+                emit maskDrawn(shape, rect.center().x() / width(), rect.center().y() / height(),
+                    rect.width() / (0.5 * width()), rect.height() / (0.5 * height()));
+            } else {
+                emit maskEditHint("Drag in Preview to size the new mask.");
+            }
         }
-        m_maskDrawInProgress = false;
-        update();
         event->accept();
         return;
     }
 
-    if (m_maskDrawing && m_maskDrawInProgress && event->button() == Qt::LeftButton) {
-        m_maskDrawCurrent = QPointF(
-            std::clamp(event->position().x(), 0.0, static_cast<double>(width())),
-            std::clamp(event->position().y(), 0.0, static_cast<double>(height())));
-        const QRectF rect(m_maskDrawStart, m_maskDrawCurrent);
-        const QRectF normalizedRect = rect.normalized();
-        const bool hasMinimumSize = normalizedRect.width() >= 4.0 && normalizedRect.height() >= 4.0 &&
-            width() > 0 && height() > 0;
-        m_maskDrawing = false;
-        m_maskDrawInProgress = false;
-        unsetCursor();
-        if (hasMinimumSize) {
-            const double posX = normalizedRect.center().x() / width();
-            const double posY = normalizedRect.center().y() / height();
-            const double scaleX = normalizedRect.width() / (0.5 * width());
-            const double scaleY = normalizedRect.height() / (0.5 * height());
-            emit maskDrawn(m_maskDrawingShape, posX, posY, scaleX, scaleY);
-        }
-        update();
-        event->accept();
-        return;
-    }
-
-    if (m_draggedPointIndex >= 0 || m_draggedHandlePointIndex >= 0 ||
-        m_draggingMaskCenter || m_draggingMaskRotate || m_draggingMaskScale) {
-        m_draggedPointIndex = -1;
-        m_draggedHandlePointIndex = -1;
-        m_draggingMaskCenter = false;
-        m_draggingMaskRotate = false;
-        m_draggingMaskScale = false;
+    if (m_draggedPointIndex >= 0 || m_draggedHandlePointIndex >= 0 || m_draggingMaskCenter ||
+        m_draggingMaskRotate || m_draggingMaskScale || m_draggingFeather) {
+        resetMaskDragState();
         update();
         event->accept();
         return;
@@ -1559,18 +1742,99 @@ void GLWidget::mouseReleaseEvent(QMouseEvent* event) {
     QOpenGLWidget::mouseReleaseEvent(event);
 }
 
+void GLWidget::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (m_maskDrawing) {
+        if (!m_maskFreehand) finishMaskPath();
+        event->accept();
+        return;
+    }
+    if (!m_editMask || event->button() != Qt::LeftButton || width() <= 0 || height() <= 0) {
+        QOpenGLWidget::mouseDoubleClickEvent(event);
+        return;
+    }
+    const ClipMask& mask = *m_editMask;
+    const MaskGenerator::Sample sample = editMaskSample();
+    const QSize raster = maskRasterSize(width(), height());
+    const QPainterPath outline = maskLocalToView(sample).map(
+        MaskGenerator::localPath(mask, sample, raster.width(), raster.height()));
+    QPainterPathStroker stroker;
+    stroker.setWidth(kSegmentHitRadius * 2.0);
+    const bool onShape = outline.contains(event->position()) || stroker.createStroke(outline).contains(event->position());
+    if (!mask.hasEditablePath()) {
+        if (onShape) emit maskConvertToPathRequested();
+        event->accept();
+        return;
+    }
+    // Double-click on the outline adds a vertex (same as Ctrl-click).
+    float vx = 0.0f;
+    float vy = 0.0f;
+    if (stroker.createStroke(outline).contains(event->position()) && viewToVertex(sample, event->position(), vx, vy)) {
+        float t = 0.0f;
+        const int segment = MaskPath::nearestSegment(sample.points, mask.closed, vx, vy, &t);
+        std::vector<MaskPoint> edited = sample.points;
+        const int index = MaskPath::insertPoint(edited, mask.closed, segment, t);
+        if (index >= 0) {
+            emit maskEditStarted();
+            m_selectedPointIndex = index;
+            emit maskVertexInserted(segment, t);
+        }
+    }
+    event->accept();
+}
+
+bool GLWidget::event(QEvent* event) {
+    // While drawing or editing a mask vertex, Delete/Backspace/Enter/Escape
+    // belong to the preview. Without this, window shortcuts (e.g. Delete for
+    // "delete clip") would fire instead and act on the timeline.
+    if (event->type() == QEvent::ShortcutOverride) {
+        auto* keyEvent = static_cast<QKeyEvent*>(event);
+        const int key = keyEvent->key();
+        const bool editingKeys = key == Qt::Key_Delete || key == Qt::Key_Backspace ||
+            key == Qt::Key_Escape || key == Qt::Key_Return || key == Qt::Key_Enter;
+        const bool vertexSelected = m_editMask && m_editMask->hasEditablePath() && m_selectedPointIndex >= 0;
+        if (editingKeys && keyEvent->modifiers() == Qt::NoModifier && (m_maskDrawing || vertexSelected)) {
+            event->accept();
+            return true;
+        }
+    }
+    return QOpenGLWidget::event(event);
+}
+
 void GLWidget::keyPressEvent(QKeyEvent* event) {
-    if (m_maskDrawing && m_maskDrawingShape == MaskShapeType::Bezier) {
+    if (m_maskDrawing) {
         if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
             finishMaskPath();
             event->accept();
             return;
         }
         if (event->key() == Qt::Key_Escape) {
-            m_maskDrawing = false;
-            m_maskDrawInProgress = false;
-            m_maskDrawPath.clear();
-            unsetCursor();
+            cancelMaskDrawing();
+            event->accept();
+            return;
+        }
+        if ((event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Delete) && !m_maskDrawPath.empty()) {
+            m_maskDrawPath.pop_back(); // undo the last placed point
+            update();
+            event->accept();
+            return;
+        }
+    }
+    if (m_editMask && m_editMask->hasEditablePath() && m_selectedPointIndex >= 0) {
+        if (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) {
+            std::vector<MaskPoint> edited = editMaskSample().points;
+            const int removed = m_selectedPointIndex;
+            if (MaskPath::removePoint(edited, removed)) {
+                emit maskEditStarted();
+                m_selectedPointIndex = std::min(removed, static_cast<int>(edited.size()) - 1);
+                emit maskVertexRemoved(removed);
+            } else {
+                emit maskEditHint("A closed mask needs at least 3 points.");
+            }
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Escape) {
+            m_selectedPointIndex = -1;
             update();
             event->accept();
             return;
@@ -1778,22 +2042,31 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
         return fboPing;
     };
 
+    // Clip masks are rasterized in the source's aspect ratio at the output
+    // height and sampled through texture coordinates, so the same mask covers
+    // the same footage in any preview size and in export.
+    const QSize maskRaster = maskRasterSize(w, h);
+    const int maskW = maskRaster.width();
+    const int maskH = maskRaster.height();
+    const double maskPixelScale = maskH / MaskGenerator::kReferenceHeight;
+
     bool anyEffectApplied = false;
     if (hasBaseTexture && !isTransitioning && !m_decoderEffectIds.empty() &&
         maskCompositeShader && maskCompositeShader->isLinked()) {
         // Datamosh and CPU bitwise effects are baked into the decoded frame.
         // Re-blend the untouched frame through the clip mask so they honor it.
         for (const std::string& decoderEffectId : m_decoderEffectIds) {
-            const uint64_t sig = MaskGenerator::signature(w, h, m_clipMasks, m_clipMaskLocalTime, decoderEffectId);
+            const uint64_t sig = MaskGenerator::signature(
+                maskW, maskH, m_clipMasks, m_clipMaskLocalTime, decoderEffectId, false, "", maskPixelScale);
             if (sig == 0) continue;
             if (m_uploadedMaskSignature != sig) {
                 auto cached = m_maskRasterCache.find(sig);
                 if (cached == m_maskRasterCache.end()) {
                     if (m_maskRasterCache.size() > 16) m_maskRasterCache.clear();
                     cached = m_maskRasterCache.emplace(sig, MaskGenerator::renderMask(
-                        w, h, m_clipMasks, m_clipMaskLocalTime, decoderEffectId)).first;
+                        maskW, maskH, m_clipMasks, m_clipMaskLocalTime, decoderEffectId, false, "", maskPixelScale)).first;
                 }
-                uploadMaskPixels(cached->second, w, h, true);
+                uploadMaskPixels(cached->second, maskW, maskH, true);
                 m_uploadedMaskSignature = hasMaskTexture ? sig : 0;
             }
             if (!hasMaskTexture) break;
@@ -1826,7 +2099,7 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
                 // preview and export. The detector mask remains a fallback.
                 const std::string effectInstanceId = eff.instanceId.empty() ? eff.pluginId : eff.instanceId;
                 const uint64_t maskSignature = MaskGenerator::signature(
-                    w, h, m_clipMasks, m_clipMaskLocalTime, effectInstanceId, false, eff.pluginId);
+                    maskW, maskH, m_clipMasks, m_clipMaskLocalTime, effectInstanceId, false, eff.pluginId, maskPixelScale);
                 bool hasClipMask = maskSignature != 0;
                 if (hasClipMask) {
                     if (m_uploadedMaskSignature != maskSignature) {
@@ -1834,12 +2107,13 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
                         if (cached == m_maskRasterCache.end()) {
                             if (m_maskRasterCache.size() > 16) m_maskRasterCache.clear();
                             std::vector<uint8_t> pixels = MaskGenerator::renderMask(
-                                w, h, m_clipMasks, m_clipMaskLocalTime, effectInstanceId, false, eff.pluginId);
+                                maskW, maskH, m_clipMasks, m_clipMaskLocalTime, effectInstanceId, false,
+                                eff.pluginId, maskPixelScale);
                             cached = m_maskRasterCache.emplace(maskSignature, std::move(pixels)).first;
                         }
                         // MaskGenerator rasterizes with QPainter's top-left origin;
                         // video textures are uploaded bottom-up for the GL preview.
-                        uploadMaskPixels(cached->second, w, h, true);
+                        uploadMaskPixels(cached->second, maskW, maskH, true);
                         m_uploadedMaskSignature = hasMaskTexture ? maskSignature : 0;
                     }
                     hasClipMask = hasMaskTexture;
@@ -1949,6 +2223,42 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
         alphaGuardShader->release();
         writeFbo->release();
         currentTex = writeFbo->texture();
+    }
+
+    // Clip-level masks cut the layer itself (its alpha) after all effects.
+    if (!isTransitioning && clipAlphaMaskShader && clipAlphaMaskShader->isLinked()) {
+        const uint64_t clipSig = MaskGenerator::signature(
+            maskW, maskH, m_clipMasks, m_clipMaskLocalTime, "", true, "", maskPixelScale);
+        if (clipSig != 0) {
+            if (m_uploadedMaskSignature != clipSig) {
+                auto cached = m_maskRasterCache.find(clipSig);
+                if (cached == m_maskRasterCache.end()) {
+                    if (m_maskRasterCache.size() > 16) m_maskRasterCache.clear();
+                    cached = m_maskRasterCache.emplace(clipSig, MaskGenerator::renderMask(
+                        maskW, maskH, m_clipMasks, m_clipMaskLocalTime, "", true, "", maskPixelScale)).first;
+                }
+                uploadMaskPixels(cached->second, maskW, maskH, true);
+                m_uploadedMaskSignature = hasMaskTexture ? clipSig : 0;
+            }
+            if (hasMaskTexture) {
+                writeFbo = pickScratchFbo(currentTex);
+                writeFbo->bind();
+                glViewport(0, 0, w, h);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                clipAlphaMaskShader->bind();
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, currentTex);
+                clipAlphaMaskShader->setUniformValue("sourceTexture", 0);
+                glActiveTexture(GL_TEXTURE2);
+                glBindTexture(GL_TEXTURE_2D, maskTexture);
+                clipAlphaMaskShader->setUniformValue("maskTexture", 2);
+                renderQuad();
+                clipAlphaMaskShader->release();
+                writeFbo->release();
+                currentTex = writeFbo->texture();
+            }
+        }
     }
 
     if (fboFeedback && passthroughShader && passthroughShader->isLinked()) {

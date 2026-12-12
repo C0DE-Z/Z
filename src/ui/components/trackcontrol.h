@@ -28,6 +28,10 @@ signals:
     void deleteTrackRequested();
     void cutClipRequested();
     void deleteClipRequested();
+    void hideToggleRequested();
+    void lockToggleRequested();
+    void renameRequested();
+    void duplicateRequested();
 
 private:
     QListWidget* trackList;

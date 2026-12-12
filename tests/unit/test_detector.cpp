@@ -70,6 +70,11 @@ bool testMaskGeometry() {
     if (!expect(outline[16u * 64u + 16u] == 255, "outline mask should cover the detection boundary")) return false;
     if (!expect(outline[24u * 64u + 24u] == 0, "outline mask should leave the detection centre clear")) return false;
 
+    const auto esp = Detector::buildMaskFromBoxes(64, 64, boxes, 0.0f, DetectionShape::EspLine, 3.0f);
+    if (!expect(esp[8u * 64u + 28u] == 255, "ESP mask should cover the tracer line")) return false;
+    if (!expect(esp[16u * 64u + 16u] == 255, "ESP mask should include the box outline")) return false;
+    if (!expect(esp[4u * 64u + 4u] == 0, "ESP mask should leave unrelated areas clear")) return false;
+
     std::cout << "[PASS] testMaskGeometry\n";
     return true;
 }

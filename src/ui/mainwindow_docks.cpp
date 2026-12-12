@@ -15,6 +15,7 @@
 #include <QLineEdit>
 #include <QTreeWidgetItemIterator>
 #include <QFrame>
+#include <QGridLayout>
 #include <QSignalBlocker>
 #include <QStatusBar>
 
@@ -68,6 +69,10 @@ void MainWindow::createDocks() {
     connect(trackControl, &TrackControl::deleteTrackRequested, this, [this]() { deleteSelectedTrack(); });
     connect(trackControl, &TrackControl::cutClipRequested, this, [this]() { cutClipAtPlayhead(); });
     connect(trackControl, &TrackControl::deleteClipRequested, this, [this]() { deleteSelectedClip(); });
+    connect(trackControl, &TrackControl::hideToggleRequested, this, [this]() { toggleSelectedTrackHidden(); });
+    connect(trackControl, &TrackControl::lockToggleRequested, this, [this]() { toggleSelectedTrackLocked(); });
+    connect(trackControl, &TrackControl::renameRequested, this, [this]() { renameSelectedTrack(); });
+    connect(trackControl, &TrackControl::duplicateRequested, this, [this]() { duplicateSelectedTrack(); });
     projectLayout->addWidget(trackControl, 1);
 
     leftPanels << makePanel("Project", "panelProject", projectTab, Qt::LeftDockWidgetArea);
@@ -95,93 +100,171 @@ void MainWindow::createDocks() {
     auto* masksLayout = new QVBoxLayout(masksTab);
     masksLayout->setContentsMargins(8, 8, 8, 8);
     masksLayout->setSpacing(7);
-    auto* masksTitle = new QLabel("CUSTOM MASKS", masksTab);
+    auto* masksTitle = new QLabel("MASKS", masksTab);
     masksTitle->setStyleSheet("font-weight: bold; color: #FF72AA; font-size: 11px; letter-spacing: 0.5px;");
     masksLayout->addWidget(masksTitle);
-    auto* masksHint = new QLabel("Masks belong to the selected clip. Select one to edit its outline in Preview; enabled masks are reused by the clip's effects and final export.", masksTab);
+    auto* masksHint = new QLabel("Masks belong to the selected clip and combine top to bottom.", masksTab);
     masksHint->setWordWrap(true);
     masksHint->setStyleSheet("color: #918B92; font-size: 10px;");
     masksLayout->addWidget(masksHint);
 
+    auto* drawRow = new QHBoxLayout();
     customMaskShapeCombo = new QComboBox(masksTab);
     customMaskShapeCombo->addItem("Rectangle", static_cast<int>(MaskShapeType::Rectangle));
     customMaskShapeCombo->addItem("Ellipse", static_cast<int>(MaskShapeType::Ellipse));
-    customMaskShapeCombo->addItem("Freeform Polygon", static_cast<int>(MaskShapeType::Polygon));
+    customMaskShapeCombo->addItem("Polygon", static_cast<int>(MaskShapeType::Polygon));
     customMaskShapeCombo->addItem("Pen (Bézier)", static_cast<int>(MaskShapeType::Bezier));
-    masksLayout->addWidget(customMaskShapeCombo);
-    auto* maskButtons = new QHBoxLayout();
-    auto* addMaskButton = new QPushButton("+ New Mask — Draw in Preview", masksTab);
-    addMaskButton->setToolTip("Draw a rectangle or ellipse by dragging, or place Bézier points with Pen. Right-click or press Enter to finish a Pen path.");
-    auto* removeMaskButton = new QPushButton("Remove", masksTab);
-    maskButtons->addWidget(addMaskButton);
-    maskButtons->addWidget(removeMaskButton);
-    masksLayout->addLayout(maskButtons);
+    customMaskShapeCombo->addItem("Freehand", -1);
+    customMaskShapeCombo->setToolTip("Mask tool");
+    auto* addMaskButton = new QPushButton("Draw", masksTab);
+    addMaskButton->setToolTip("Draw a new mask in Preview (Esc cancels)");
+    drawRow->addWidget(customMaskShapeCombo, 1);
+    drawRow->addWidget(addMaskButton);
+    masksLayout->addLayout(drawRow);
     connect(addMaskButton, &QPushButton::clicked, this, &MainWindow::createCustomMask);
-    connect(removeMaskButton, &QPushButton::clicked, this, &MainWindow::removeSelectedCustomMask);
 
     customMaskList = new QListWidget(masksTab);
     customMaskList->setMinimumHeight(80);
     customMaskList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 4px; }");
     masksLayout->addWidget(customMaskList, 1);
     connect(customMaskList, &QListWidget::currentRowChanged, this, [this](int) { selectCustomMask(); });
+    connect(customMaskList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) { renameSelectedCustomMask(); });
 
-    customMaskEditCheck = new QCheckBox("Edit selected mask in Preview", masksTab);
-    customMaskEnabledCheck = new QCheckBox("Mask enabled", masksTab);
+    auto* listButtons = new QHBoxLayout();
+    const auto makeSmallButton = [masksTab, listButtons](const QString& text, const QString& tip) {
+        auto* button = new QPushButton(text, masksTab);
+        button->setToolTip(tip);
+        listButtons->addWidget(button);
+        return button;
+    };
+    auto* duplicateMaskButton = makeSmallButton("Duplicate", "Duplicate mask");
+    auto* maskUpButton = makeSmallButton("▲", "Move up (combines earlier)");
+    auto* maskDownButton = makeSmallButton("▼", "Move down (combines later)");
+    auto* removeMaskButton = makeSmallButton("Delete", "Delete mask");
+    masksLayout->addLayout(listButtons);
+    connect(duplicateMaskButton, &QPushButton::clicked, this, &MainWindow::duplicateSelectedCustomMask);
+    connect(maskUpButton, &QPushButton::clicked, this, [this] { moveSelectedCustomMask(-1); });
+    connect(maskDownButton, &QPushButton::clicked, this, [this] { moveSelectedCustomMask(1); });
+    connect(removeMaskButton, &QPushButton::clicked, this, &MainWindow::removeSelectedCustomMask);
+
+    // "Edit in Preview" only controls the editing overlay; "Enabled" controls
+    // whether the mask affects the rendered image.
+    customMaskEditCheck = new QCheckBox("Edit in Preview", masksTab);
+    customMaskEditCheck->setToolTip("Show the outline and handles. Does not change the render.");
+    customMaskEnabledCheck = new QCheckBox("Enabled", masksTab);
+    customMaskEnabledCheck->setToolTip("Whether this mask affects the render and export");
     customMaskInvertCheck = new QCheckBox("Invert", masksTab);
-    customMaskFeatherSlider = new QSlider(Qt::Horizontal, masksTab);
-    customMaskFeatherSlider->setRange(0, 100);
-    customMaskOpacitySlider = new QSlider(Qt::Horizontal, masksTab);
-    customMaskOpacitySlider->setRange(0, 100);
-    customMaskOpacitySlider->setValue(100);
-    customMaskExpansionSlider = new QSlider(Qt::Horizontal, masksTab);
-    customMaskExpansionSlider->setRange(-200, 200);
+    customMaskClosedCheck = new QCheckBox("Closed", masksTab);
+    customMaskClosedCheck->setToolTip("Open paths select nothing; close the path to use it");
+    auto* checkGrid = new QGridLayout();
+    checkGrid->addWidget(customMaskEditCheck, 0, 0);
+    checkGrid->addWidget(customMaskEnabledCheck, 0, 1);
+    checkGrid->addWidget(customMaskInvertCheck, 1, 0);
+    checkGrid->addWidget(customMaskClosedCheck, 1, 1);
+    masksLayout->addLayout(checkGrid);
+
     customMaskModeCombo = new QComboBox(masksTab);
-    customMaskModeCombo->addItem("Add / Union", static_cast<int>(MaskMode::Add));
+    customMaskModeCombo->addItem("Add", static_cast<int>(MaskMode::Add));
     customMaskModeCombo->addItem("Subtract", static_cast<int>(MaskMode::Subtract));
     customMaskModeCombo->addItem("Intersect", static_cast<int>(MaskMode::Intersect));
     customMaskModeCombo->addItem("Difference", static_cast<int>(MaskMode::Difference));
-    customMaskAllEffectsCheck = new QCheckBox("Apply to all effects", masksTab);
+    customMaskModeCombo->setToolTip("How this mask combines with the masks above it");
+    auto* modeRow = new QHBoxLayout();
+    modeRow->addWidget(new QLabel("Mode", masksTab));
+    modeRow->addWidget(customMaskModeCombo, 1);
+    masksLayout->addLayout(modeRow);
+
+    const auto addMaskSlider = [this, masksTab, masksLayout](const QString& title, int minimum, int maximum,
+                                                              int index, const QString& tip) {
+        auto* row = new QHBoxLayout();
+        auto* label = new QLabel(title, masksTab);
+        label->setMinimumWidth(64);
+        label->setToolTip(tip);
+        auto* slider = new QSlider(Qt::Horizontal, masksTab);
+        slider->setRange(minimum, maximum);
+        slider->setToolTip(tip);
+        auto* value = new QLabel(masksTab);
+        value->setMinimumWidth(44);
+        value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        value->setStyleSheet("color: #FFB8D2; font-family: 'JetBrains Mono', monospace; font-size: 10px;");
+        customMaskValueLabels[index] = value;
+        row->addWidget(label);
+        row->addWidget(slider, 1);
+        row->addWidget(value);
+        masksLayout->addLayout(row);
+        return slider;
+    };
+    customMaskFeatherSlider = addMaskSlider("Feather", 0, 200, 0,
+        "Edge softness in pixels at 1080p; scales with output size. Also draggable in Preview (◆ above the mask).");
+    customMaskOpacitySlider = addMaskSlider("Opacity", 0, 100, 1, "Mask strength");
+    customMaskOpacitySlider->setValue(100);
+    customMaskExpansionSlider = addMaskSlider("Expansion", -200, 200, 2,
+        "Grow (+) or shrink (−) the mask, in pixels at 1080p");
+
+    customMaskTargetCombo = new QComboBox(masksTab);
+    customMaskTargetCombo->addItem("All effects");
+    customMaskTargetCombo->addItem("Chosen effects");
+    customMaskTargetCombo->addItem("Clip (cut out)");
+    customMaskTargetCombo->setToolTip("Limit effects to the mask, or cut the clip itself to the mask");
+    auto* targetRow = new QHBoxLayout();
+    targetRow->addWidget(new QLabel("Applies to", masksTab));
+    targetRow->addWidget(customMaskTargetCombo, 1);
+    masksLayout->addLayout(targetRow);
     customMaskEffectTargets = new QListWidget(masksTab);
     customMaskEffectTargets->setSelectionMode(QAbstractItemView::MultiSelection);
-    customMaskEffectTargets->setMaximumHeight(110);
+    customMaskEffectTargets->setMaximumHeight(90);
+    customMaskEffectTargets->setToolTip("Effects limited by this mask");
     customMaskEffectTargets->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 3px; }");
-    masksLayout->addWidget(customMaskEditCheck);
-    masksLayout->addWidget(customMaskEnabledCheck);
-    masksLayout->addWidget(customMaskInvertCheck);
-    masksLayout->addWidget(new QLabel("Feather (px)", masksTab));
-    masksLayout->addWidget(customMaskFeatherSlider);
-    masksLayout->addWidget(new QLabel("Opacity (%)", masksTab));
-    masksLayout->addWidget(customMaskOpacitySlider);
-    masksLayout->addWidget(new QLabel("Expand / contract (px)", masksTab));
-    masksLayout->addWidget(customMaskExpansionSlider);
-    masksLayout->addWidget(customMaskModeCombo);
-    masksLayout->addWidget(customMaskAllEffectsCheck);
-    masksLayout->addWidget(new QLabel("Specific effect targets (multi-select)", masksTab));
     masksLayout->addWidget(customMaskEffectTargets);
-    auto* keyframeMaskButton = new QPushButton("Keyframe Mask Properties at Playhead", masksTab);
-    masksLayout->addWidget(keyframeMaskButton);
+
+    auto* keyRow = new QHBoxLayout();
+    auto* previousKeyButton = new QPushButton("◀", masksTab);
+    previousKeyButton->setToolTip("Previous mask keyframe");
+    auto* keyframeMaskButton = new QPushButton("◆ Keyframe", masksTab);
+    keyframeMaskButton->setToolTip("Key path, transform, feather, opacity and expansion at the playhead. "
+        "Once a property has keys, edits at the playhead add keys automatically.");
+    auto* removeKeyButton = new QPushButton("Remove Key", masksTab);
+    removeKeyButton->setToolTip("Delete this mask's keyframes at the playhead");
+    auto* nextKeyButton = new QPushButton("▶", masksTab);
+    nextKeyButton->setToolTip("Next mask keyframe");
+    keyRow->addWidget(previousKeyButton);
+    keyRow->addWidget(keyframeMaskButton, 1);
+    keyRow->addWidget(removeKeyButton, 1);
+    keyRow->addWidget(nextKeyButton);
+    masksLayout->addLayout(keyRow);
     connect(keyframeMaskButton, &QPushButton::clicked, this, &MainWindow::keyframeSelectedMaskTransform);
-    auto* trackedMaskButton = new QPushButton("Create Mask from Selected Detection", masksTab);
-    trackedMaskButton->setToolTip("Uses GrabCut outline tracing when OpenCV is available, then turns the selected whole-clip detection track into mask position/scale keyframes.");
-    masksLayout->addWidget(trackedMaskButton);
+    connect(removeKeyButton, &QPushButton::clicked, this, &MainWindow::removeMaskKeyframesAtPlayhead);
+    connect(previousKeyButton, &QPushButton::clicked, this, [this] { jumpToMaskKeyframe(-1); });
+    connect(nextKeyButton, &QPushButton::clicked, this, [this] { jumpToMaskKeyframe(1); });
+
+    auto* trackRow = new QHBoxLayout();
+    auto* trackedMaskButton = new QPushButton("Mask from Detection", masksTab);
+    trackedMaskButton->setToolTip("Create a mask from the object selected in Detect → Tracks (outline traced with GrabCut when available)");
+    customMaskTrackButton = new QPushButton("Track Mask", masksTab);
+    customMaskTrackButton->setToolTip("Key this mask's position and scale from the selected Detect track. "
+        "Scan the clip in Detect first. Keys stay editable; where the object is lost the mask holds.");
+    trackRow->addWidget(trackedMaskButton);
+    trackRow->addWidget(customMaskTrackButton);
+    masksLayout->addLayout(trackRow);
     connect(trackedMaskButton, &QPushButton::clicked, this, &MainWindow::createCustomMaskFromDetection);
-    auto* trackSelectedMaskButton = new QPushButton("Track Selected Mask", masksTab);
-    trackSelectedMaskButton->setToolTip("After scanning the clip in Detect, choose an object track there, select a mask here, then add position and scale keyframes to that mask.");
-    masksLayout->addWidget(trackSelectedMaskButton);
-    connect(trackSelectedMaskButton, &QPushButton::clicked, this, &MainWindow::trackSelectedCustomMaskFromDetection);
+    connect(customMaskTrackButton, &QPushButton::clicked, this, &MainWindow::trackSelectedCustomMaskFromDetection);
+
+    auto* shortcutsHint = new QLabel("Preview: Ctrl-click outline adds a point · Alt-click point toggles curve · "
+        "Del removes point · double-click a rectangle/ellipse to edit its points", masksTab);
+    shortcutsHint->setWordWrap(true);
+    shortcutsHint->setStyleSheet("color: #6E6870; font-size: 9px;");
+    masksLayout->addWidget(shortcutsHint);
+
     connect(customMaskEditCheck, &QCheckBox::toggled, this, [this](bool) { selectCustomMask(); });
-    connect(customMaskEnabledCheck, &QCheckBox::toggled, this, [this](bool) {
-        if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
-        updateSelectedCustomMask();
-    });
-    connect(customMaskInvertCheck, &QCheckBox::toggled, this, [this](bool) {
-        if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
-        updateSelectedCustomMask();
-    });
-    connect(customMaskFeatherSlider, &QSlider::valueChanged, this, [this](int) { updateSelectedCustomMask(); });
-    connect(customMaskOpacitySlider, &QSlider::valueChanged, this, [this](int) { updateSelectedCustomMask(); });
-    connect(customMaskExpansionSlider, &QSlider::valueChanged, this, [this](int) { updateSelectedCustomMask(); });
+    for (QCheckBox* check : { customMaskEnabledCheck, customMaskInvertCheck, customMaskClosedCheck }) {
+        connect(check, &QCheckBox::toggled, this, [this](bool) {
+            if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
+            updateSelectedCustomMask();
+        });
+    }
     for (QSlider* slider : { customMaskFeatherSlider, customMaskOpacitySlider, customMaskExpansionSlider }) {
+        connect(slider, &QSlider::valueChanged, this, [this](int) { updateSelectedCustomMask(); });
+        // One undo step per drag; keyboard/page steps get their own.
         connect(slider, &QSlider::sliderPressed, this, [this] {
             if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
         });
@@ -191,14 +274,12 @@ void MainWindow::createDocks() {
             }
         });
     }
-    connect(customMaskModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
-        if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
-        updateSelectedCustomMask();
-    });
-    connect(customMaskAllEffectsCheck, &QCheckBox::toggled, this, [this](bool) {
-        if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
-        updateSelectedCustomMask();
-    });
+    for (QComboBox* combo : { customMaskModeCombo, customMaskTargetCombo }) {
+        connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+            if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
+            updateSelectedCustomMask();
+        });
+    }
     connect(customMaskEffectTargets, &QListWidget::itemSelectionChanged, this, [this] {
         if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
         updateSelectedCustomMask();
@@ -285,8 +366,8 @@ void MainWindow::createDocks() {
     modelLayout->addWidget(modelButton);
     detectLayout->addLayout(modelLayout);
 
-    QPushButton* downloadModelButton = new QPushButton("Download Recommended YOLOv5x6 Model (282 MB)", detectTab);
-    downloadModelButton->setToolTip("Downloads the official highest-capacity YOLOv5 COCO ONNX model, validated at 640 px with Z's OpenCV DNN backend. Loading and inference stay on the background detection worker.");
+    QPushButton* downloadModelButton = new QPushButton("Download Recommended YOLO26x-seg Model (240 MB)", detectTab);
+    downloadModelButton->setToolTip("Downloads the YOLO26x instance-segmentation COCO ONNX model (community ONNX export, 640 px), which outlines objects instead of boxing them. Loading and inference stay on the background detection worker.");
     connect(downloadModelButton, &QPushButton::clicked, this, &MainWindow::downloadRecommendedYoloModel);
     detectLayout->addWidget(downloadModelButton);
 
@@ -461,15 +542,15 @@ void MainWindow::createDocks() {
     showDetectionCentersCheck = new QCheckBox("Show object centres", detectTab);
     connect(showDetectionCentersCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
     detectLayout->addWidget(showDetectionCentersCheck);
-    showPersonOutlineCheck = new QCheckBox("Show person silhouette guide", detectTab);
-    showPersonOutlineCheck->setChecked(true);
-    showPersonOutlineCheck->setToolTip("A clear human-shaped guide derived from the detected person box. It is not a semantic segmentation contour.");
-    connect(showPersonOutlineCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
-    detectLayout->addWidget(showPersonOutlineCheck);
-    replacePersonBoxesCheck = new QCheckBox("Use guide instead of person box", detectTab);
-    replacePersonBoxesCheck->setChecked(true);
-    connect(replacePersonBoxesCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
-    detectLayout->addWidget(replacePersonBoxesCheck);
+    showEspLinesCheck = new QCheckBox("Show ESP lines", detectTab);
+    showEspLinesCheck->setToolTip("Draws a tracer line from the bottom-centre of the frame to the bottom-centre of each detected object.");
+    connect(showEspLinesCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
+    detectLayout->addWidget(showEspLinesCheck);
+    replaceBoxesWithOutlineCheck = new QCheckBox("Use segmentation outline instead of box", detectTab);
+    replaceBoxesWithOutlineCheck->setChecked(true);
+    replaceBoxesWithOutlineCheck->setToolTip("Applies to segmentation (-seg) models, which provide an object contour.");
+    connect(replaceBoxesWithOutlineCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
+    detectLayout->addWidget(replaceBoxesWithOutlineCheck);
 
     detectionOverlayStyleCombo = new QComboBox(detectTab);
     detectionOverlayStyleCombo->addItem("Corner brackets", static_cast<int>(DetectionOverlayStyle::CornerBrackets));
@@ -521,8 +602,9 @@ void MainWindow::createDocks() {
     detectionShapeCombo->addItem("Rectangle", static_cast<int>(DetectionShape::Rectangle));
     detectionShapeCombo->addItem("Ellipse", static_cast<int>(DetectionShape::Ellipse));
     detectionShapeCombo->addItem("Outline", static_cast<int>(DetectionShape::Outline));
-    detectionShapeCombo->addItem("Segmentation outline / person guide", static_cast<int>(DetectionShape::PersonOutline));
-    detectionShapeCombo->setToolTip("Choose the background-generated shape that limits active effects. Person silhouette uses the box-derived guide when available.");
+    detectionShapeCombo->addItem("Segmentation outline", static_cast<int>(DetectionShape::Segmentation));
+    detectionShapeCombo->addItem("ESP line", static_cast<int>(DetectionShape::EspLine));
+    detectionShapeCombo->setToolTip("Choose the background-generated shape that limits active effects. Segmentation outline uses the model's object contour (-seg models); ESP line draws the box outline plus a tracer line from the frame bottom-centre.");
     addCombo("Mask shape", detectionShapeCombo);
     connect(detectionShapeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
         refreshDetectionMask();
@@ -615,62 +697,38 @@ void MainWindow::createDocks() {
     connect(glWidget, &GLWidget::maskEditStarted, this, [] {
         AppState::instance().pushUndoState();
     });
-    connect(glWidget, &GLWidget::maskPointMoved, this, [this](int pointIndex, float newX, float newY) {
-        ProjectClip* clip = currentClip();
-        if (!clip || !customMaskList || !customMaskList->currentItem()) return;
-        const std::string maskId = customMaskList->currentItem()->data(Qt::UserRole).toString().toStdString();
-        const auto it = std::find_if(clip->masks.begin(), clip->masks.end(), [&maskId](const ClipMask& mask) { return mask.id == maskId; });
-        if (it == clip->masks.end() || pointIndex < 0 || pointIndex >= static_cast<int>(it->points.size())) return;
-        it->points[static_cast<size_t>(pointIndex)].x = newX;
-        it->points[static_cast<size_t>(pointIndex)].y = newY;
-        // Re-selecting the edit mask here would cancel the active drag, so only
-        // refresh the renderer's mask copy; a full scrub would re-decode the frame.
-        glWidget->setClipMasks(clip->masks, std::clamp(currentPlayhead - clip->timelineStart, 0.0, clip->sourceDuration));
+    connect(glWidget, &GLWidget::maskPathEdited, this,
+        [this](const std::vector<MaskPoint>& points, bool closed, bool curved) { applyMaskPathEdit(points, closed, curved); });
+    connect(glWidget, &GLWidget::maskVertexInserted, this, [this](int segment, float t) { insertMaskVertex(segment, t); });
+    connect(glWidget, &GLWidget::maskVertexRemoved, this, [this](int index) { removeMaskVertex(index); });
+    connect(glWidget, &GLWidget::maskFeatherChanged, this, [this](double feather) { setSelectedMaskFeather(feather); });
+    connect(glWidget, &GLWidget::maskConvertToPathRequested, this, &MainWindow::convertSelectedMaskToPath);
+    connect(glWidget, &GLWidget::maskEditHint, this, [this](const QString& message) {
+        if (statusBar()) statusBar()->showMessage(message, 3500);
     });
-    connect(glWidget, &GLWidget::maskPointHandleMoved, this,
-        [this](int pointIndex, bool incoming, float offsetX, float offsetY) {
-            ProjectClip* clip = currentClip();
-            if (!clip || !customMaskList || !customMaskList->currentItem()) return;
-            const std::string maskId = customMaskList->currentItem()->data(Qt::UserRole).toString().toStdString();
-            const auto it = std::find_if(clip->masks.begin(), clip->masks.end(),
-                [&maskId](const ClipMask& mask) { return mask.id == maskId; });
-            if (it == clip->masks.end() || pointIndex < 0 ||
-                pointIndex >= static_cast<int>(it->points.size())) return;
-            auto& point = it->points[static_cast<size_t>(pointIndex)];
-            if (incoming) {
-                point.inHandleX = offsetX;
-                point.inHandleY = offsetY;
-            } else {
-                point.outHandleX = offsetX;
-                point.outHandleY = offsetY;
-            }
-            glWidget->setClipMasks(clip->masks,
-                std::clamp(currentPlayhead - clip->timelineStart, 0.0, clip->sourceDuration));
-        });
     connect(glWidget, &GLWidget::maskDrawn, this,
         [this](MaskShapeType shape, double posX, double posY, double scaleX, double scaleY) {
             createCustomMaskFromPreview(shape, posX, posY, scaleX, scaleY);
         });
     connect(glWidget, &GLWidget::maskPathDrawn, this,
-        [this](const std::vector<MaskPoint>& points) { createCustomMaskFromPreviewPath(points); });
+        [this](const std::vector<MaskPoint>& points, MaskShapeType shape) { createCustomMaskFromPreviewPath(points, shape); });
     connect(glWidget, &GLWidget::maskTransformChanged, this, [this](double posX, double posY, double scaleX, double scaleY, double rotation) {
-        ProjectClip* clip = currentClip();
-        if (!clip || !customMaskList || !customMaskList->currentItem()) return;
-        const std::string maskId = customMaskList->currentItem()->data(Qt::UserRole).toString().toStdString();
-        const auto it = std::find_if(clip->masks.begin(), clip->masks.end(), [&maskId](const ClipMask& mask) { return mask.id == maskId; });
-        if (it == clip->masks.end()) return;
-        const double localTime = std::clamp(currentPlayhead - clip->timelineStart, 0.0, clip->sourceDuration);
+        ProjectClip* clip = nullptr;
+        ClipMask* mask = selectedCustomMask(&clip);
+        if (!mask) return;
+        const double localTime = clipLocalPlayhead(*clip);
         const auto applyTransformValue = [localTime](AnimationCurve& curve, double& base, double value) {
             if (curve.getKeyframes().empty()) base = value;
             else curve.insertKeyframe(localTime, value);
         };
-        applyTransformValue(it->posXCurve, it->posX, posX);
-        applyTransformValue(it->posYCurve, it->posY, posY);
-        applyTransformValue(it->scaleXCurve, it->scaleX, scaleX);
-        applyTransformValue(it->scaleYCurve, it->scaleY, scaleY);
-        applyTransformValue(it->rotationCurve, it->rotation, rotation);
-        glWidget->setEditMaskClipTime(localTime);
-        glWidget->setClipMasks(clip->masks, localTime);
+        // Only touch the values that changed so a move does not key rotation.
+        const MaskGenerator::Sample current = MaskGenerator::sample(*mask, localTime);
+        if (std::abs(current.posX - posX) > 1e-9) applyTransformValue(mask->posXCurve, mask->posX, posX);
+        if (std::abs(current.posY - posY) > 1e-9) applyTransformValue(mask->posYCurve, mask->posY, posY);
+        if (std::abs(current.scaleX - scaleX) > 1e-9) applyTransformValue(mask->scaleXCurve, mask->scaleX, scaleX);
+        if (std::abs(current.scaleY - scaleY) > 1e-9) applyTransformValue(mask->scaleYCurve, mask->scaleY, scaleY);
+        if (std::abs(current.rotation - rotation) > 1e-9) applyTransformValue(mask->rotationCurve, mask->rotation, rotation);
+        syncMaskToPreview(*clip);
     });
 
     for (int i = 1; i < leftPanels.size(); ++i) tabifyDockWidget(leftPanels.first(), leftPanels[i]);
@@ -796,9 +854,11 @@ void MainWindow::createDocks() {
         selectClip(trackIndex, clipIndex);
     });
     connect(timelinePanel, &Timeline::fileDropped, this, [this](int trackIndex, double dropTime, const QString& filePath) {
+        if (rejectIfTrackLocked(trackIndex)) return;
         importMediaFile(filePath, trackIndex, dropTime);
     });
     connect(timelinePanel, &Timeline::effectDropped, this, [this](int trackIndex, double dropTime, const QString& effectName) {
+        if (rejectIfTrackLocked(trackIndex)) return;
         QString pluginId;
         bool isTransition = false;
         if (effectsBrowser) {
@@ -855,10 +915,13 @@ void MainWindow::createDocks() {
             syncEffectStackToRenderer();
         }
     });
+    // A click that only selects a clip must not create an undo step, so the
+    // snapshot is taken on the first real move.
     connect(timelinePanel, &Timeline::clipMoveStarted, this, [this]() {
-        AppState::instance().pushUndoState();
+        clipMoveUndoPending = true;
     });
     connect(timelinePanel, &Timeline::clipMoveFinished, this, [this]() {
+        clipMoveUndoPending = false;
         auto& tracks = Project::instance().getTracks();
         for (auto& track : tracks) {
             sortTrackClips(track);
@@ -871,6 +934,12 @@ void MainWindow::createDocks() {
         if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size())) return;
         auto& track = tracks[trackIndex];
         if (clipIndex < 0 || clipIndex >= static_cast<int>(track.clips.size())) return;
+        if (rejectIfTrackLocked(trackIndex)) return;
+        if (std::abs(track.clips[clipIndex].timelineStart - std::max(0.0, newTimelineStart)) < 1e-9) return;
+        if (clipMoveUndoPending) {
+            AppState::instance().pushUndoState();
+            clipMoveUndoPending = false;
+        }
 
         auto& clip = track.clips[clipIndex];
         clip.timelineStart = std::max(0.0, newTimelineStart);
@@ -883,6 +952,11 @@ void MainWindow::createDocks() {
         auto& tracks = Project::instance().getTracks();
         if (fromTrack < 0 || fromTrack >= static_cast<int>(tracks.size())) return;
         if (toTrack < 0 || toTrack > static_cast<int>(tracks.size())) return;
+        if (rejectIfTrackLocked(fromTrack) || rejectIfTrackLocked(toTrack)) return;
+        if (clipMoveUndoPending) {
+            AppState::instance().pushUndoState();
+            clipMoveUndoPending = false;
+        }
 
         if (toTrack == static_cast<int>(tracks.size())) {
             TimelineTrack newT;
@@ -917,6 +991,7 @@ void MainWindow::createDocks() {
     });
 
     connect(timelinePanel, &Timeline::deleteClipRequested, this, [this](int trackIndex, int clipIndex) {
+        if (rejectIfTrackLocked(trackIndex)) return;
         AppState::instance().pushUndoState();
         auto& tracks = Project::instance().getTracks();
         if (trackIndex >= 0 && trackIndex < static_cast<int>(tracks.size())) {

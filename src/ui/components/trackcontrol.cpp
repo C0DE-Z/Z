@@ -1,5 +1,6 @@
 #include "trackcontrol.h"
 #include <QGridLayout>
+#include <QColor>
 
 TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     this->setObjectName("tracksContainer");
@@ -13,7 +14,8 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     layout->addWidget(title);
 
     trackList = new QListWidget(this);
-    trackList->setToolTip("Select a track to edit its clips and effects");
+    trackList->setToolTip("Video tracks lower in this list (higher V number) are in front.\n"
+        "Preview shows the front-most visible clip at the playhead. Double-click to rename.");
     layout->addWidget(trackList, 1);
 
     QWidget* toolbar = new QWidget(this);
@@ -28,6 +30,10 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     QPushButton* deleteTrackButton = new QPushButton("Del Track", toolbar);
     QPushButton* cutClipButton = new QPushButton("Cut Clip", toolbar);
     QPushButton* deleteClipButton = new QPushButton("Del Clip", toolbar);
+    QPushButton* hideButton = new QPushButton("Hide", toolbar);
+    QPushButton* lockButton = new QPushButton("Lock", toolbar);
+    QPushButton* renameButton = new QPushButton("Rename", toolbar);
+    QPushButton* duplicateButton = new QPushButton("Duplicate", toolbar);
 
     newVideoTrackButton->setToolTip("Add a video track");
     newAudioTrackButton->setToolTip("Add an audio track");
@@ -36,6 +42,10 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     deleteTrackButton->setToolTip("Delete selected track");
     cutClipButton->setToolTip("Cut clip at playhead (C)");
     deleteClipButton->setToolTip("Delete selected clip (Del)");
+    hideButton->setToolTip("Show/hide the selected video track in Preview and export");
+    lockButton->setToolTip("Lock/unlock the selected track against edits");
+    renameButton->setToolTip("Rename the selected track");
+    duplicateButton->setToolTip("Duplicate the selected track with its clips, effects and masks");
 
     toolbarLayout->addWidget(newVideoTrackButton, 0, 0);
     toolbarLayout->addWidget(newAudioTrackButton, 0, 1);
@@ -44,6 +54,10 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     toolbarLayout->addWidget(deleteTrackButton, 0, 4);
     toolbarLayout->addWidget(cutClipButton, 1, 0, 1, 2);
     toolbarLayout->addWidget(deleteClipButton, 1, 2, 1, 2);
+    toolbarLayout->addWidget(hideButton, 2, 0);
+    toolbarLayout->addWidget(lockButton, 2, 1);
+    toolbarLayout->addWidget(renameButton, 2, 2);
+    toolbarLayout->addWidget(duplicateButton, 2, 3, 1, 2);
 
     layout->addWidget(toolbar);
 
@@ -55,6 +69,11 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     connect(deleteTrackButton, &QPushButton::clicked, this, &TrackControl::deleteTrackRequested);
     connect(cutClipButton, &QPushButton::clicked, this, &TrackControl::cutClipRequested);
     connect(deleteClipButton, &QPushButton::clicked, this, &TrackControl::deleteClipRequested);
+    connect(hideButton, &QPushButton::clicked, this, &TrackControl::hideToggleRequested);
+    connect(lockButton, &QPushButton::clicked, this, &TrackControl::lockToggleRequested);
+    connect(renameButton, &QPushButton::clicked, this, &TrackControl::renameRequested);
+    connect(duplicateButton, &QPushButton::clicked, this, &TrackControl::duplicateRequested);
+    connect(trackList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) { emit renameRequested(); });
 }
 
 void TrackControl::populateTracks(const std::vector<TimelineTrack>& tracks) {
@@ -69,7 +88,11 @@ void TrackControl::populateTracks(const std::vector<TimelineTrack>& tracks) {
         const QString prefix = isAudio ? "A" : "V";
         const QString fallback = isAudio ? "Audio" : "Video";
         const QString name = track.name.empty() ? fallback : QString::fromStdString(track.name);
-        trackList->addItem(QString("%1%2  %3").arg(prefix).arg(number).arg(name));
+        QString text = QString("%1%2  %3").arg(prefix).arg(number).arg(name);
+        if (track.hidden) text += "  · hidden";
+        if (track.locked) text += "  · locked";
+        auto* item = new QListWidgetItem(text, trackList);
+        if (track.hidden) item->setForeground(QColor("#6E6870"));
     }
     trackList->blockSignals(oldState);
 }

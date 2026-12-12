@@ -65,10 +65,10 @@
 
 namespace {
 constexpr auto kLatestReleaseApi = "https://api.github.com/repos/C0DE-Z/Z/releases/latest";
-constexpr auto kRecommendedYoloModelName = "YOLOv5x6";
-constexpr auto kRecommendedYoloModelFileName = "yolov5x6.onnx";
-constexpr auto kRecommendedYoloModelUrl = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5x6.onnx";
-constexpr qsizetype kMinimumRecommendedYoloModelBytes = 250 * 1024 * 1024;
+constexpr auto kRecommendedYoloModelName = "YOLO26x-seg";
+constexpr auto kRecommendedYoloModelFileName = "yolo26x-seg.onnx";
+constexpr auto kRecommendedYoloModelUrl = "https://huggingface.co/zwh20081/yolo26-onnx/resolve/main/yolo26x-seg.onnx";
+constexpr qsizetype kMinimumRecommendedYoloModelBytes = 230 * 1024 * 1024;
 
 std::optional<std::array<int, 3>> parseSemanticVersion(QString version) {
     version = version.trimmed();
@@ -711,6 +711,21 @@ void MainWindow::refreshTrackList() {
     refreshCustomMaskList();
 }
 
+namespace {
+// Numbered because list order is the combination order.
+QString maskListLabel(const ClipMask& mask, int number) {
+    const QString mode = mask.mode == MaskMode::Add ? "Add" :
+        mask.mode == MaskMode::Subtract ? "Subtract" :
+        mask.mode == MaskMode::Intersect ? "Intersect" : "Difference";
+    QString text = QString("%1. %2   %3").arg(number).arg(QString::fromStdString(mask.name), mode);
+    if (mask.inverted) text += " · inv";
+    if (mask.maskSourceClip) text += " · clip";
+    if (mask.hasAnyKeyframes()) text += " ◆";
+    if (!mask.enabled) text += "  (off)";
+    return text;
+}
+} // namespace
+
 void MainWindow::refreshCustomMaskList() {
     if (!customMaskList) return;
     const QString previousId = customMaskList->currentItem()
@@ -721,14 +736,17 @@ void MainWindow::refreshCustomMaskList() {
         customMaskList->clear();
         if (clip) {
             int selectedRow = -1;
+            int number = 0;
             for (const auto& mask : clip->masks) {
                 const QString id = QString::fromStdString(mask.id);
                 const QString shape = mask.shapeType == MaskShapeType::Rectangle ? "Rectangle" :
                     mask.shapeType == MaskShapeType::Ellipse ? "Ellipse" :
-                    mask.shapeType == MaskShapeType::Bezier ? "Bezier" : "Polygon";
-                auto* item = new QListWidgetItem(QString("%1  ·  %2%3")
-                    .arg(QString::fromStdString(mask.name), shape, mask.enabled ? "" : "  (disabled)"), customMaskList);
+                    mask.shapeType == MaskShapeType::Bezier ? "Bézier" : "Polygon";
+                const QString text = maskListLabel(mask, ++number);
+                auto* item = new QListWidgetItem(text, customMaskList);
                 item->setData(Qt::UserRole, id);
+                item->setToolTip(QString("%1 mask. Double-click to rename.").arg(shape));
+                if (!mask.enabled) item->setForeground(QColor("#6E6870"));
                 if (!previousId.isEmpty() && id == previousId) selectedRow = customMaskList->count() - 1;
             }
             if (selectedRow < 0 && customMaskList->count() > 0) selectedRow = 0;
@@ -736,120 +754,153 @@ void MainWindow::refreshCustomMaskList() {
         }
     }
     selectCustomMask();
+    updateEffectMaskBadges();
+}
+
+ClipMask* MainWindow::selectedCustomMask(ProjectClip** clipOut) {
+    ProjectClip* clip = currentClip();
+    if (clipOut) *clipOut = clip;
+    if (!clip || !customMaskList || !customMaskList->currentItem()) return nullptr;
+    const std::string id = customMaskList->currentItem()->data(Qt::UserRole).toString().toStdString();
+    const auto it = std::find_if(clip->masks.begin(), clip->masks.end(), [&id](const ClipMask& mask) { return mask.id == id; });
+    return it != clip->masks.end() ? &*it : nullptr;
+}
+
+double MainWindow::clipLocalPlayhead(const ProjectClip& clip) const {
+    return std::clamp(currentPlayhead - clip.timelineStart, 0.0, clip.sourceDuration);
+}
+
+std::string MainWindow::uniqueMaskId(const ProjectClip& clip) const {
+    int number = static_cast<int>(clip.masks.size()) + 1;
+    std::string id;
+    do {
+        id = "mask_" + clip.id + "_" + std::to_string(number++);
+    } while (std::any_of(clip.masks.begin(), clip.masks.end(), [&id](const ClipMask& mask) { return mask.id == id; }));
+    return id;
+}
+
+void MainWindow::addMaskToClip(ProjectClip& clip, ClipMask mask, const QString& message) {
+    const QString id = QString::fromStdString(mask.id);
+    AppState::instance().pushUndoState();
+    clip.masks.push_back(std::move(mask));
+    refreshCustomMaskList();
+    for (int row = 0; row < customMaskList->count(); ++row) {
+        if (customMaskList->item(row)->data(Qt::UserRole).toString() == id) {
+            customMaskList->setCurrentRow(row);
+            break;
+        }
+    }
+    if (customMaskEditCheck) customMaskEditCheck->setChecked(true);
+    selectCustomMask();
+    onTimelineScrubbed(currentPlayhead);
+    if (statusBar() && !message.isEmpty()) statusBar()->showMessage(message, 4500);
+}
+
+void MainWindow::syncMaskToPreview(const ProjectClip& clip) {
+    if (!glWidget) return;
+    const double localTime = clipLocalPlayhead(clip);
+    glWidget->setEditMaskClipTime(localTime);
+    glWidget->setClipMasks(clip.masks, localTime);
+    if (timelinePanel) timelinePanel->update();
 }
 
 void MainWindow::selectCustomMask() {
-    ProjectClip* clip = currentClip();
-    ClipMask* selectedMask = nullptr;
-    if (clip && customMaskList && customMaskList->currentItem()) {
-        const std::string id = customMaskList->currentItem()->data(Qt::UserRole).toString().toStdString();
-        const auto it = std::find_if(clip->masks.begin(), clip->masks.end(), [&id](const ClipMask& mask) { return mask.id == id; });
-        if (it != clip->masks.end()) selectedMask = &*it;
-    }
-
+    ProjectClip* clip = nullptr;
+    ClipMask* selectedMask = selectedCustomMask(&clip);
     const bool hasSelection = selectedMask != nullptr;
     syncingCustomMaskControls = true;
     const std::array<QWidget*, 9> maskControls = {
         customMaskEditCheck, customMaskEnabledCheck, customMaskInvertCheck,
         customMaskFeatherSlider, customMaskOpacitySlider, customMaskExpansionSlider,
-        customMaskModeCombo, customMaskAllEffectsCheck, customMaskEffectTargets
+        customMaskModeCombo, customMaskTargetCombo, customMaskEffectTargets
     };
     for (QWidget* control : maskControls) {
         if (control) control->setEnabled(hasSelection);
     }
+    if (customMaskClosedCheck) customMaskClosedCheck->setEnabled(hasSelection && selectedMask->hasEditablePath());
     if (hasSelection) {
+        // Controls show the value at the playhead, which is what an edit changes.
+        const double localTime = clipLocalPlayhead(*clip);
+        const MaskGenerator::Sample sample = MaskGenerator::sample(*selectedMask, localTime);
         if (customMaskEnabledCheck) customMaskEnabledCheck->setChecked(selectedMask->enabled);
         if (customMaskInvertCheck) customMaskInvertCheck->setChecked(selectedMask->inverted);
-        if (customMaskFeatherSlider) customMaskFeatherSlider->setValue(static_cast<int>(std::round(selectedMask->feather)));
-        if (customMaskOpacitySlider) customMaskOpacitySlider->setValue(static_cast<int>(std::round(selectedMask->opacity * 100.0)));
-        if (customMaskExpansionSlider) customMaskExpansionSlider->setValue(static_cast<int>(std::round(selectedMask->expansion)));
+        if (customMaskClosedCheck) customMaskClosedCheck->setChecked(selectedMask->closed);
+        if (customMaskFeatherSlider) customMaskFeatherSlider->setValue(static_cast<int>(std::round(sample.feather)));
+        if (customMaskOpacitySlider) customMaskOpacitySlider->setValue(static_cast<int>(std::round(sample.opacity * 100.0)));
+        if (customMaskExpansionSlider) customMaskExpansionSlider->setValue(static_cast<int>(std::round(sample.expansion)));
         if (customMaskModeCombo) {
             const int row = customMaskModeCombo->findData(static_cast<int>(selectedMask->mode));
             if (row >= 0) customMaskModeCombo->setCurrentIndex(row);
         }
-        if (customMaskAllEffectsCheck) {
-            customMaskAllEffectsCheck->setChecked(selectedMask->targetEffectIds.empty());
+        if (customMaskTargetCombo) {
+            customMaskTargetCombo->setCurrentIndex(selectedMask->maskSourceClip ? 2
+                : (selectedMask->targetEffectIds.empty() ? 0 : 1));
         }
         if (customMaskEffectTargets) {
             const QSignalBlocker blocker(customMaskEffectTargets);
             customMaskEffectTargets->clear();
-            if (clip) {
-                for (const auto& effect : clip->effects) {
-                    auto* item = new QListWidgetItem(customMaskEffectTargets);
-                    const std::string instanceId = effect.instanceId.empty() ? effect.pluginId : effect.instanceId;
-                    const QString shortId = QString::fromStdString(
-                        instanceId.substr(0, std::min<size_t>(8, instanceId.size())));
-                    item->setText(QString("%1 · %2")
-                        .arg(effectDisplayNameForId(QString::fromStdString(effect.pluginId)), shortId));
-                    item->setData(Qt::UserRole, QString::fromStdString(instanceId));
-                    item->setToolTip(QString("Effect instance: %1").arg(QString::fromStdString(instanceId)));
-                    const bool applies = selectedMask->targetEffectIds.empty() ||
-                        std::find(selectedMask->targetEffectIds.begin(), selectedMask->targetEffectIds.end(), instanceId) !=
-                            selectedMask->targetEffectIds.end() ||
-                        std::find(selectedMask->targetEffectIds.begin(), selectedMask->targetEffectIds.end(), effect.pluginId) !=
-                            selectedMask->targetEffectIds.end();
-                    item->setSelected(applies);
+            for (const auto& effect : clip->effects) {
+                auto* item = new QListWidgetItem(customMaskEffectTargets);
+                const std::string instanceId = effect.instanceId.empty() ? effect.pluginId : effect.instanceId;
+                // Two instances of one effect need telling apart; one does not.
+                const auto sameEffect = std::count_if(clip->effects.begin(), clip->effects.end(),
+                    [&effect](const AppliedEffect& other) { return other.pluginId == effect.pluginId; });
+                QString label = effectDisplayNameForId(QString::fromStdString(effect.pluginId));
+                if (sameEffect > 1) {
+                    label += QString(" #%1").arg(customMaskEffectTargets->count());
                 }
+                item->setText(label);
+                item->setData(Qt::UserRole, QString::fromStdString(instanceId));
+                const auto& targets = selectedMask->targetEffectIds;
+                const bool applies = std::find(targets.begin(), targets.end(), instanceId) != targets.end() ||
+                    std::find(targets.begin(), targets.end(), effect.pluginId) != targets.end();
+                item->setSelected(applies);
             }
-            customMaskEffectTargets->setEnabled(selectedMask->enabled && !selectedMask->targetEffectIds.empty());
+            customMaskEffectTargets->setEnabled(selectedMask->enabled && !selectedMask->maskSourceClip &&
+                customMaskTargetCombo && customMaskTargetCombo->currentIndex() == 1);
         }
+        if (customMaskTrackButton) customMaskTrackButton->setEnabled(true);
     } else if (customMaskEditCheck) {
         customMaskEditCheck->setChecked(false);
+    }
+    if (customMaskFeatherSlider && customMaskValueLabels[0]) {
+        customMaskValueLabels[0]->setText(QString("%1 px").arg(customMaskFeatherSlider->value()));
+        customMaskValueLabels[1]->setText(QString("%1%").arg(customMaskOpacitySlider->value()));
+        customMaskValueLabels[2]->setText(QString("%1 px").arg(customMaskExpansionSlider->value()));
     }
     syncingCustomMaskControls = false;
 
     if (glWidget) {
         glWidget->setActiveEditMask(hasSelection && customMaskEditCheck && customMaskEditCheck->isChecked()
             ? selectedMask : nullptr);
-        const double localTime = hasSelection && clip
-            ? std::clamp(currentPlayhead - clip->timelineStart, 0.0, clip->sourceDuration) : 0.0;
-        glWidget->setEditMaskClipTime(localTime);
+        glWidget->setEditMaskClipTime(hasSelection ? clipLocalPlayhead(*clip) : 0.0);
     }
 }
 
 void MainWindow::createCustomMask() {
     ProjectClip* clip = currentClip();
     if (!clip) {
-        if (statusBar()) statusBar()->showMessage("Select a video clip before creating a mask.", 3000);
+        if (statusBar()) statusBar()->showMessage("Select a video clip first.", 3000);
         return;
     }
-
-    const auto shape = customMaskShapeCombo
-        ? static_cast<MaskShapeType>(customMaskShapeCombo->currentData().toInt()) : MaskShapeType::Rectangle;
-    if (shape == MaskShapeType::Rectangle || shape == MaskShapeType::Ellipse ||
-        shape == MaskShapeType::Bezier) {
-        if (glWidget) glWidget->beginMaskDrawing(shape);
-        if (statusBar()) {
-            const QString message = shape == MaskShapeType::Rectangle
-                ? "Drag in Preview to draw the new rectangle mask."
-                : shape == MaskShapeType::Ellipse
-                    ? "Drag in Preview to draw the new ellipse mask."
-                    : "Click-drag to place smooth Bézier points; click the first point, right-click, or press Enter to finish.";
-            statusBar()->showMessage(message, 6000);
-        }
-        return;
+    if (!glWidget) return;
+    // Tool data: shape enum, or -1 for freehand.
+    const int tool = customMaskShapeCombo ? customMaskShapeCombo->currentData().toInt() : 0;
+    const bool freehand = tool < 0;
+    const auto shape = freehand ? MaskShapeType::Polygon : static_cast<MaskShapeType>(tool);
+    glWidget->beginMaskDrawing(shape, freehand);
+    if (!statusBar()) return;
+    QString message;
+    if (freehand) {
+        message = "Freehand: drag in Preview to draw the outline.";
+    } else if (shape == MaskShapeType::Polygon) {
+        message = "Polygon: click to place corners. Click the first point or press Enter to close.";
+    } else if (shape == MaskShapeType::Bezier) {
+        message = "Pen: click for corners, drag for curves. Click the first point or press Enter to close.";
+    } else {
+        message = "Drag in Preview to draw the mask.";
     }
-
-    AppState::instance().pushUndoState();
-    const int number = static_cast<int>(clip->masks.size()) + 1;
-    const std::string id = "mask_" + clip->id + "_" + std::to_string(number);
-    const std::string name = "Mask " + std::to_string(number);
-    ClipMask mask;
-    const std::vector<MaskPoint> points = {
-        {0.30f, 0.30f, 0, 0, 0, 0}, {0.70f, 0.30f, 0, 0, 0, 0},
-        {0.70f, 0.70f, 0, 0, 0, 0}, {0.30f, 0.70f, 0, 0, 0, 0}
-    };
-    mask = MaskGenerator::createPolygonMask(id, points, name);
-    clip->masks.push_back(std::move(mask));
-    refreshCustomMaskList();
-    for (int row = 0; row < customMaskList->count(); ++row) {
-        if (customMaskList->item(row)->data(Qt::UserRole).toString() == QString::fromStdString(id)) {
-            customMaskList->setCurrentRow(row);
-            break;
-        }
-    }
-    if (customMaskEditCheck) customMaskEditCheck->setChecked(true);
-    onTimelineScrubbed(currentPlayhead);
+    statusBar()->showMessage(message + " Esc cancels.", 8000);
 }
 
 void MainWindow::createCustomMaskFromPreview(
@@ -860,13 +911,9 @@ void MainWindow::createCustomMaskFromPreview(
     double scaleY) {
     ProjectClip* clip = currentClip();
     if (!clip) return;
-
-    const int number = static_cast<int>(clip->masks.size()) + 1;
-    std::string id = "mask_" + clip->id + "_" + std::to_string(number);
-    while (std::any_of(clip->masks.begin(), clip->masks.end(), [&id](const ClipMask& mask) { return mask.id == id; })) {
-        id += "_";
-    }
-    const std::string name = (shape == MaskShapeType::Ellipse ? "Ellipse " : "Rectangle ") + std::to_string(number);
+    const std::string id = uniqueMaskId(*clip);
+    const std::string name = (shape == MaskShapeType::Ellipse ? "Ellipse " : "Rectangle ") +
+        std::to_string(clip->masks.size() + 1);
     ClipMask mask = shape == MaskShapeType::Ellipse
         ? MaskGenerator::createEllipseMask(id, name)
         : MaskGenerator::createRectangleMask(id, name);
@@ -874,53 +921,19 @@ void MainWindow::createCustomMaskFromPreview(
     mask.posY = std::clamp(posY, 0.0, 1.0);
     mask.scaleX = std::clamp(scaleX, 0.01, 2.0);
     mask.scaleY = std::clamp(scaleY, 0.01, 2.0);
-
-    AppState::instance().pushUndoState();
-    clip->masks.push_back(std::move(mask));
-    refreshCustomMaskList();
-    for (int row = 0; row < customMaskList->count(); ++row) {
-        if (customMaskList->item(row)->data(Qt::UserRole).toString() == QString::fromStdString(id)) {
-            customMaskList->setCurrentRow(row);
-            break;
-        }
-    }
-    if (customMaskEditCheck) customMaskEditCheck->setChecked(true);
-    if (customMaskShapeCombo) {
-        const int shapeIndex = customMaskShapeCombo->findData(static_cast<int>(shape));
-        if (shapeIndex >= 0) customMaskShapeCombo->setCurrentIndex(shapeIndex);
-    }
-    if (glWidget) glWidget->setActiveEditMask(&clip->masks.back());
-    onTimelineScrubbed(currentPlayhead);
-    if (statusBar()) statusBar()->showMessage("Mask created. Drag its centre, points, or rotation handle to refine it.", 4000);
+    addMaskToClip(*clip, std::move(mask),
+        "Mask added. Drag to move; double-click it to edit points.");
 }
 
-void MainWindow::createCustomMaskFromPreviewPath(const std::vector<MaskPoint>& points) {
+void MainWindow::createCustomMaskFromPreviewPath(const std::vector<MaskPoint>& points, MaskShapeType shape) {
     ProjectClip* clip = currentClip();
     if (!clip || points.size() < 3) return;
-
-    const int number = static_cast<int>(clip->masks.size()) + 1;
-    std::string id = "mask_" + clip->id + "_" + std::to_string(number);
-    while (std::any_of(clip->masks.begin(), clip->masks.end(),
-        [&id](const ClipMask& mask) { return mask.id == id; })) {
-        id += "_";
-    }
+    const std::string prefix = shape == MaskShapeType::Bezier ? "Pen " : "Path ";
     ClipMask mask = MaskGenerator::createPolygonMask(
-        id, points, "Pen " + std::to_string(number));
-    mask.shapeType = MaskShapeType::Bezier;
-
-    AppState::instance().pushUndoState();
-    clip->masks.push_back(std::move(mask));
-    refreshCustomMaskList();
-    for (int row = 0; row < customMaskList->count(); ++row) {
-        if (customMaskList->item(row)->data(Qt::UserRole).toString() == QString::fromStdString(id)) {
-            customMaskList->setCurrentRow(row);
-            break;
-        }
-    }
-    if (customMaskEditCheck) customMaskEditCheck->setChecked(true);
-    onTimelineScrubbed(currentPlayhead);
-    if (statusBar()) statusBar()->showMessage(
-        "Bézier mask created. Drag its points and handles to refine the curve.", 4500);
+        uniqueMaskId(*clip), points, prefix + std::to_string(clip->masks.size() + 1));
+    mask.shapeType = shape == MaskShapeType::Bezier ? MaskShapeType::Bezier : MaskShapeType::Polygon;
+    addMaskToClip(*clip, std::move(mask),
+        "Mask added. Ctrl-click the outline to add points, Alt-click a point for curve/corner, Delete removes it.");
 }
 
 void MainWindow::createCustomMaskFromDetection() {
@@ -1068,12 +1081,28 @@ void MainWindow::trackSelectedCustomMaskFromDetection() {
         return;
     }
 
+    // Where the detector lost the object (a gap much longer than the scan
+    // interval), hold the last tracked position instead of inventing motion.
+    std::sort(keys.begin(), keys.end(), [](const TransformSample& a, const TransformSample& b) { return a.time < b.time; });
+    std::vector<double> intervals;
+    for (size_t i = 1; i < keys.size(); ++i) intervals.push_back(keys[i].time - keys[i - 1].time);
+    double typicalInterval = 0.0;
+    if (!intervals.empty()) {
+        std::nth_element(intervals.begin(), intervals.begin() + intervals.size() / 2, intervals.end());
+        typicalInterval = intervals[intervals.size() / 2];
+    }
+    int lostSpans = 0;
     AppState::instance().pushUndoState();
-    for (const auto& key : keys) {
-        maskIt->posXCurve.insertKeyframe(key.time, key.x);
-        maskIt->posYCurve.insertKeyframe(key.time, key.y);
-        maskIt->scaleXCurve.insertKeyframe(key.time, key.sx);
-        maskIt->scaleYCurve.insertKeyframe(key.time, key.sy);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& key = keys[i];
+        const bool gapFollows = typicalInterval > 0.0 && i + 1 < keys.size() &&
+            keys[i + 1].time - key.time > typicalInterval * 2.5;
+        if (gapFollows) ++lostSpans;
+        const InterpolationMode mode = gapFollows ? InterpolationMode::Step : InterpolationMode::Linear;
+        maskIt->posXCurve.insertKeyframe(key.time, key.x, mode);
+        maskIt->posYCurve.insertKeyframe(key.time, key.y, mode);
+        maskIt->scaleXCurve.insertKeyframe(key.time, key.sx, mode);
+        maskIt->scaleYCurve.insertKeyframe(key.time, key.sy, mode);
     }
     const double localTime = std::clamp(currentPlayhead - clip->timelineStart, 0.0, clip->sourceDuration);
     if (glWidget) {
@@ -1081,90 +1110,305 @@ void MainWindow::trackSelectedCustomMaskFromDetection() {
         glWidget->setEditMaskClipTime(localTime);
     }
     if (timelinePanel) timelinePanel->update();
-    if (statusBar()) statusBar()->showMessage(
-        QString("Tracked mask '%1' with %2 position/scale keys.").arg(QString::fromStdString(maskIt->name)).arg(keys.size()), 4500);
+    refreshCustomMaskList();
+    QString message = QString("Tracked '%1': %2 keys.").arg(QString::fromStdString(maskIt->name)).arg(keys.size());
+    if (lostSpans > 0) {
+        message += QString(" Object lost in %1 span(s); the mask holds there — check and correct by hand.").arg(lostSpans);
+    }
+    if (statusBar()) statusBar()->showMessage(message, 7000);
 }
 
 void MainWindow::removeSelectedCustomMask() {
-    ProjectClip* clip = currentClip();
-    if (!clip || !customMaskList || !customMaskList->currentItem()) return;
-    const std::string id = customMaskList->currentItem()->data(Qt::UserRole).toString().toStdString();
-    const auto it = std::find_if(clip->masks.begin(), clip->masks.end(), [&id](const ClipMask& mask) { return mask.id == id; });
-    if (it == clip->masks.end()) return;
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask) return;
+    const std::string id = mask->id;
     AppState::instance().pushUndoState();
-    clip->masks.erase(it);
+    clip->masks.erase(std::remove_if(clip->masks.begin(), clip->masks.end(),
+        [&id](const ClipMask& m) { return m.id == id; }), clip->masks.end());
     if (glWidget) glWidget->setActiveEditMask(nullptr);
     refreshCustomMaskList();
     onTimelineScrubbed(currentPlayhead);
 }
 
+namespace {
+// Edits a possibly animated value: with keys, it keys the playhead (auto-key,
+// as in the preview); otherwise it changes the static value.
+void setAnimatedValue(AnimationCurve& curve, double& base, double value, double localTime) {
+    if (curve.getKeyframes().empty()) {
+        base = value;
+    } else {
+        curve.insertKeyframe(localTime, value);
+    }
+}
+} // namespace
+
 void MainWindow::updateSelectedCustomMask() {
     if (syncingCustomMaskControls) return;
-    ProjectClip* clip = currentClip();
-    if (!clip || !customMaskList || !customMaskList->currentItem()) return;
-    const std::string id = customMaskList->currentItem()->data(Qt::UserRole).toString().toStdString();
-    const auto it = std::find_if(clip->masks.begin(), clip->masks.end(), [&id](const ClipMask& mask) { return mask.id == id; });
-    if (it == clip->masks.end()) return;
+    ProjectClip* clip = nullptr;
+    ClipMask* it = selectedCustomMask(&clip);
+    if (!it) return;
+    const double localTime = clipLocalPlayhead(*clip);
 
     if (customMaskEnabledCheck) it->enabled = customMaskEnabledCheck->isChecked();
     if (customMaskInvertCheck) it->inverted = customMaskInvertCheck->isChecked();
-    if (customMaskFeatherSlider) it->feather = customMaskFeatherSlider->value();
-    if (customMaskOpacitySlider) it->opacity = customMaskOpacitySlider->value() / 100.0;
-    if (customMaskExpansionSlider) it->expansion = customMaskExpansionSlider->value();
+    if (customMaskClosedCheck && it->hasEditablePath()) it->closed = customMaskClosedCheck->isChecked();
+    const MaskGenerator::Sample current = MaskGenerator::sample(*it, localTime);
+    // Only write values the user changed so untouched animated properties
+    // do not gain keys.
+    if (customMaskFeatherSlider && customMaskFeatherSlider->value() != static_cast<int>(std::round(current.feather))) {
+        setAnimatedValue(it->featherCurve, it->feather, customMaskFeatherSlider->value(), localTime);
+    }
+    if (customMaskOpacitySlider && customMaskOpacitySlider->value() != static_cast<int>(std::round(current.opacity * 100.0))) {
+        setAnimatedValue(it->opacityCurve, it->opacity, customMaskOpacitySlider->value() / 100.0, localTime);
+    }
+    if (customMaskExpansionSlider && customMaskExpansionSlider->value() != static_cast<int>(std::round(current.expansion))) {
+        setAnimatedValue(it->expansionCurve, it->expansion, customMaskExpansionSlider->value(), localTime);
+    }
     if (customMaskModeCombo) it->mode = static_cast<MaskMode>(customMaskModeCombo->currentData().toInt());
-    if (customMaskAllEffectsCheck && customMaskAllEffectsCheck->isChecked()) {
+
+    const int target = customMaskTargetCombo ? customMaskTargetCombo->currentIndex() : 0;
+    it->maskSourceClip = target == 2;
+    if (target == 0) {
         it->targetEffectIds.clear();
-    } else if (customMaskEffectTargets) {
+    } else if (target == 1 && customMaskEffectTargets) {
         it->targetEffectIds.clear();
         for (int row = 0; row < customMaskEffectTargets->count(); ++row) {
             const auto* item = customMaskEffectTargets->item(row);
             if (item->isSelected()) it->targetEffectIds.push_back(item->data(Qt::UserRole).toString().toStdString());
         }
-        if (it->targetEffectIds.empty() && customMaskAllEffectsCheck) {
-            const QSignalBlocker blocker(customMaskAllEffectsCheck);
-            customMaskAllEffectsCheck->setChecked(true);
-        }
-    }
-    if (glWidget) {
-        glWidget->setActiveEditMask(customMaskEditCheck && customMaskEditCheck->isChecked() ? &*it : nullptr);
-        const double localTime = std::clamp(currentPlayhead - clip->timelineStart, 0.0, clip->sourceDuration);
-        glWidget->setEditMaskClipTime(localTime);
-        glWidget->setClipMasks(clip->masks, localTime);
     }
     if (customMaskEffectTargets) {
-        customMaskEffectTargets->setEnabled(it->enabled && !it->targetEffectIds.empty());
+        customMaskEffectTargets->setEnabled(it->enabled && target == 1);
     }
-    if (customMaskList->currentItem()) {
-        customMaskList->currentItem()->setText(QString("%1  ·  %2%3")
-            .arg(QString::fromStdString(it->name),
-                it->shapeType == MaskShapeType::Rectangle ? "Rectangle" :
-                it->shapeType == MaskShapeType::Ellipse ? "Ellipse" :
-                it->shapeType == MaskShapeType::Bezier ? "Bezier" : "Polygon",
-                it->enabled ? "" : "  (disabled)"));
+    if (customMaskValueLabels[0]) {
+        customMaskValueLabels[0]->setText(QString("%1 px").arg(customMaskFeatherSlider->value()));
+        customMaskValueLabels[1]->setText(QString("%1%").arg(customMaskOpacitySlider->value()));
+        customMaskValueLabels[2]->setText(QString("%1 px").arg(customMaskExpansionSlider->value()));
     }
+    if (glWidget) {
+        glWidget->setActiveEditMask(customMaskEditCheck && customMaskEditCheck->isChecked() ? it : nullptr);
+    }
+    syncMaskToPreview(*clip);
+
+    // Update this row's label only; rebuilding lists here would re-enter the
+    // signal handlers that called us.
+    if (customMaskList && customMaskList->currentItem()) {
+        QListWidgetItem* item = customMaskList->currentItem();
+        item->setText(maskListLabel(*it, customMaskList->currentRow() + 1));
+        item->setForeground(it->enabled ? customMaskList->palette().color(QPalette::Text) : QColor("#6E6870"));
+    }
+    updateEffectMaskBadges();
 }
 
 void MainWindow::keyframeSelectedMaskTransform() {
-    ProjectClip* clip = currentClip();
-    if (!clip || !customMaskList || !customMaskList->currentItem()) return;
-    const std::string id = customMaskList->currentItem()->data(Qt::UserRole).toString().toStdString();
-    const auto it = std::find_if(clip->masks.begin(), clip->masks.end(), [&id](const ClipMask& mask) { return mask.id == id; });
-    if (it == clip->masks.end()) return;
-    const double localTime = std::clamp(currentPlayhead - clip->timelineStart, 0.0, clip->sourceDuration);
-    const auto valueAtPlayhead = [localTime](const AnimationCurve& curve, double base) {
-        return curve.getKeyframes().empty() ? base : curve.evaluate(localTime);
-    };
-    it->posXCurve.insertKeyframe(localTime, valueAtPlayhead(it->posXCurve, it->posX));
-    it->posYCurve.insertKeyframe(localTime, valueAtPlayhead(it->posYCurve, it->posY));
-    it->scaleXCurve.insertKeyframe(localTime, valueAtPlayhead(it->scaleXCurve, it->scaleX));
-    it->scaleYCurve.insertKeyframe(localTime, valueAtPlayhead(it->scaleYCurve, it->scaleY));
-    it->rotationCurve.insertKeyframe(localTime, valueAtPlayhead(it->rotationCurve, it->rotation));
-    it->featherCurve.insertKeyframe(localTime, valueAtPlayhead(it->featherCurve, it->feather));
-    it->opacityCurve.insertKeyframe(localTime, valueAtPlayhead(it->opacityCurve, it->opacity));
-    it->expansionCurve.insertKeyframe(localTime, valueAtPlayhead(it->expansionCurve, it->expansion));
-    if (timelinePanel) timelinePanel->update();
-    if (glWidget) glWidget->setClipMasks(clip->masks, localTime);
-    if (statusBar()) statusBar()->showMessage("Mask transform and feather keyframes added at the playhead.", 2500);
+    ProjectClip* clip = nullptr;
+    ClipMask* it = selectedCustomMask(&clip);
+    if (!it) return;
+    AppState::instance().pushUndoState();
+    const double localTime = clipLocalPlayhead(*clip);
+    const MaskGenerator::Sample sample = MaskGenerator::sample(*it, localTime);
+    it->posXCurve.insertKeyframe(localTime, sample.posX);
+    it->posYCurve.insertKeyframe(localTime, sample.posY);
+    it->scaleXCurve.insertKeyframe(localTime, sample.scaleX);
+    it->scaleYCurve.insertKeyframe(localTime, sample.scaleY);
+    it->rotationCurve.insertKeyframe(localTime, sample.rotation);
+    it->featherCurve.insertKeyframe(localTime, sample.feather);
+    it->opacityCurve.insertKeyframe(localTime, sample.opacity);
+    it->expansionCurve.insertKeyframe(localTime, sample.expansion);
+    if (it->hasEditablePath()) MaskPath::setKeyframe(it->pathKeyframes, localTime, sample.points);
+    syncMaskToPreview(*clip);
+    refreshCustomMaskList();
+    if (statusBar()) statusBar()->showMessage(it->hasEditablePath()
+        ? "Mask keyframe set (path, transform, feather, opacity, expansion)."
+        : "Mask keyframe set (transform, feather, opacity, expansion).", 2500);
+}
+
+void MainWindow::removeMaskKeyframesAtPlayhead() {
+    ProjectClip* clip = nullptr;
+    ClipMask* it = selectedCustomMask(&clip);
+    if (!it) return;
+    const double localTime = clipLocalPlayhead(*clip);
+    constexpr double tolerance = 0.02;
+    std::vector<AnimationCurve*> curves = { &it->posXCurve, &it->posYCurve, &it->scaleXCurve, &it->scaleYCurve,
+        &it->rotationCurve, &it->featherCurve, &it->opacityCurve, &it->expansionCurve };
+    const bool any = MaskPath::hasKeyframeAt(it->pathKeyframes, localTime, tolerance) ||
+        std::any_of(curves.begin(), curves.end(), [=](AnimationCurve* c) { return c->hasKeyframeAt(localTime, tolerance); });
+    if (!any) {
+        if (statusBar()) statusBar()->showMessage("No mask keyframe at the playhead.", 2500);
+        return;
+    }
+    AppState::instance().pushUndoState();
+    // Removing the last key of a property keeps its current value as the
+    // static value, so the mask does not jump back to an old setting.
+    const MaskGenerator::Sample sample = MaskGenerator::sample(*it, localTime);
+    const std::array<double*, 8> bases = { &it->posX, &it->posY, &it->scaleX, &it->scaleY,
+        &it->rotation, &it->feather, &it->opacity, &it->expansion };
+    const std::array<double, 8> values = { sample.posX, sample.posY, sample.scaleX, sample.scaleY,
+        sample.rotation, sample.feather, sample.opacity, sample.expansion };
+    for (size_t i = 0; i < curves.size(); ++i) {
+        curves[i]->removeKeyframeAt(localTime, tolerance);
+        if (curves[i]->getKeyframes().empty()) *bases[i] = values[i];
+    }
+    MaskPath::removeKeyframe(it->pathKeyframes, localTime, tolerance);
+    if (it->pathKeyframes.empty() && it->hasEditablePath()) it->points = sample.points;
+    syncMaskToPreview(*clip);
+    refreshCustomMaskList();
+    if (statusBar()) statusBar()->showMessage("Mask keyframe removed.", 2000);
+}
+
+void MainWindow::jumpToMaskKeyframe(int direction) {
+    ProjectClip* clip = nullptr;
+    ClipMask* it = selectedCustomMask(&clip);
+    if (!it) return;
+    std::vector<double> times;
+    for (const AnimationCurve* curve : { &it->posXCurve, &it->posYCurve, &it->scaleXCurve, &it->scaleYCurve,
+             &it->rotationCurve, &it->featherCurve, &it->opacityCurve, &it->expansionCurve }) {
+        for (const auto& key : curve->getKeyframes()) times.push_back(key.time);
+    }
+    for (const auto& key : it->pathKeyframes) times.push_back(key.time);
+    const double localTime = clipLocalPlayhead(*clip);
+    double best = direction > 0 ? std::numeric_limits<double>::max() : -std::numeric_limits<double>::max();
+    bool found = false;
+    for (double t : times) {
+        if (direction > 0 && t > localTime + 1e-3 && t < best) { best = t; found = true; }
+        if (direction < 0 && t < localTime - 1e-3 && t > best) { best = t; found = true; }
+    }
+    if (!found) {
+        if (statusBar()) statusBar()->showMessage(direction > 0 ? "No later mask keyframe." : "No earlier mask keyframe.", 2000);
+        return;
+    }
+    onTimelineScrubbed(clip->timelineStart + best);
+    selectCustomMask();
+}
+
+void MainWindow::applyMaskPathEdit(const std::vector<MaskPoint>& points, bool closed, bool curved) {
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask || !mask->hasEditablePath() || points.size() < 2) return;
+    if (curved && mask->shapeType == MaskShapeType::Polygon &&
+        std::any_of(points.begin(), points.end(), [](const MaskPoint& p) { return MaskPath::isSmooth(p); })) {
+        mask->shapeType = MaskShapeType::Bezier;
+    }
+    mask->closed = closed;
+    if (mask->pathKeyframes.empty()) {
+        mask->points = points;
+    } else {
+        MaskPath::setKeyframe(mask->pathKeyframes, clipLocalPlayhead(*clip), points);
+    }
+    syncMaskToPreview(*clip);
+}
+
+void MainWindow::insertMaskVertex(int segment, float t) {
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask || !mask->hasEditablePath()) return;
+    // Insert into the base path and every key with the same topology so the
+    // path stays interpolable.
+    const size_t count = mask->evalPoints(clipLocalPlayhead(*clip)).size();
+    if (mask->points.size() == count) MaskPath::insertPoint(mask->points, mask->closed, segment, t);
+    for (auto& key : mask->pathKeyframes) {
+        if (key.points.size() == count) MaskPath::insertPoint(key.points, mask->closed, segment, t);
+    }
+    syncMaskToPreview(*clip);
+}
+
+void MainWindow::removeMaskVertex(int index) {
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask || !mask->hasEditablePath()) return;
+    const size_t count = mask->evalPoints(clipLocalPlayhead(*clip)).size();
+    if (mask->points.size() == count) MaskPath::removePoint(mask->points, index);
+    for (auto& key : mask->pathKeyframes) {
+        if (key.points.size() == count) MaskPath::removePoint(key.points, index);
+    }
+    syncMaskToPreview(*clip);
+}
+
+void MainWindow::setSelectedMaskFeather(double feather) {
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask) return;
+    setAnimatedValue(mask->featherCurve, mask->feather, std::clamp(feather, 0.0, 400.0), clipLocalPlayhead(*clip));
+    if (customMaskFeatherSlider) {
+        const QSignalBlocker blocker(customMaskFeatherSlider);
+        customMaskFeatherSlider->setValue(static_cast<int>(std::round(feather)));
+        if (customMaskValueLabels[0]) customMaskValueLabels[0]->setText(QString("%1 px").arg(customMaskFeatherSlider->value()));
+    }
+    syncMaskToPreview(*clip);
+}
+
+void MainWindow::convertSelectedMaskToPath() {
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask || mask->hasEditablePath()) return;
+    AppState::instance().pushUndoState();
+    MaskGenerator::convertToPath(*mask);
+    if (glWidget && customMaskEditCheck && customMaskEditCheck->isChecked()) glWidget->setActiveEditMask(mask);
+    syncMaskToPreview(*clip);
+    refreshCustomMaskList();
+    if (statusBar()) statusBar()->showMessage("Converted to an editable path.", 2500);
+}
+
+void MainWindow::renameSelectedCustomMask() {
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask) return;
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, "Rename Mask", "Name:", QLineEdit::Normal,
+        QString::fromStdString(mask->name), &ok).trimmed();
+    if (!ok || name.isEmpty() || name.toStdString() == mask->name) return;
+    AppState::instance().pushUndoState();
+    mask->name = name.toStdString();
+    refreshCustomMaskList();
+}
+
+void MainWindow::duplicateSelectedCustomMask() {
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask) return;
+    ClipMask copy = *mask;
+    copy.id = uniqueMaskId(*clip);
+    copy.name += " copy";
+    addMaskToClip(*clip, std::move(copy), "Mask duplicated.");
+}
+
+void MainWindow::moveSelectedCustomMask(int direction) {
+    ProjectClip* clip = nullptr;
+    ClipMask* mask = selectedCustomMask(&clip);
+    if (!mask) return;
+    const auto index = static_cast<int>(mask - clip->masks.data());
+    const int target = index + direction;
+    if (target < 0 || target >= static_cast<int>(clip->masks.size())) return;
+    AppState::instance().pushUndoState();
+    std::swap(clip->masks[static_cast<size_t>(index)], clip->masks[static_cast<size_t>(target)]);
+    refreshCustomMaskList();
+    syncMaskToPreview(*clip);
+}
+
+void MainWindow::updateEffectMaskBadges() {
+    if (!activeEffectsList) return;
+    const ProjectClip* clip = currentClip();
+    for (int row = 0; row < activeEffectsList->count(); ++row) {
+        QListWidgetItem* item = activeEffectsList->item(row);
+        const QString baseName = item->data(Qt::UserRole + 2).toString();
+        if (baseName.isEmpty()) continue;
+        const std::string instanceId = item->data(Qt::UserRole + 1).toString().toStdString();
+        const std::string pluginId = item->data(Qt::UserRole).toString().toStdString();
+        QStringList maskNames;
+        if (clip && clip->useClipEffects) {
+            for (const auto& mask : clip->masks) {
+                if (!mask.enabled || mask.maskSourceClip || mask.targetEffectIds.empty()) continue;
+                const auto& targets = mask.targetEffectIds;
+                if (std::find(targets.begin(), targets.end(), instanceId) != targets.end() ||
+                    std::find(targets.begin(), targets.end(), pluginId) != targets.end()) {
+                    maskNames << QString::fromStdString(mask.name);
+                }
+            }
+        }
+        item->setText(maskNames.isEmpty() ? baseName : QString("%1   ◐ %2").arg(baseName, maskNames.join(", ")));
+        item->setToolTip(maskNames.isEmpty() ? QString() : "Masked by: " + maskNames.join(", "));
+    }
 }
 
 void MainWindow::sortTrackClips(TimelineTrack& track) {
@@ -1269,13 +1513,113 @@ void MainWindow::moveSelectedTrack(int direction) {
     selectTrackIndex(target);
 }
 
-void MainWindow::deleteSelectedTrack() {
+bool MainWindow::rejectIfTrackLocked(int trackIndex) {
+    const auto& tracks = Project::instance().getTracks();
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || !tracks[trackIndex].locked) return false;
+    if (statusBar()) statusBar()->showMessage(
+        QString("Track \"%1\" is locked. Unlock it to edit.").arg(QString::fromStdString(tracks[trackIndex].name)), 3000);
+    return true;
+}
+
+void MainWindow::toggleSelectedTrackHidden() {
+    auto& tracks = Project::instance().getTracks();
+    const int index = trackControl ? trackControl->getSelectedTrack() : -1;
+    if (index < 0 || index >= static_cast<int>(tracks.size())) return;
+    if (tracks[index].type == TimelineTrackType::Audio) {
+        if (statusBar()) statusBar()->showMessage("Only video tracks can be hidden.", 2500);
+        return;
+    }
     AppState::instance().pushUndoState();
+    tracks[index].hidden = !tracks[index].hidden;
+    refreshTrackList();
+    trackControl->selectTrack(index);
+    if (timelinePanel) timelinePanel->update();
+    onTimelineScrubbed(currentPlayhead);
+}
+
+void MainWindow::toggleSelectedTrackLocked() {
+    auto& tracks = Project::instance().getTracks();
+    const int index = trackControl ? trackControl->getSelectedTrack() : -1;
+    if (index < 0 || index >= static_cast<int>(tracks.size())) return;
+    AppState::instance().pushUndoState();
+    tracks[index].locked = !tracks[index].locked;
+    refreshTrackList();
+    trackControl->selectTrack(index);
+    if (timelinePanel) timelinePanel->update();
+}
+
+void MainWindow::renameSelectedTrack() {
+    auto& tracks = Project::instance().getTracks();
+    const int index = trackControl ? trackControl->getSelectedTrack() : -1;
+    if (index < 0 || index >= static_cast<int>(tracks.size())) return;
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, "Rename Track", "Name:", QLineEdit::Normal,
+        QString::fromStdString(tracks[index].name), &ok).trimmed();
+    if (!ok || name.isEmpty() || name.toStdString() == tracks[index].name) return;
+    AppState::instance().pushUndoState();
+    tracks[index].name = name.toStdString();
+    refreshTrackList();
+    trackControl->selectTrack(index);
+    if (timelinePanel) timelinePanel->update();
+}
+
+void MainWindow::duplicateSelectedTrack() {
+    auto& tracks = Project::instance().getTracks();
+    const int index = trackControl ? trackControl->getSelectedTrack() : -1;
+    if (index < 0 || index >= static_cast<int>(tracks.size())) return;
+    TimelineTrack copy = tracks[index];
+    int nextId = 1;
+    for (const auto& track : tracks) nextId = std::max(nextId, track.id + 1);
+    copy.id = nextId;
+    copy.name += " copy";
+    copy.locked = false;
+    // New identities for clips and effect instances. Media stays shared
+    // (mediaId), links are dropped so the copy edits independently, and mask
+    // targets/transitions are remapped to the new ids.
+    const std::string suffix = "_dup" + std::to_string(nextId);
+    std::map<std::string, std::string> clipIds;
+    for (auto& clip : copy.clips) {
+        if (clip.mediaId.empty()) clip.mediaId = clip.id;
+        clipIds[clip.id] = clip.id + suffix;
+        clip.id += suffix;
+        clip.linkId.clear();
+        std::map<std::string, std::string> effectIds;
+        for (auto& effect : clip.effects) {
+            const std::string newId = effect.instanceId + suffix;
+            effectIds[effect.instanceId] = newId;
+            effect.instanceId = newId;
+        }
+        for (auto& mask : clip.masks) {
+            mask.id += suffix;
+            for (auto& target : mask.targetEffectIds) {
+                const auto found = effectIds.find(target);
+                if (found != effectIds.end()) target = found->second;
+            }
+        }
+    }
+    for (auto& effect : copy.effects) effect.instanceId += suffix;
+    for (auto& transition : copy.transitions) {
+        transition.id += suffix;
+        if (clipIds.count(transition.leftClipId)) transition.leftClipId = clipIds[transition.leftClipId];
+        if (clipIds.count(transition.rightClipId)) transition.rightClipId = clipIds[transition.rightClipId];
+    }
+    AppState::instance().pushUndoState();
+    tracks.insert(tracks.begin() + index + 1, std::move(copy));
+    refreshTrackList();
+    selectTrackIndex(index + 1);
+    if (timelinePanel) timelinePanel->update();
+    onTimelineScrubbed(currentPlayhead);
+    if (statusBar()) statusBar()->showMessage("Track duplicated (it is in front of the original).", 3000);
+}
+
+void MainWindow::deleteSelectedTrack() {
     auto& tracks = Project::instance().getTracks();
     if (!trackControl || tracks.empty()) return;
 
     int index = trackControl->getSelectedTrack();
     if (index < 0 || index >= static_cast<int>(tracks.size())) return;
+    if (rejectIfTrackLocked(index)) return;
+    AppState::instance().pushUndoState();
 
     tracks.erase(tracks.begin() + index);
     if (tracks.empty()) {
@@ -1311,8 +1655,13 @@ void MainWindow::deleteSelectedClip() {
     }
 
     if (selectedClipId.isEmpty()) return;
-    AppState::instance().pushUndoState();
     auto& tracks = Project::instance().getTracks();
+    for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
+        const bool owns = std::any_of(tracks[t].clips.begin(), tracks[t].clips.end(),
+            [this](const ProjectClip& c) { return c.id == selectedClipId.toStdString(); });
+        if (owns && rejectIfTrackLocked(t)) return;
+    }
+    AppState::instance().pushUndoState();
     for (auto& track : tracks) {
         auto it = std::remove_if(track.clips.begin(), track.clips.end(),
                                  [this](const ProjectClip& c) { return c.id == selectedClipId.toStdString(); });
@@ -1341,7 +1690,6 @@ void MainWindow::cutClipAtPlayhead() {
         togglePlayback();
     }
 
-    AppState::instance().pushUndoState();
     auto& tracks = Project::instance().getTracks();
     if (tracks.empty()) {
         if (wasPlaying) togglePlayback();
@@ -1350,6 +1698,11 @@ void MainWindow::cutClipAtPlayhead() {
 
     int index = trackControl ? trackControl->getSelectedTrack() : 0;
     if (index < 0 || index >= static_cast<int>(tracks.size())) index = 0;
+    if (rejectIfTrackLocked(index)) {
+        if (wasPlaying) togglePlayback();
+        return;
+    }
+    AppState::instance().pushUndoState();
 
     auto& track = tracks[index];
     ProjectClip* clip = clipAtTime(track, currentPlayhead);
@@ -1890,8 +2243,10 @@ void MainWindow::onTimelineScrubbed(double time) {
     const ProjectClip* transLeftClip = nullptr;
     const ProjectClip* transRightClip = nullptr;
     const auto& tracks = Project::instance().getTracks();
+    // Stacking: the last video track in the list is in front. The front-most
+    // visible clip at the playhead is shown; hidden tracks never contribute.
     for (auto it = tracks.rbegin(); it != tracks.rend(); ++it) {
-        if (it->type == TimelineTrackType::Audio) continue;
+        if (it->type == TimelineTrackType::Audio || it->hidden) continue;
             for (const auto& trans : it->transitions) {
             const ProjectClip* left = nullptr;
             const ProjectClip* right = nullptr;
@@ -2089,8 +2444,8 @@ void MainWindow::applyDetectionOverlayOptions() {
     options.showTrails = !showDetectionTrailsCheck || showDetectionTrailsCheck->isChecked();
     options.showLinks = showDetectionLinksCheck && showDetectionLinksCheck->isChecked();
     options.showCenters = showDetectionCentersCheck && showDetectionCentersCheck->isChecked();
-    options.showPersonOutline = !showPersonOutlineCheck || showPersonOutlineCheck->isChecked();
-    options.replacePersonBoxesWithOutline = !replacePersonBoxesCheck || replacePersonBoxesCheck->isChecked();
+    options.showEspLines = showEspLinesCheck && showEspLinesCheck->isChecked();
+    options.replaceBoxesWithOutline = !replaceBoxesWithOutlineCheck || replaceBoxesWithOutlineCheck->isChecked();
     options.lineWidth = detectionLineWidthSlider ? detectionLineWidthSlider->value() : 2;
     options.fillOpacity = detectionFillOpacitySlider ? detectionFillOpacitySlider->value() : 0;
     options.labelPointSize = detectionLabelSizeSlider ? detectionLabelSizeSlider->value() : 15;
@@ -3354,6 +3709,8 @@ void MainWindow::refreshActiveEffectsList() {
         }
         auto* item = new QListWidgetItem(effectDisplayNameForId(id), activeEffectsList);
         item->setData(Qt::UserRole, id);
+        item->setData(Qt::UserRole + 1, QString::fromStdString(eff.instanceId));
+        item->setData(Qt::UserRole + 2, effectDisplayNameForId(id));
         if (!selectedId.isEmpty() && id == selectedId) {
             restoreRow = activeEffectsList->count() - 1;
         }

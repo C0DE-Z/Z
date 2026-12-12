@@ -5,6 +5,7 @@
 #include <vector>
 #include <map>
 #include "core/keyframe.h"
+#include "core/maskpath.h"
 #include "engine/pluginmanager.h"
 #include <QJsonObject>
 #include <QJsonArray>
@@ -30,15 +31,6 @@ enum class MaskMode {
     Subtract,
     Intersect,
     Difference
-};
-
-struct MaskPoint {
-    float x = 0.5f; // normalized 0..1
-    float y = 0.5f;
-    float inHandleX = 0.0f;  // relative to (x, y)
-    float inHandleY = 0.0f;
-    float outHandleX = 0.0f;
-    float outHandleY = 0.0f;
 };
 
 struct ClipMask {
@@ -70,8 +62,10 @@ struct ClipMask {
     AnimationCurve opacityCurve;
     AnimationCurve expansionCurve;
 
-    // Control vertices
+    // Control vertices. When pathKeyframes is non-empty the animated path
+    // replaces these base vertices (see MaskPath::evaluate).
     std::vector<MaskPoint> points;
+    std::vector<MaskPathKeyframe> pathKeyframes;
 
     // Targeting: empty = all effects on clip
     std::vector<std::string> targetEffectIds;
@@ -80,7 +74,25 @@ struct ClipMask {
     double evalProp(const AnimationCurve& curve, double defaultVal, double localTime) const {
         return curve.getKeyframes().empty() ? defaultVal : curve.evaluate(localTime);
     }
+    std::vector<MaskPoint> evalPoints(double localTime, bool* topologyHeld = nullptr) const {
+        return MaskPath::evaluate(pathKeyframes, points, localTime, topologyHeld);
+    }
+    // Rectangle and ellipse masks are parametric; only path shapes expose vertices.
+    bool hasEditablePath() const {
+        return shapeType == MaskShapeType::Polygon || shapeType == MaskShapeType::Bezier;
+    }
+    bool hasAnyKeyframes() const {
+        for (const AnimationCurve* curve : { &posXCurve, &posYCurve, &scaleXCurve, &scaleYCurve,
+                 &rotationCurve, &featherCurve, &opacityCurve, &expansionCurve }) {
+            if (!curve->getKeyframes().empty()) return true;
+        }
+        return !pathKeyframes.empty();
+    }
 };
+
+// Shifts every mask animation key so that clip-local time `newStart` becomes 0.
+// Used when a clip is cut so the right half continues the same animation.
+void retimeMask(ClipMask& mask, double newStart);
 
 struct ProjectClip {
     std::string id;
@@ -123,6 +135,10 @@ struct TimelineTrack {
     int id;
     std::string name;
     TimelineTrackType type = TimelineTrackType::Video;
+    // Hidden video tracks do not contribute to preview or export. Locked
+    // tracks reject clip moves, trims, cuts, deletes and drops.
+    bool hidden = false;
+    bool locked = false;
     std::vector<ProjectClip> clips;
     std::vector<AppliedEffect> effects;
     std::vector<ProjectTransition> transitions;

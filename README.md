@@ -71,6 +71,7 @@ cmake --build build
 Place an annotated `.frag` file anywhere under `plugins/`. Folder names become effect categories unless an `@category` annotation overrides them. From the editor, choose **Effects → Reload Plugins** after changing a plugin; Z does not watch shader files automatically.
 
 ```glsl
+#version 330 core
 // @name My Effect
 // @desc A short description shown in the effect browser
 // @param amount Amount 0.0 1.0 0.5
