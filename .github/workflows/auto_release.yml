@@ -1,10 +1,16 @@
 name: Auto-Build & Publish Release (Windows, Linux, macOS)
 
+# main/master and version tags publish normal releases. The dev branch
+# publishes development builds: a pre-release (never marked "latest", so the
+# in-app update check ignores it) built with Z_DEVELOPER_BUILD=ON (console
+# window with live logs) and labelled with the run number and commit.
+
 on:
   push:
     branches:
       - main
       - master
+      - dev
     tags:
       - 'v*'
       - 'Beta*'
@@ -13,6 +19,11 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  # A newer dev commit supersedes a dev build that is still running.
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
+
 jobs:
   version:
     name: Determine Release Version
@@ -20,6 +31,8 @@ jobs:
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
+      channel: ${{ steps.v.outputs.channel }}
+      label: ${{ steps.v.outputs.label }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -42,9 +55,21 @@ jobs:
             # Never go below the version already in CMakeLists.txt.
             VERSION=$(printf '%s\n' "$NEXT" "$CMAKE_VERSION" | grep -v '^$' | sort -V | tail -1)
           fi
-          echo "Using version: $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == "refs/heads/dev" ]]; then
+            # Same X.Y.Z as the next release (the app's update check needs a
+            # plain version); the tag and label identify the dev build.
+            LABEL="dev.${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+            echo "channel=dev" >> "$GITHUB_OUTPUT"
+            echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+            echo "tag=v$VERSION-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "Using version: $VERSION ($LABEL, development build)"
+          else
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+            echo "label=" >> "$GITHUB_OUTPUT"
+            echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+            echo "Using version: $VERSION"
+          fi
   build:
     name: Build Binary for ${{ matrix.platform }}
     needs: version
@@ -112,7 +137,7 @@ jobs:
       - name: Build Executable (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=OFF
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
           cmake --build build --config Release
 
       # --- Build Process (Windows) ---
@@ -120,7 +145,7 @@ jobs:
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=OFF
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
           cmake --build build --config Release
 
       - name: Verify portable CPU instructions
@@ -240,21 +265,44 @@ jobs:
           path: release_assets
           merge-multiple: true
 
+      - name: Write release notes
+        env:
+          CHANNEL: ${{ needs.version.outputs.channel }}
+          TAG: ${{ needs.version.outputs.tag }}
+          LABEL: ${{ needs.version.outputs.label }}
+        run: |
+          {
+            if [[ "$CHANNEL" == "dev" ]]; then
+              echo "## Z Video Editor Development Build ${TAG}"
+              echo
+              echo "> Automatic build of the \`dev\` branch. It may be unstable and is not offered by the in-app update check."
+              echo "> Developer build: a console window shows live logs."
+              echo
+              echo "**Commit:** ${GITHUB_SHA::7} - $(git log -1 --format=%s "$GITHUB_SHA")"
+              echo "**Build:** ${LABEL}"
+            else
+              echo "## Z Video Editor Release ${TAG}"
+            fi
+            echo
+            echo "### Included Assets:"
+            echo "- **Windows (x64)**: \`Z-VideoEditor-Windows-x64.zip\`"
+            echo "- **Windows installer (x64)**: \`Z-VideoEditor-Setup-Windows-x64.exe\`"
+            echo "- **Linux (x64)**: \`Z-VideoEditor-Linux-x64.tar.gz\`"
+            echo "- **macOS**: \`Z-VideoEditor-macOS.zip\`"
+          } > release_notes.md
+          cat release_notes.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
-          name: Z Video Editor ${{ needs.version.outputs.tag }}
-          body: |
-            ## Z Video Editor Release ${{ needs.version.outputs.tag }}
-            
-            ### Included Assets:
-            - **Windows (x64)**: `Z-VideoEditor-Windows-x64.zip`
-            - **Windows installer (x64)**: `Z-VideoEditor-Setup-Windows-x64.exe`
-            - **Linux (x64)**: `Z-VideoEditor-Linux-x64.tar.gz`
-            - **macOS**: `Z-VideoEditor-macOS.zip`
+          # Tag the commit that was built (not the default branch).
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.version.outputs.channel == 'dev' && format('Z Video Editor Dev Build {0}', needs.version.outputs.tag) || format('Z Video Editor {0}', needs.version.outputs.tag) }}
+          body_path: release_notes.md
           draft: false
-          prerelease: false
+          prerelease: ${{ needs.version.outputs.channel == 'dev' }}
+          make_latest: ${{ needs.version.outputs.channel == 'dev' && 'false' || 'true' }}
           files: |
             release_assets/Z-VideoEditor-Windows-x64.zip
             release_assets/Z-VideoEditor-Setup-Windows-x64.exe
@@ -263,8 +311,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Old dev builds pile up quickly (one per push); keep the newest ones.
+      - name: Keep only the newest dev builds
+        if: needs.version.outputs.channel == 'dev'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_DEV_BUILDS: 10
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,isPrerelease,createdAt \
+            --jq '[.[] | select(.isPrerelease and (.tagName | test("-dev\\.[0-9]+$")))] | sort_by(.createdAt) | reverse | .[($ENV.KEEP_DEV_BUILDS | tonumber):] | .[].tagName' |
+          while read -r tag; do
+            echo "Removing old dev build $tag"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
+
+      # Only normal releases bump the version on their branch; dev builds
+      # reuse the next version number and never commit.
       - name: Commit version bump back to branch
-        if: startsWith(github.ref, 'refs/heads/')
+        if: startsWith(github.ref, 'refs/heads/') && needs.version.outputs.channel == 'stable'
         run: |
           sed -i -E 's/^(project\(z VERSION )[0-9]+\.[0-9]+\.[0-9]+/\1${{ needs.version.outputs.version }}/' CMakeLists.txt
           sed -i -E 's/(#define Z_APP_VERSION ")[0-9]+\.[0-9]+\.[0-9]+/\1${{ needs.version.outputs.version }}/' src/main.cpp

@@ -52,6 +52,32 @@ GLWidget::GLWidget(QWidget* parent) : QOpenGLWidget(parent) {
     overlayLabel->setText("FPS: --\nRes: --");
     overlayLabel->adjustSize();
     overlayLabel->show();
+
+    loadingLabel = new QLabel(QStringLiteral("Loading frame\u2026"), this);
+    loadingLabel->setStyleSheet(overlayLabel->styleSheet());
+    loadingLabel->adjustSize();
+    loadingLabel->hide();
+    loadingDelayTimer = new QTimer(this);
+    loadingDelayTimer->setSingleShot(true);
+    loadingDelayTimer->setInterval(150);
+    connect(loadingDelayTimer, &QTimer::timeout, this, [this] {
+        loadingLabel->move(8, std::max(8, height() - loadingLabel->height() - 8));
+        loadingLabel->show();
+        loadingLabel->raise();
+    });
+}
+
+void GLWidget::setFrameLoading(bool loading) {
+    if (loading) {
+        if (!loadingLabel->isVisible() && !loadingDelayTimer->isActive()) loadingDelayTimer->start();
+    } else {
+        loadingDelayTimer->stop();
+        loadingLabel->hide();
+    }
+}
+
+bool GLWidget::frameLoadingShown() const {
+    return loadingLabel && loadingLabel->isVisible();
 }
 
 GLWidget::~GLWidget() {
@@ -64,6 +90,7 @@ GLWidget::~GLWidget() {
         if (baseTexture) glDeleteTextures(1, &baseTexture);
         if (maskTexture) glDeleteTextures(1, &maskTexture);
         glDeleteBuffers(static_cast<GLsizei>(uploadPbos.size()), uploadPbos.data());
+        if (yuvReadbackPbos[0]) glDeleteBuffers(static_cast<GLsizei>(yuvReadbackPbos.size()), yuvReadbackPbos.data());
         quadVao.destroy();
         quadVbo.destroy();
     }
@@ -72,12 +99,19 @@ GLWidget::~GLWidget() {
     delete maskCompositeShader;
     delete alphaGuardShader;
     delete clipAlphaMaskShader;
+    delete yuvExportShader;
+    delete yuvExportFbo;
     delete exportBlitShader;
     delete fboPing;
     delete fboPong;
     delete fboFeedback;
     delete fboMask;
     delete exportFbo;
+    delete parkedTargets.ping;
+    delete parkedTargets.pong;
+    delete parkedTargets.feedback;
+    delete parkedTargets.mask;
+    delete parkedTargets.exportFbo;
     if (current) doneCurrent();
 }
 
@@ -95,6 +129,7 @@ void GLWidget::initializeGL() {
     maskCompositeShader = nullptr;
     alphaGuardShader = nullptr;
     clipAlphaMaskShader = nullptr;
+    yuvExportShader = nullptr;
     exportBlitShader = nullptr;
     uniformLocations.clear();
     for (auto& plugin : PluginManager::instance().getPlugins()) {
@@ -170,47 +205,77 @@ void GLWidget::initializeGL() {
 
 void GLWidget::initShaders() {
     passthroughShader = new QOpenGLShaderProgram(this);
-    passthroughShader->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
-    passthroughShader->addShaderFromSourceCode(QOpenGLShader::Fragment, passthroughShaderSource);
+    passthroughShader->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
+    passthroughShader->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, passthroughShaderSource);
     if (!passthroughShader->link()) {
         qWarning() << "Failed to link passthrough shader:" << passthroughShader->log();
     }
 
     transparencyGridShader = new QOpenGLShaderProgram(this);
-    transparencyGridShader->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
-    transparencyGridShader->addShaderFromSourceCode(QOpenGLShader::Fragment, transparencyGridShaderSource);
+    transparencyGridShader->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
+    transparencyGridShader->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, transparencyGridShaderSource);
     if (!transparencyGridShader->link()) {
         qWarning() << "Failed to link transparency grid shader:" << transparencyGridShader->log();
     }
 
     maskCompositeShader = new QOpenGLShaderProgram(this);
-    maskCompositeShader->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
-    maskCompositeShader->addShaderFromSourceCode(QOpenGLShader::Fragment, maskCompositeShaderSource);
+    maskCompositeShader->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
+    maskCompositeShader->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, maskCompositeShaderSource);
     if (!maskCompositeShader->link()) {
         qWarning() << "Failed to link mask composite shader:" << maskCompositeShader->log();
     }
 
     alphaGuardShader = new QOpenGLShaderProgram(this);
-    alphaGuardShader->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
-    alphaGuardShader->addShaderFromSourceCode(QOpenGLShader::Fragment, alphaGuardShaderSource);
+    alphaGuardShader->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
+    alphaGuardShader->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, alphaGuardShaderSource);
     if (!alphaGuardShader->link()) {
         qWarning() << "Failed to link alpha guard shader:" << alphaGuardShader->log();
     }
 
     clipAlphaMaskShader = new QOpenGLShaderProgram(this);
-    clipAlphaMaskShader->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
-    clipAlphaMaskShader->addShaderFromSourceCode(QOpenGLShader::Fragment, clipAlphaMaskShaderSource);
+    clipAlphaMaskShader->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
+    clipAlphaMaskShader->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, clipAlphaMaskShaderSource);
     if (!clipAlphaMaskShader->link()) {
         qWarning() << "Failed to link clip alpha mask shader:" << clipAlphaMaskShader->log();
     }
 
+    yuvExportShader = new QOpenGLShaderProgram(this);
+    yuvExportShader->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
+    yuvExportShader->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, yuvExportShaderSource);
+    if (!yuvExportShader->link()) {
+        qWarning() << "Failed to link YUV export shader:" << yuvExportShader->log();
+    }
+
     exportBlitShader = new QOpenGLShaderProgram(this);
-    exportBlitShader->addShaderFromSourceCode(QOpenGLShader::Vertex, exportVertexShaderSource);
-    exportBlitShader->addShaderFromSourceCode(QOpenGLShader::Fragment, passthroughShaderSource);
+    exportBlitShader->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, exportVertexShaderSource);
+    exportBlitShader->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, passthroughShaderSource);
     if (!exportBlitShader->link()) {
         qWarning() << "Failed to link export blit shader:" << exportBlitShader->log();
     }
 
+}
+
+void GLWidget::usePipelineTargets(bool forExport) {
+    if (forExport == exportTargetsActive) return;
+    std::swap(fboPing, parkedTargets.ping);
+    std::swap(fboPong, parkedTargets.pong);
+    std::swap(fboFeedback, parkedTargets.feedback);
+    std::swap(fboMask, parkedTargets.mask);
+    std::swap(exportFbo, parkedTargets.exportFbo);
+    exportTargetsActive = forExport;
+}
+
+void GLWidget::releaseExportTargets() {
+    if (!context()) return;
+    makeCurrent();
+    usePipelineTargets(false);
+    delete parkedTargets.ping;
+    delete parkedTargets.pong;
+    delete parkedTargets.feedback;
+    delete parkedTargets.mask;
+    delete parkedTargets.exportFbo;
+    parkedTargets = PipelineTargets{};
+    doneCurrent();
 }
 
 void GLWidget::allocateFBOs(int w, int h) {
@@ -253,6 +318,7 @@ QImage GLWidget::grabRenderedFrame() {
     }
 
     makeCurrent();
+    usePipelineTargets(false); // a preview-side grab: never resize the export's targets
     if (!exportFbo || exportFbo->width() != width() || exportFbo->height() != height()) {
         delete exportFbo;
         QOpenGLFramebufferObjectFormat format;
@@ -348,6 +414,164 @@ bool GLWidget::renderExportFrame(int targetW, int targetH, std::vector<uint8_t>&
     return true;
 }
 
+bool GLWidget::renderExportFrameYuv420(int targetW, int targetH, std::vector<uint8_t>& outYuv) {
+    if (!context() || !passthroughShader || !passthroughShader->isLinked() || !yuvExportShader ||
+        !yuvExportShader->isLinked() || targetW <= 0 || targetH <= 0 || (targetW % 2) || (targetH % 2) ||
+        exportNeedsCpuOverlay()) {
+        return false;
+    }
+    const int outH = targetH * 3 / 2;
+    outYuv.resize(static_cast<size_t>(targetW) * static_cast<size_t>(outH));
+
+    makeCurrent();
+    renderPipeline(targetW, targetH, false, false);
+    if (!renderedTexture) {
+        doneCurrent();
+        return false;
+    }
+    if (!yuvExportFbo || yuvExportFbo->width() != targetW || yuvExportFbo->height() != outH) {
+        delete yuvExportFbo;
+        QOpenGLFramebufferObjectFormat format;
+        format.setAttachment(QOpenGLFramebufferObject::NoAttachment);
+        format.setInternalTextureFormat(GL_R8);
+        yuvExportFbo = new QOpenGLFramebufferObject(targetW, outH, format);
+    }
+    yuvExportFbo->bind();
+    glViewport(0, 0, targetW, outH);
+    glDisable(GL_BLEND);
+    yuvExportShader->bind();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, renderedTexture);
+    yuvExportShader->setUniformValue("sourceTexture", 0);
+    glUniform2i(uniformLocation(yuvExportShader->programId(), "frameSize"), targetW, targetH);
+    glUniform1i(uniformLocation(yuvExportShader->programId(), "flattenAlpha"), 1);
+    setYuvExportUniforms();
+    renderQuad();
+    yuvExportShader->release();
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, targetW, outH, GL_RED, GL_UNSIGNED_BYTE, outYuv.data());
+    yuvExportFbo->release();
+    doneCurrent();
+    return true;
+}
+
+void GLWidget::setYuvExportUniforms() {
+    const YuvCoefficients k = yuvCoefficients(m_exportYuvMatrix);
+    const GLuint program = yuvExportShader->programId();
+    glUniform3f(uniformLocation(program, "yCoef"), k.y[0], k.y[1], k.y[2]);
+    glUniform3f(uniformLocation(program, "uCoef"), k.u[0], k.u[1], k.u[2]);
+    glUniform3f(uniformLocation(program, "vCoef"), k.v[0], k.v[1], k.v[2]);
+}
+
+bool GLWidget::collectPendingYuvLocked(std::vector<uint8_t>& outYuv) {
+    // Requires the context to be current. Maps the PBO filled by the previous
+    // call; the driver waits only if that copy has not finished yet.
+    const GLuint pbo = yuvReadbackPbos[static_cast<size_t>(1 - yuvReadbackNext)];
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    const void* mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0,
+        static_cast<GLsizeiptr>(yuvReadbackBytes), GL_MAP_READ_BIT);
+    bool ok = false;
+    if (mapped) {
+        outYuv.resize(yuvReadbackBytes);
+        std::memcpy(outYuv.data(), mapped, yuvReadbackBytes);
+        ok = glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE;
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    yuvReadbackPending = false;
+    return ok;
+}
+
+bool GLWidget::renderExportFrameYuv420Pipelined(int targetW, int targetH, std::vector<uint8_t>& outYuv, bool& hasOutput) {
+    hasOutput = false;
+    if (!context() || !passthroughShader || !passthroughShader->isLinked() || !yuvExportShader ||
+        !yuvExportShader->isLinked() || targetW <= 0 || targetH <= 0 || (targetW % 2) || (targetH % 2) ||
+        exportNeedsCpuOverlay()) {
+        return false;
+    }
+    const int outH = targetH * 3 / 2;
+    const size_t bytes = static_cast<size_t>(targetW) * static_cast<size_t>(outH);
+
+    makeCurrent();
+    if (yuvReadbackPending && yuvReadbackBytes != bytes) {
+        // Size changed mid-pipeline: the caller must finish first.
+        doneCurrent();
+        return false;
+    }
+    if (!yuvReadbackPbos[0]) glGenBuffers(static_cast<GLsizei>(yuvReadbackPbos.size()), yuvReadbackPbos.data());
+    if (yuvReadbackBytes != bytes) {
+        for (GLuint pbo : yuvReadbackPbos) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+            glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_READ);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        yuvReadbackBytes = bytes;
+        yuvReadbackNext = 0;
+        yuvReadbackPending = false;
+    }
+
+    renderPipeline(targetW, targetH, false, false);
+    if (!renderedTexture) {
+        doneCurrent();
+        return false;
+    }
+    if (!yuvExportFbo || yuvExportFbo->width() != targetW || yuvExportFbo->height() != outH) {
+        delete yuvExportFbo;
+        QOpenGLFramebufferObjectFormat format;
+        format.setAttachment(QOpenGLFramebufferObject::NoAttachment);
+        format.setInternalTextureFormat(GL_R8);
+        yuvExportFbo = new QOpenGLFramebufferObject(targetW, outH, format);
+    }
+    yuvExportFbo->bind();
+    glViewport(0, 0, targetW, outH);
+    glDisable(GL_BLEND);
+    yuvExportShader->bind();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, renderedTexture);
+    yuvExportShader->setUniformValue("sourceTexture", 0);
+    glUniform2i(uniformLocation(yuvExportShader->programId(), "frameSize"), targetW, targetH);
+    glUniform1i(uniformLocation(yuvExportShader->programId(), "flattenAlpha"), 1);
+    setYuvExportUniforms();
+    renderQuad();
+    yuvExportShader->release();
+
+    // Start this frame's copy into a PBO; glReadPixels returns immediately.
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, yuvReadbackPbos[static_cast<size_t>(yuvReadbackNext)]);
+    glReadPixels(0, 0, targetW, outH, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    yuvExportFbo->release();
+
+    bool ok = true;
+    if (yuvReadbackPending) {
+        // The other PBO holds the previous frame; collect it while this
+        // frame's copy proceeds on the GPU.
+        ok = collectPendingYuvLocked(outYuv);
+        hasOutput = ok;
+    }
+    yuvReadbackPending = true;
+    yuvReadbackNext = 1 - yuvReadbackNext;
+    doneCurrent();
+    return ok;
+}
+
+bool GLWidget::finishExportYuv420Pipeline(std::vector<uint8_t>& outYuv, bool& hasOutput) {
+    hasOutput = false;
+    if (!yuvReadbackPending) return true;
+    if (!context()) return false;
+    makeCurrent();
+    // The newest frame is in the PBO before yuvReadbackNext, which is the
+    // one collectPendingYuvLocked() reads.
+    const bool ok = collectPendingYuvLocked(outYuv);
+    doneCurrent();
+    hasOutput = ok;
+    return ok;
+}
+
+void GLWidget::resetExportYuv420Pipeline() {
+    yuvReadbackPending = false;
+    yuvReadbackNext = 0;
+}
+
 void GLWidget::resizeGL(int w, int h) {
     glViewport(0, 0, w, h);
     allocateFBOs(w, h);
@@ -408,6 +632,8 @@ void GLWidget::clearFrame() {
     currentFrame.width = w;
     currentFrame.height = h;
     currentFrame.hasAlpha = false;
+    // A cleared preview shows no source frame.
+    currentFrame.timestamp = std::numeric_limits<double>::quiet_NaN();
     hasNewFrame = true;
     update();
 }
@@ -1862,12 +2088,17 @@ void GLWidget::keyPressEvent(QKeyEvent* event) {
     QOpenGLWidget::keyPressEvent(event);
 }
 
+// Shaders use Qt's program-binary disk cache (addCacheableShaderFromSourceCode):
+// the first compile of each program is stored as a driver binary keyed by its
+// source and the GL driver, so later sessions skip GLSL compilation. Compile
+// errors surface at link() instead, which every caller checks; if the driver
+// rejects a cached binary Qt recompiles from source.
 void GLWidget::compileCustomPluginShader(ShaderPlugin& plugin) {
     if (plugin.compileAttempted) return;
     plugin.compileAttempted = true;
 
     auto program = std::make_unique<QOpenGLShaderProgram>();
-    if (!program->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource)) {
+    if (!program->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource)) {
         qWarning() << "Failed to compile vertex shader for plugin:" << QString::fromStdString(plugin.name)
                    << program->log();
         return;
@@ -1875,7 +2106,7 @@ void GLWidget::compileCustomPluginShader(ShaderPlugin& plugin) {
     QFile file(QString::fromStdString(plugin.fragmentShaderPath));
     if (file.open(QIODevice::ReadOnly)) {
         QString fragSource = file.readAll();
-        if (!program->addShaderFromSourceCode(QOpenGLShader::Fragment, fragSource)) {
+        if (!program->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, fragSource)) {
             qWarning() << "Failed to compile fragment shader for plugin:" << QString::fromStdString(plugin.name)
                        << program->log();
             return;
@@ -1917,6 +2148,8 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
 
     if (w <= 0) w = width();
     if (h <= 0) h = height();
+    // Only paintGL renders to the screen; the off-screen renders are exports.
+    usePipelineTargets(!toScreen);
     allocateFBOs(w, h);
     uploadMaskIfNeeded();
     const bool hasDetectionMask = m_maskEnabled && m_detectionMaskHasCoverage &&
@@ -1928,6 +2161,8 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
         if (!isTransitioning) {
             const DecodedVideoFrame& uploaded = sharedCurrentFrame ? *sharedCurrentFrame : currentFrame;
             uploadPrimaryVideoTexture(uploaded);
+            m_displayedSourceTimestamp = uploaded.rgbData.empty()
+                ? std::numeric_limits<double>::quiet_NaN() : uploaded.timestamp;
             const size_t rgbBytes = static_cast<size_t>(uploaded.width) * static_cast<size_t>(uploaded.height) * 3;
             hasBaseTexture = rgbBytes > 0 && uploaded.baseRgb.size() == rgbBytes;
             if (hasBaseTexture) {
@@ -1941,6 +2176,8 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
             if (!transitionFrame1.rgbData.empty()) {
                 uploadPrimaryVideoTexture(transitionFrame1);
             }
+            m_displayedSourceTimestamp = transitionFrame1.rgbData.empty()
+                ? std::numeric_limits<double>::quiet_NaN() : transitionFrame1.timestamp;
             if (!transitionFrame2.rgbData.empty()) {
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                 glActiveTexture(GL_TEXTURE1);
@@ -2355,6 +2592,7 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
                 .arg(cacheBytes / (1024 * 1024)));
             overlayLabel->adjustSize();
         }
+        if (m_presentObserver) m_presentObserver(m_displayedSourceTimestamp, m_time);
     }
 
     if (isExport && exportFbo) {

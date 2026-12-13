@@ -542,18 +542,24 @@ void Project::fromJson(const QJsonObject& root) {
     }
 }
 
-bool Project::save(const std::string& filePath) {
+bool Project::save(const std::string& filePath, QString* error) {
     QSaveFile file(QString::fromStdString(filePath));
     if (!file.open(QIODevice::WriteOnly)) {
+        if (error) *error = file.errorString();
         return false;
     }
 
     const QByteArray data = QJsonDocument(toJson()).toJson();
     if (file.write(data) != data.size()) {
+        if (error) *error = file.errorString();
         file.cancelWriting();
         return false;
     }
-    return file.commit();
+    if (!file.commit()) {
+        if (error) *error = file.errorString();
+        return false;
+    }
+    return true;
 }
 
 QJsonObject Project::toJson() const {

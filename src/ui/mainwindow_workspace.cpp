@@ -170,5 +170,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     QSettings settings = appSettings();
     settings.setValue("Layout/Geometry", saveGeometry());
     settings.setValue("Layout/State", saveState(kLayoutVersion));
+    // Clean exit: the user saved or chose to discard; no recovery offer.
+    endRecoverySession();
     QMainWindow::closeEvent(event);
 }

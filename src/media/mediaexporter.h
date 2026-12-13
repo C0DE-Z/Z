@@ -4,6 +4,7 @@
 #include <QString>
 #include <functional>
 #include <QWidget>
+#include "media/exportencoder.h"
 
 class GLWidget;
 
@@ -17,6 +18,7 @@ struct ExportSettings {
     double duration = 0.0;
     bool includeAudio = true;
     bool preserveAlpha = false;
+    ExportEncoder encoder = ExportEncoder::Auto;
 };
 
 class MediaExporter {

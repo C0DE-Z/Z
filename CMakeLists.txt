@@ -43,11 +43,14 @@ set(Z_SOURCES
     src/core/logging_platform.cpp
     src/core/project.cpp
     src/core/appstate.cpp
+    src/core/recovery.cpp
     src/core/shortcutmanager.cpp
     src/media/mediaimporter.cpp
     src/media/mediaexporter.cpp
+    src/media/exportencoder.cpp
     src/engine/pluginmanager.cpp
     src/engine/videodecoder.cpp
+    src/engine/colourspace.cpp
     src/engine/cpueffects.cpp
     src/engine/detector.cpp
     src/engine/detectionworker.cpp
@@ -76,13 +79,16 @@ set(Z_HEADERS
     src/core/maskpath.h
     src/core/project.h
     src/core/appstate.h
+    src/core/recovery.h
     src/core/shortcutmanager.h
     src/media/mediaimporter.h
     src/media/mediaexporter.h
+    src/media/exportencoder.h
     src/engine/pluginmanager.h
     src/engine/renderbackend.h
     src/engine/videoframe.h
     src/engine/videodecoder.h
+    src/engine/colourspace.h
     src/engine/cpueffects.h
     src/engine/detector.h
     src/engine/detectionworker.h
@@ -121,6 +127,14 @@ if(Z_DEVELOPER_BUILD)
     target_compile_definitions(z PRIVATE Z_DEVELOPER_BUILD=1)
 elseif(WIN32)
     set_target_properties(z PROPERTIES WIN32_EXECUTABLE ON)
+endif()
+
+# Optional label shown next to the version (About dialog, loading screen),
+# e.g. "dev.42 abc1234" for builds published from the dev branch. The version
+# itself stays plain X.Y.Z because the update check compares it numerically.
+set(Z_BUILD_LABEL "" CACHE STRING "Build label shown next to the version; empty for releases")
+if(Z_BUILD_LABEL)
+    target_compile_definitions(z PRIVATE Z_BUILD_LABEL="${Z_BUILD_LABEL}")
 endif()
 
 # 4. Compiler warnings & options

@@ -1,5 +1,8 @@
 #include "pluginmanager.h"
+#include <algorithm>
+#include <map>
 #include <QDir>
+#include <QDateTime>
 #include <QDirIterator>
 #include <QFile>
 #include <QJsonDocument>
@@ -14,11 +17,22 @@ void PluginManager::scanPluginsDir(const std::string& path) {
         dir.mkpath(dir.absolutePath());
     }
 
+    // Directory iteration order is not defined; sort so results are stable.
+    QStringList fragPaths;
     QDirIterator it(QString::fromStdString(path), QStringList() << "*.frag", QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) fragPaths << it.next();
+    std::sort(fragPaths.begin(), fragPaths.end(), [&dir](const QString& a, const QString& b) {
+        return dir.relativeFilePath(a).compare(dir.relativeFilePath(b), Qt::CaseInsensitive) < 0;
+    });
 
-    while (it.hasNext()) {
-        it.next();
-        QFileInfo fileInfo = it.fileInfo();
+    // A plugin's id is its file name, so two files with the same name in
+    // different folders collide (e.g. copies left in an old folder after the
+    // bundled plugins were reorganised). The most recently modified file
+    // wins; the others are reported.
+    std::map<std::string, QDateTime> chosenModified;
+
+    for (const QString& candidatePath : fragPaths) {
+        QFileInfo fileInfo(candidatePath);
         QString fragPath = fileInfo.absoluteFilePath();
         QString baseName = fileInfo.baseName();
 
@@ -69,8 +83,22 @@ void PluginManager::scanPluginsDir(const std::string& path) {
                     }
                 }
             }
-            if (std::none_of(plugins.begin(), plugins.end(), [&](const ShaderPlugin& p){ return p.id == plugin.id; })) {
+            const QDateTime modified = fileInfo.lastModified();
+            auto existing = std::find_if(plugins.begin(), plugins.end(),
+                [&](const ShaderPlugin& p) { return p.id == plugin.id; });
+            if (existing == plugins.end()) {
+                chosenModified[plugin.id] = modified;
                 plugins.push_back(plugin);
+            } else if (modified > chosenModified[plugin.id]) {
+                qInfo().noquote() << "[Plugins] Duplicate plugin id" << QString::fromStdString(plugin.id)
+                                  << "- using" << dir.relativeFilePath(fragPath) << "(newer), ignoring"
+                                  << dir.relativeFilePath(QString::fromStdString(existing->fragmentShaderPath));
+                chosenModified[plugin.id] = modified;
+                *existing = plugin;
+            } else {
+                qInfo().noquote() << "[Plugins] Duplicate plugin id" << QString::fromStdString(plugin.id)
+                                  << "- using" << dir.relativeFilePath(QString::fromStdString(existing->fragmentShaderPath))
+                                  << ", ignoring" << dir.relativeFilePath(fragPath);
             }
         }
     }
@@ -720,8 +748,8 @@ void main() {
 }
 )");
 
-    // --- Retro Gaming / CRT & VHS ---
-    writeFrag("Retro Gaming/CRT & VHS/crt", R"(#version 330 core
+    // --- CRT & VHS ---
+    writeFrag("CRT & VHS/crt", R"(#version 330 core
 // @name CRT Simulation
 // @desc Phosphor grid, bloom, and barrel curvature
 // @param curvature Tube Curvature 0.0 0.5 0.15
@@ -761,7 +789,7 @@ void main() {
 }
 )");
 
-    writeFrag("Retro Gaming/CRT & VHS/vhs", R"(#version 330 core
+    writeFrag("CRT & VHS/vhs", R"(#version 330 core
 // @name VHS Degradation
 // @desc Authentic tape wear and chroma bleed
 // @param tracking Tracking Offset 0.0 1.0 0.1
@@ -803,25 +831,8 @@ void main() {
 }
 )");
 
-    // --- Glitch & Datamosh ---
-    writeFrag("Glitch & Datamosh/datamosh", R"(#version 330 core
-// @name Datamosh (CPU)
-// @desc Real H.264 packet Datamosh (configure a non-zero packet action to activate)
-// @param iDrop I-Frame Drop Toggle 0.0 1.0 0.0 bool
-// @param pDup P-Frame Duplicate Chance 0.0 1.0 0.0
-// @param pDupCount Duplication Count 1.0 60.0 1.0
-// @param pDrop P-Frame Drop Toggle 0.0 1.0 0.0 bool
-in vec2 TexCoord;
-out vec4 FragColor;
-
-uniform sampler2D videoTexture;
-
-void main() {
-    FragColor = texture(videoTexture, TexCoord);
-}
-)");
-
-    writeFrag("Glitch & Datamosh/pixel_sorter", R"(#version 330 core
+    // --- Glitch ---
+    writeFrag("Glitch/pixel_sorter", R"(#version 330 core
 // @name Pixel Sorter
 // @desc Luma-based directional pixel sorting glitch
 // @param threshold Luma Threshold 0.0 1.0 0.45
@@ -852,7 +863,7 @@ void main() {
 }
 )");
 
-    writeFrag("Glitch & Datamosh/bent", R"(#version 330 core
+    writeFrag("Glitch/bent", R"(#version 330 core
 // @name Circuit Bent Camera
 // @desc Hardware failure simulation
 // @param syncDrift Sync Drift 0.0 1.0 0.0
@@ -882,7 +893,7 @@ void main() {
 }
 )");
 
-    writeFrag("Glitch & Datamosh/xor_gate", R"(#version 330 core
+    writeFrag("Bitwise Logic/xor_gate", R"(#version 330 core
 // @name XOR Color Glitch
 // @desc Bitwise XOR corruption of color channels
 // @param xorR XOR Red Mask 0.0 255.0 128.0
@@ -913,7 +924,7 @@ void main() {
 }
 )");
 
-    writeFrag("Glitch & Datamosh/digital_noise", R"(#version 330 core
+    writeFrag("Glitch/digital_noise", R"(#version 330 core
 // @name Digital Noise Glitch
 // @desc Custom color displacement and horizontal line slicing
 // @param slice_density Slice Density 0.0 50.0 10.0
@@ -943,27 +954,8 @@ void main() {
 }
 )");
 
-    // --- Stylize & FX ---
-    writeFrag("Stylize & FX/optical_smear", R"(#version 330 core
-// @name Optical Smear
-// @desc Motion blur and color smear trail
-// @param frameMerge Frame Merge 0.0 1.0 0.25
-// @param frameSmear Frame Smear 0.0 1.0 0.1
-// @param colorBleed Color Bleed 0.0 1.0 0.25
-// @param lumaBias Luma Bias 0.0 1.0 0.2
-in vec2 TexCoord;
-out vec4 FragColor;
-
-uniform sampler2D videoTexture;
-uniform float frameMerge;
-
-void main() {
-    vec4 c = texture(videoTexture, TexCoord);
-    FragColor = c;
-}
-)");
-
-    writeFrag("Stylize & FX/temporal_echo", R"(#version 330 core
+    // --- Color & FX, Motion & Audio, Stylize & Render ---
+    writeFrag("Motion & Audio/temporal_echo", R"(#version 330 core
 // @name Temporal Echo
 // @desc Blends previous frames to create a ghosting trail
 // @param feedback Blend Amount 0.0 1.0 0.5
@@ -981,7 +973,7 @@ void main() {
 }
 )");
 
-    writeFrag("Stylize & FX/milkdrop", R"(#version 330 core
+    writeFrag("Motion & Audio/milkdrop", R"(#version 330 core
 // @name Milkdrop Visualizer
 // @desc Audio reactive fractal warping
 // @param bass Bass Influence 0.0 2.0 1.0
@@ -1022,7 +1014,7 @@ void main() {
 }
 )");
 
-    writeFrag("Stylize & FX/pixelation", R"(#version 330 core
+    writeFrag("Stylize & Render/pixelation", R"(#version 330 core
 // @name Pixelation
 // @desc Pixelates the video screen to simulate low-res retro rendering
 // @param pixelSize Pixel Size 1.0 100.0 16.0
@@ -1041,7 +1033,7 @@ void main() {
 }
 )");
 
-    writeFrag("Stylize & FX/cyberpunk_neon", R"(#version 330 core
+    writeFrag("Color & FX/cyberpunk_neon", R"(#version 330 core
 // @name Cyberpunk Neon Glow
 // @desc Edge detection neon glow with synthwave palette grading
 // @param neonGlow Neon Edge Brightness 0.0 3.0 1.5
@@ -1079,7 +1071,7 @@ void main() {
 }
 )");
 
-    writeFrag("Stylize & FX/thermal_vision", R"(#version 330 core
+    writeFrag("Color & FX/thermal_vision", R"(#version 330 core
 // @name Thermal Vision
 // @desc Infrared heat map color palette simulation
 // @param heatContrast Contrast 0.5 3.0 1.2
@@ -1110,7 +1102,7 @@ void main() {
 }
 )");
 
-    writeFrag("Stylize & FX/watch_dogs_2_still", R"(#version 330 core
+    writeFrag("Stylize & Render/watch_dogs_2_still", R"(#version 330 core
 // @name Watch Dogs 2 (Still)
 // @desc ctOS-style hacked-feed still: block displacement, RGB split, scanlines and data grid
 // @param blockSize Glitch Block Size 8.0 128.0 48.0
@@ -1177,7 +1169,7 @@ void main() {
 }
 )");
 
-    writeFrag("Stylize & FX/dither_boy_still", R"(#version 330 core
+    writeFrag("Stylize & Render/dither_boy_still", R"(#version 330 core
 // @name Dither Boy (Still)
 // @desc Ordered Bayer dither with a limited retro palette, like a handheld-console still
 // @param ditherScale Pixel Size 1.0 16.0 3.0
@@ -1234,7 +1226,7 @@ void main() {
 }
 )");
 
-    writeFrag("Stylize & FX/ascii_art", R"(#version 330 core
+    writeFrag("Stylize & Render/ascii_art", R"(#version 330 core
 // @name ASCII Art
 // @desc Renders the video as text symbols, Watch Dogs style. Pick a symbol set, or set Symbol Set to 5 and choose one glyph: 1 . 2 : 3 - 4 = 5 + 6 * 7 # 8 % 9 @ 10 zero 11 one 12 X 13 slash 14 backslash 15 pipe 16 O 17 light 18 mid 19 full block
 // @param cellSize Character Size (px) 4.0 40.0 10.0
@@ -1358,10 +1350,10 @@ void main() {
 }
 )");
 
-    // --- Legacy CPU ---
-    writeFrag("Legacy CPU/cpu_and", R"(#version 330 core
-// @name Modern Hardware Bitwise AND
-// @desc Bitwise AND color channel masking on full RGB video (no graying)
+    // --- Bitwise Logic (modern GPU versions; the legacy CPU ones are built in) ---
+    writeFrag("Bitwise Logic/gpu_and", R"(#version 330 core
+// @name AND (Modern GPU)
+// @desc Modern GPU logic: ANDs every pixel with a fixed RGB bitmask (no frame history)
 // @param maskR Red Mask (0-255) 0.0 255.0 240.0
 // @param maskG Green Mask (0-255) 0.0 255.0 255.0
 // @param maskB Blue Mask (0-255) 0.0 255.0 128.0
@@ -1389,9 +1381,9 @@ void main() {
 }
 )");
 
-    writeFrag("Legacy CPU/cpu_or", R"(#version 330 core
-// @name Modern Hardware Bitwise OR
-// @desc Bitwise OR color channel saturation on full RGB video (no graying)
+    writeFrag("Bitwise Logic/gpu_or", R"(#version 330 core
+// @name OR (Modern GPU)
+// @desc Modern GPU logic: ORs every pixel with a fixed RGB bitmask (no frame history)
 // @param maskR Red Mask (0-255) 0.0 255.0 64.0
 // @param maskG Green Mask (0-255) 0.0 255.0 0.0
 // @param maskB Blue Mask (0-255) 0.0 255.0 128.0
@@ -1419,9 +1411,9 @@ void main() {
 }
 )");
 
-    writeFrag("Legacy CPU/cpu_nand", R"(#version 330 core
-// @name Modern Hardware Bitwise NAND
-// @desc Bitwise NOT-AND inverted channel corruption on full RGB video (no graying)
+    writeFrag("Bitwise Logic/gpu_nand", R"(#version 330 core
+// @name NAND (Modern GPU)
+// @desc Modern GPU logic: NAND of every pixel with a fixed RGB bitmask (no frame history)
 // @param maskR Red Mask (0-255) 0.0 255.0 192.0
 // @param maskG Green Mask (0-255) 0.0 255.0 128.0
 // @param maskB Blue Mask (0-255) 0.0 255.0 255.0
@@ -1449,9 +1441,9 @@ void main() {
 }
 )");
 
-    writeFrag("Legacy CPU/cpu_xnor", R"(#version 330 core
-// @name Modern Hardware Bitwise XNOR
-// @desc Bitwise NOT-XOR channel equivalence glitch on full RGB video (no graying)
+    writeFrag("Bitwise Logic/gpu_xnor", R"(#version 330 core
+// @name XNOR (Modern GPU)
+// @desc Modern GPU logic: XNOR of every pixel with a fixed RGB bitmask (no frame history)
 // @param maskR Red Mask (0-255) 0.0 255.0 128.0
 // @param maskG Green Mask (0-255) 0.0 255.0 64.0
 // @param maskB Blue Mask (0-255) 0.0 255.0 32.0
@@ -1479,9 +1471,9 @@ void main() {
 }
 )");
 
-    writeFrag("Legacy CPU/cpu_xor", R"(#version 330 core
-// @name Modern Hardware Bitwise XOR
-// @desc Bitwise XOR channel inversion glitch on full RGB video (no graying)
+    writeFrag("Bitwise Logic/gpu_xor", R"(#version 330 core
+// @name XOR (Modern GPU)
+// @desc Modern GPU logic: XORs every pixel with a fixed RGB bitmask (no frame history)
 // @param maskR Red Mask (0-255) 0.0 255.0 128.0
 // @param maskG Green Mask (0-255) 0.0 255.0 64.0
 // @param maskB Blue Mask (0-255) 0.0 255.0 255.0

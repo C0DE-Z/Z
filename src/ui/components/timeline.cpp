@@ -218,7 +218,19 @@ std::vector<double> maskKeyTimes(const ProjectClip& clip) {
 } // namespace
 
 void Timeline::paintEvent(QPaintEvent* event) {
-    Q_UNUSED(event);
+    // The timeline is as wide as the whole project; only the exposed part
+    // (event->rect(), usually the scroll area's viewport) is drawn. Clips,
+    // ticks and transitions entirely outside it are skipped: their text
+    // layout and antialiased shapes were most of the paint cost, and the
+    // painter clips them away anyway.
+    const QRect exposed = event->rect();
+    auto spanVisible = [&exposed](int left, int right, int margin) {
+        return right + margin >= exposed.left() && left - margin <= exposed.right();
+    };
+
+    // Fonts used inside the per-clip and per-transition loops, built once.
+    const QFont buttonFont("JetBrains Mono", 8, QFont::Bold);
+    const QFont transitionLabelFont("JetBrains Mono", 7);
 
     int trackHeight = 35;
     const auto& tracks = Project::instance().getTracks();
@@ -282,6 +294,8 @@ void Timeline::paintEvent(QPaintEvent* event) {
 
     for (double t = 0; t <= totalDuration; t += tickStep) {
         int x = timeToX(t);
+        // Labels start 15 px left of the tick and are about 60 px wide.
+        if (!spanVisible(x - 15, x + 60, 2)) continue;
         painter.drawLine(x, 15, x, 25);
         int totalMs = static_cast<int>(t * 1000.0);
         int m = (totalMs / 60000);
@@ -365,6 +379,29 @@ void Timeline::paintEvent(QPaintEvent* event) {
             int endX = timeToX(clip.timelineStart + clip.sourceDuration);
             QRect clipRect(startX, y + 3, endX - startX, trackHeight - 14);
             const bool isAudioTrack = tracks[tIdx].type == TimelineTrackType::Audio;
+
+            const double clipEnd = clip.timelineStart + clip.sourceDuration;
+            const ProjectClip* nextClip = nullptr;
+            double bestNextStart = std::numeric_limits<double>::max();
+            for (const auto& other : tracks[tIdx].clips) {
+                if (other.id == clip.id) continue;
+                if (other.timelineStart >= clipEnd - 0.6 && other.timelineStart < bestNextStart) {
+                    bestNextStart = other.timelineStart;
+                    nextClip = &other;
+                }
+            }
+            // Skip clips outside the exposed area; the transition button
+            // drawn at the next clip's start (radius 7) is checked separately
+            // because a gap can put it far from this clip.
+            const bool clipVisible = spanVisible(clipRect.left(), clipRect.right(), 4);
+            const bool buttonVisible = !isAudioTrack && nextClip &&
+                spanVisible(timeToX(nextClip->timelineStart), timeToX(nextClip->timelineStart), 9);
+            if (!clipVisible) {
+                // Keep the painter state the skipped drawing would have left
+                // behind: later clips, transitions and the keyframe lane draw
+                // with whatever brush and font are current.
+                if (!isAudioTrack && !clip.masks.empty()) painter.setBrush(Qt::NoBrush);
+            } else {
             painter.setOpacity(tracks[tIdx].hidden ? 0.35 : 1.0);
             painter.fillRect(clipRect, isAudioTrack ? QColor(16, 51, 58, 200) : QColor(61, 18, 38, 220));
             if (tracks[tIdx].locked) {
@@ -402,27 +439,20 @@ void Timeline::paintEvent(QPaintEvent* event) {
                 painter.setBrush(Qt::NoBrush);
             }
             painter.setOpacity(1.0);
-
-            const double clipEnd = clip.timelineStart + clip.sourceDuration;
-            const ProjectClip* nextClip = nullptr;
-            double bestNextStart = std::numeric_limits<double>::max();
-            for (const auto& other : tracks[tIdx].clips) {
-                if (other.id == clip.id) continue;
-                if (other.timelineStart >= clipEnd - 0.6 && other.timelineStart < bestNextStart) {
-                    bestNextStart = other.timelineStart;
-                    nextClip = &other;
-                }
             }
 
-            if (!isAudioTrack && nextClip) {
+            if (buttonVisible) {
                 const int bx = timeToX(nextClip->timelineStart);
                 const int by = y + 10;
                 painter.setPen(QPen(QColor("#FF4F91"), 1.5));
                 painter.setBrush(QColor("#32101F"));
                 painter.drawEllipse(QPoint(bx, by), 7, 7);
                 painter.setPen(QColor("#FFB8D2"));
-                painter.setFont(QFont("JetBrains Mono", 8, QFont::Bold));
+                painter.setFont(buttonFont);
                 painter.drawText(QRect(bx - 5, by - 6, 10, 12), Qt::AlignCenter, "+");
+            } else if (!isAudioTrack && nextClip) {
+                painter.setBrush(QColor("#32101F"));
+                painter.setFont(buttonFont);
             }
         }
         if (tracks[tIdx].type == TimelineTrackType::Audio) continue;
@@ -436,6 +466,11 @@ void Timeline::paintEvent(QPaintEvent* event) {
             int endX   = timeToX(trans.cutTime + halfDur);
             int w = std::max(endX - startX, 8);
             QRect transRect(startX, laneY, w, laneH);
+            const int transCutX = timeToX(trans.cutTime);
+            if (!spanVisible(std::min(startX, transCutX), std::max(startX + w, transCutX), 4)) {
+                if (w > 60) painter.setFont(transitionLabelFont); // state the label would leave
+                continue;
+            }
 
             bool isSel = (tIdx == (size_t)selectedTransTrackIndex && tIdx2 == selectedTransIndex);
 
@@ -450,7 +485,7 @@ void Timeline::paintEvent(QPaintEvent* event) {
                     plugName = QString::fromStdString(pluginMeta->name);
                 }
                 painter.setPen(QColor("#FFB8D2"));
-                QFont labelFont("JetBrains Mono", 7);
+                const QFont& labelFont = transitionLabelFont;
                 painter.setFont(labelFont);
                 QFontMetrics fm(labelFont);
                 QString elided = fm.elidedText(plugName, Qt::ElideRight, w - 6);

@@ -1,0 +1,131 @@
+area,case,metric,baseline,final,stat
+playback,1080p60,playback displayed fps,12.08,59.09,median of 3 runs
+playback,1080p60,playback dropped %,79.71,1.67,median of 3 runs
+playback,1080p60,playback stale paints %,58.59,0.0,median of 3 runs
+playback,1080p60,playback pacing jitter ms,33.17,4.5,median of 3 runs
+playback,1080p60,play -> first new frame ms,57.89,85.45,median of 3 runs
+playback,1080p60,max UI gap during playback ms,37.98,22.5,median of 3 runs
+playback,2160p30,playback displayed fps,10.67,21.89,median of 3 runs
+playback,2160p30,playback dropped %,64.21,27.0,median of 3 runs
+playback,2160p30,playback stale paints %,76.37,26.69,median of 3 runs
+playback,2160p30,playback pacing jitter ms,36.36,17.41,median of 3 runs
+playback,2160p30,play -> first new frame ms,368.66,88.43,median of 3 runs
+playback,2160p30,max UI gap during playback ms,241.87,24.29,median of 3 runs
+playback,720p30,playback displayed fps,13.83,29.94,median of 3 runs
+playback,720p30,playback dropped %,53.67,0.33,median of 3 runs
+playback,720p30,playback stale paints %,51.22,0.0,median of 3 runs
+playback,720p30,playback pacing jitter ms,36.38,5.17,median of 3 runs
+playback,720p30,play -> first new frame ms,46.89,83.82,median of 3 runs
+playback,720p30,max UI gap during playback ms,141.47,20.81,median of 3 runs
+playback,720p30_long_at_600s,playback displayed fps,13.85,29.94,median of 3 runs
+playback,720p30_long_at_600s,playback dropped %,53.67,0.33,median of 3 runs
+playback,720p30_long_at_600s,playback stale paints %,49.66,0.0,median of 3 runs
+playback,720p30_long_at_600s,playback pacing jitter ms,39.85,5.77,median of 3 runs
+playback,720p30_long_at_600s,play -> first new frame ms,294.92,85.33,median of 3 runs
+playback,720p30_long_at_600s,max UI gap during playback ms,236.39,18.98,median of 3 runs
+seek,long/random,ui_block_ms,122.4,0.06,median
+seek,long/random,ui_block_ms,293.56,0.2,p95
+seek,long/random,correct_frame_ms,128.73,153.09,median
+seek,long/random,correct_frame_ms,300.11,329.02,p95
+seek,long/nearby_+1s,ui_block_ms,78.01,0.06,median
+seek,long/nearby_+1s,ui_block_ms,299.11,0.22,p95
+seek,long/nearby_+1s,correct_frame_ms,84.25,15.49,median
+seek,long/nearby_+1s,correct_frame_ms,307.36,30.09,p95
+seek,long/frame_step,ui_block_ms,1.65,0.04,median
+seek,long/frame_step,ui_block_ms,4.28,0.06,p95
+seek,long/frame_step,correct_frame_ms,6.49,4.4,median
+seek,long/frame_step,correct_frame_ms,13.29,6.11,p95
+seek,2160p30/random,ui_block_ms,494.76,0.06,median
+seek,2160p30/random,ui_block_ms,1113.71,1.85,p95
+seek,2160p30/random,correct_frame_ms,453.45,556.04,median
+seek,2160p30/random,correct_frame_ms,1122.0,1266.88,p95
+seek,2160p30/nearby_+1s,ui_block_ms,5.35,0.03,median
+seek,2160p30/nearby_+1s,ui_block_ms,839.23,0.06,p95
+seek,2160p30/nearby_+1s,correct_frame_ms,10.05,3.21,median
+seek,2160p30/nearby_+1s,correct_frame_ms,846.7,944.33,p95
+seek,2160p30/frame_step,ui_block_ms,14.33,0.05,median
+seek,2160p30/frame_step,ui_block_ms,15.97,0.07,p95
+seek,2160p30/frame_step,correct_frame_ms,20.14,5.37,median
+seek,2160p30/frame_step,correct_frame_ms,21.87,8.3,p95
+scrub,720p30,handle_ms,1.74,0.06,median
+scrub,720p30,handle_ms,7.25,0.1,p95
+scrub,720p30,correct_after_ms,6.09,4.8,median
+scrub,720p30,correct_after_ms,11.53,6.58,p95
+scrub,long,handle_ms,1.87,0.06,median
+scrub,long,handle_ms,8.0,0.11,p95
+scrub,long,correct_after_ms,6.37,5.97,median
+scrub,long,correct_after_ms,13.22,7.1,p95
+scrub,2160p30,handle_ms,17.65,0.11,median
+scrub,2160p30,handle_ms,21.27,1.14,p95
+scrub,2160p30,correct_after_ms,24.42,27.09,median
+scrub,2160p30,correct_after_ms,29.12,36.28,p95
+param_change,paused,handle_ms,0.67,0.05,median
+param_change,paused,handle_ms,0.78,0.07,p95
+param_change,paused,next_paint_ms,3.84,2.76,median
+param_change,paused,next_paint_ms,5.13,5.52,p95
+param_change,playing,handle_ms,0.03,0.03,median
+param_change,playing,handle_ms,0.05,0.09,p95
+param_change,playing,next_paint_ms,6.1,5.21,median
+param_change,playing,next_paint_ms,9.65,7.31,p95
+timeline,select_clip,total ms (input to repainted),41.39,38.41,median
+timeline,select_clip,total ms (input to repainted),48.45,47.81,p95
+timeline,select_clip_20_effects,total ms (input to repainted),42.58,38.79,median
+timeline,select_clip_20_effects,total ms (input to repainted),50.57,43.42,p95
+timeline,open_inspector,total ms (input to repainted),47.34,43.82,median
+timeline,open_inspector,total ms (input to repainted),72.06,55.82,p95
+timeline,drag_press,total ms (input to repainted),56.31,51.41,median
+timeline,drag_press,total ms (input to repainted),89.05,75.79,p95
+timeline,drag_move,total ms (input to repainted),20.33,22.55,median
+timeline,drag_move,total ms (input to repainted),78.86,79.49,p95
+timeline,drag_release,total ms (input to repainted),24.86,26.35,median
+timeline,drag_release,total ms (input to repainted),30.03,67.54,p95
+timeline,split,total ms (input to repainted),90.8,90.99,median
+timeline,split,total ms (input to repainted),95.94,126.35,p95
+timeline,undo,total ms (input to repainted),88.63,92.25,median
+timeline,undo,total ms (input to repainted),98.21,103.16,p95
+timeline,redo,total ms (input to repainted),87.0,91.13,median
+timeline,redo,total ms (input to repainted),93.96,1465.72,p95
+timeline,zoom,total ms (input to repainted),20.72,25.91,median
+timeline,zoom,total ms (input to repainted),23.58,30.75,p95
+timeline,wheel,total ms (input to repainted),11.6,12.41,median
+timeline,wheel,total ms (input to repainted),13.15,15.38,p95
+timeline,push_undo_state,total ms (input to repainted),0.0,0.0,median
+timeline,push_undo_state,total ms (input to repainted),0.0,0.0,p95
+project_open,small/first_in_process,open_ms,2672.09,2133.39,median
+project_open,small/repeat,open_ms,2242.7,1787.55,median
+project_open,long/first_in_process,open_ms,378.31,151.62,median
+project_open,long/repeat,open_ms,504.27,249.85,median
+project_open,large/first_in_process,open_ms,2194.05,1168.46,median
+project_open,large/repeat,open_ms,2203.14,1206.36,median
+project_open,small/first_in_process,max_ui_gap_ms,158.77,438.84,median
+project_open,small/repeat,max_ui_gap_ms,21.45,31.54,median
+project_open,long/first_in_process,max_ui_gap_ms,31.65,25.86,median
+project_open,long/repeat,max_ui_gap_ms,26.63,29.93,median
+project_open,large/first_in_process,max_ui_gap_ms,34.95,42.67,median
+project_open,large/repeat,max_ui_gap_ms,29.7,39.78,median
+project_save,small,save_ms,1.91,3.56,median
+project_save,large,save_ms,47.55,51.64,median
+quality_switch,2160p30/1->2,ui_block_ms,12.73,9.8907,single switch
+quality_switch,2160p30/1->2,ms until new-resolution frame shown,29.59,915.2037,single switch
+quality_switch,2160p30/1->4,ui_block_ms,810.79,7.8037,single switch
+quality_switch,2160p30/1->4,ms until new-resolution frame shown,821.61,933.1584,single switch
+quality_switch,2160p30/2->1,ui_block_ms,869.72,13.3074,single switch
+quality_switch,2160p30/2->1,ms until new-resolution frame shown,883.82,946.6961,single switch
+quality_switch,2160p30/2->4,ui_block_ms,826.64,5.6622,single switch
+quality_switch,2160p30/2->4,ms until new-resolution frame shown,839.55,976.3144,single switch
+quality_switch,2160p30/4->1,ui_block_ms,11.03,2.6238,single switch
+quality_switch,2160p30/4->1,ms until new-resolution frame shown,24.17,965.3227,single switch
+quality_switch,2160p30/4->2,ui_block_ms,9.33,6.2987,single switch
+quality_switch,2160p30/4->2,ms until new-resolution frame shown,23.57,936.002,single switch
+quality_switch,720p30/1->2,ui_block_ms,1.31,3.2627,single switch
+quality_switch,720p30/1->2,ms until new-resolution frame shown,8.33,136.3577,single switch
+quality_switch,720p30/1->4,ui_block_ms,100.17,3.5866,single switch
+quality_switch,720p30/1->4,ms until new-resolution frame shown,111.08,126.7696,single switch
+quality_switch,720p30/2->1,ui_block_ms,112.72,2.1994,single switch
+quality_switch,720p30/2->1,ms until new-resolution frame shown,123.4,113.225,single switch
+quality_switch,720p30/2->4,ui_block_ms,85.46,2.3058,single switch
+quality_switch,720p30/2->4,ms until new-resolution frame shown,101.21,128.4416,single switch
+quality_switch,720p30/4->1,ui_block_ms,1.65,1.0111,single switch
+quality_switch,720p30/4->1,ms until new-resolution frame shown,9.49,119.8191,single switch
+quality_switch,720p30/4->2,ui_block_ms,1.19,0.3451,single switch
+quality_switch,720p30/4->2,ms until new-resolution frame shown,8.92,111.7613,single switch
