@@ -1,9 +1,0 @@
-effect,opt_median,opt_best,opt_worst,hash,hashes_unique,base_median,base_hash,speedup_median,speedup_worst,hash_match
-cpu_and,0.3989,0.3425,0.42,e6626261e02b259c,1,8.1384,e6626261e02b259c,20.4,19.4,True
-cpu_nand,0.4236,0.3531,0.428,da004ef793ac9640,1,7.2545,da004ef793ac9640,17.1,16.9,True
-cpu_or,0.4135,0.3636,0.4336,5bd20ebadff5b300,1,6.5718,5bd20ebadff5b300,15.9,15.2,True
-cpu_xnor,0.4073,0.4001,0.4534,1b913ead5e39eed7,1,6.9468,1b913ead5e39eed7,17.1,15.3,True
-cpu_xor,0.4157,0.3797,0.4386,cf8334eb7a48978b,1,8.2655,cf8334eb7a48978b,19.9,18.8,True
-cpu_xor_half,0.4937,0.4806,0.5058,77c1ddc74ffc4266,1,7.241,77c1ddc74ffc4266,14.7,14.3,True
-optical_smear,1.2358,0.7835,1.4414,778e42aa65ea9700,1,9.237,778e42aa65ea9700,7.5,6.4,True
-optical_smear_full,1.3524,1.0867,1.4374,16006929d9ede7d6,1,7.9235,16006929d9ede7d6,5.9,5.5,True

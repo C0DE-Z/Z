@@ -1,4 +1,0 @@
-output,frames,duplicate_pairs_gt60dB,frames_below_30dB_vs_source
-baseline build export (export_none_900.mp4),900,429,431
-"source reference (ref.mkv, FFmpeg lossless)",900,2,0
-final export nvenc yuv prefetch+pipeline,900,2,4

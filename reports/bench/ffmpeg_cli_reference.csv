@@ -1,5 +1,0 @@
-config,run,fps_incl_process_start,status
-sw_decode_threads8_nvenc_p5_cq19,1,393.2,ok
-sw_decode_threads8_nvenc_p5_cq19,2,422.8,ok
-sw_decode_threads8_nvenc_p5_cq19,3,521.7,ok
-cuda_decode_nvenc_p5_cq19,1,,failed: -hwaccel cuda -hwaccel_output_format cuda -> 'Function not implemented' in MSYS2 FFmpeg 8.0
