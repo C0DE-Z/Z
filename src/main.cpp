@@ -6,9 +6,11 @@
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QDebug>
+#include <memory>
 #include "utils/logging.h"
 #include "ui/mainwindow.h"
 #include "ui/thememanager.h"
+#include "ui/launchscreen.h"
 
 #ifndef Z_APP_VERSION
 #define Z_APP_VERSION "1.1.23"
@@ -50,19 +52,42 @@ int main(int argc, char *argv[]) {
     if (smokeTest || packageSmokeTest) QSettings::setDefaultFormat(QSettings::IniFormat);
 
     AppLogging::install();
+
+#ifdef Z_DEVELOPER_BUILD
+    constexpr bool developerBuild = true;
+#else
+    constexpr bool developerBuild = false;
+#endif
+    // Loading window for normal launches; smoke tests stay headless.
+    std::unique_ptr<LaunchScreen> launchScreen;
+    if (!smokeTest && !packageSmokeTest) {
+        launchScreen = std::make_unique<LaunchScreen>(app.applicationVersion(), developerBuild);
+        launchScreen->show();
+        StartupProgress::setReporter([screen = launchScreen.get()](const QString& status, int percent) {
+            screen->setStatus(status, percent);
+        });
+    }
+
+    StartupProgress::report(QStringLiteral("Checking graphics…"), 5);
     if (!packageSmokeTest && !supportsOpenGL()) {
         const QString message = QStringLiteral(
             "Z requires desktop OpenGL 3.3 or newer. Update your graphics driver "
             "and check that hardware acceleration is available, then try again.");
         qCritical().noquote() << message;
+        StartupProgress::setReporter({});
+        launchScreen.reset();
         if (!smokeTest) QMessageBox::critical(nullptr, QStringLiteral("Unable to start Z"), message);
         return 1;
     }
+    StartupProgress::report(QStringLiteral("Loading theme…"), 12);
     ThemeManager::instance().initialize(app);
 
     MainWindow mainWin;
     mainWin.resize(1600, 900);
+    StartupProgress::report(QStringLiteral("Ready"), 100);
+    StartupProgress::setReporter({});
     if (!packageSmokeTest) mainWin.show();
+    if (launchScreen) launchScreen->finish(&mainWin);
     if (smokeTest || packageSmokeTest) {
         QTimer::singleShot(packageSmokeTest ? 500 : 4000, &app, &QCoreApplication::quit);
     }

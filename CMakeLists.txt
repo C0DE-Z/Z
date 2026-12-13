@@ -40,6 +40,7 @@ set(Z_SOURCES
     src/main.cpp
     src/core/keyframe.cpp
     src/core/maskpath.cpp
+    src/core/logging_platform.cpp
     src/core/project.cpp
     src/core/appstate.cpp
     src/core/shortcutmanager.cpp
@@ -66,6 +67,7 @@ set(Z_SOURCES
     src/ui/preferencesdialog.cpp
     src/ui/thememanager.cpp
     src/ui/mainwindow_workspace.cpp
+    src/ui/launchscreen.cpp
 )
 
 set(Z_HEADERS
@@ -94,6 +96,7 @@ set(Z_HEADERS
     src/ui/vector_icons.h
     src/ui/preferencesdialog.h
     src/ui/thememanager.h
+    src/ui/launchscreen.h
     src/ui/components/timeline.h
     src/ui/components/inspector.h
     src/ui/components/effectsbrowser.h
@@ -109,6 +112,16 @@ endif()
 
 target_include_directories(z PRIVATE src)
 target_compile_definitions(z PRIVATE Z_APP_VERSION="${PROJECT_VERSION}")
+
+# Developer builds keep a console window for live logs. Release CI turns this
+# off so Windows users get a normal windowed app with a loading screen; logs
+# are still written to the app data folder (logs/z.log).
+option(Z_DEVELOPER_BUILD "Developer build: show a console window with logs" ON)
+if(Z_DEVELOPER_BUILD)
+    target_compile_definitions(z PRIVATE Z_DEVELOPER_BUILD=1)
+elseif(WIN32)
+    set_target_properties(z PROPERTIES WIN32_EXECUTABLE ON)
+endif()
 
 # 4. Compiler warnings & options
 include(CompilerOptions)

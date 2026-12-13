@@ -112,7 +112,7 @@ jobs:
       - name: Build Executable (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=OFF
           cmake --build build --config Release
 
       # --- Build Process (Windows) ---
@@ -120,8 +120,20 @@ jobs:
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=OFF
           cmake --build build --config Release
+
+      - name: Verify portable CPU instructions
+        if: matrix.platform == 'windows'
+        shell: msys2 {0}
+        run: |
+          # Runners may support AVX-512; user CPUs often do not. A binary
+          # using it crashes at startup with an illegal instruction.
+          count=$(objdump -d --no-show-raw-insn build/bin/z.exe | grep -cE '%zmm|\{%k[0-7]\}' || true)
+          if [[ "$count" -ne 0 ]]; then
+            echo "z.exe contains $count AVX-512 instructions; release builds must be portable."
+            exit 1
+          fi
 
       - name: Verify startup without OpenGL
         if: matrix.platform == 'windows'

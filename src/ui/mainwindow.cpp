@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "ui/launchscreen.h"
 #include "core/project.h"
 #include "engine/audioengine.h"
 #include "engine/pluginmanager.h"
@@ -104,7 +105,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     savedProjectSnapshot = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
     updateWindowTitle();
 
+    StartupProgress::report("Starting audio…", 20);
     AudioEngine::instance().init();
+    StartupProgress::report("Loading effects…", 35);
     QString pluginsPath = QCoreApplication::applicationDirPath() + "/plugins";
     if (!QDir(pluginsPath).exists() && QDir(QDir::currentPath() + "/plugins").exists()) {
         pluginsPath = QDir::currentPath() + "/plugins";
@@ -119,6 +122,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     centerLayout->setContentsMargins(0, 0, 0, 0);
     centerLayout->setSpacing(0);
 
+    StartupProgress::report("Preparing preview…", 55);
     glWidget = new GLWidget(centerWidget);
     centerLayout->addWidget(glWidget, 1);
     modelDownloadManager = new QNetworkAccessManager(this);
@@ -135,10 +139,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     setCentralWidget(centerWidget);
 
+    StartupProgress::report("Building workspace…", 70);
     createActions();
     createMenus();
     createTransportToolbar();
     createDocks();
+    StartupProgress::report("Finishing up…", 90);
     onPlaybackQualityChanged(playbackQualityControl->currentIndex());
     applyShortcuts();
 
