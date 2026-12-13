@@ -13,7 +13,7 @@
 #include "ui/launchscreen.h"
 
 #ifndef Z_APP_VERSION
-#define Z_APP_VERSION "1.1.23"
+#define Z_APP_VERSION "1.1.24"
 #endif
 
 namespace {
