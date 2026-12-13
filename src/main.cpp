@@ -16,6 +16,17 @@
 #define Z_APP_VERSION "1.1.25"
 #endif
 
+#ifdef _WIN32
+// Hybrid-graphics laptops run unknown OpenGL apps on the integrated GPU. These
+// exported symbols ask the NVIDIA (Optimus) and AMD (PowerXpress) drivers to
+// use the dedicated GPU instead. Users can still override it in Windows
+// Settings > Display > Graphics.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 namespace {
 bool supportsOpenGL() {
     QSurfaceFormat requested;

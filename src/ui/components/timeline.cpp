@@ -254,10 +254,12 @@ void Timeline::paintEvent(QPaintEvent* event) {
         painter.setFont(QFont("JetBrains Mono", 9));
         if (hidden) painter.setPen(QColor("#5E5860"));
         painter.drawText(10, y + 20, uppercaseTitle);
-        if (hidden || locked) {
+        const bool layerFx = i < static_cast<int>(tracks.size()) &&
+            (!tracks[i].layerEffects.empty() || !tracks[i].layerMasks.empty());
+        if (hidden || locked || layerFx) {
             painter.setFont(QFont("JetBrains Mono", 7));
             painter.setPen(QColor("#918B92"));
-            painter.drawText(10, y + 31, QString(hidden ? "HIDDEN " : "") + (locked ? "LOCKED" : ""));
+            painter.drawText(10, y + 31, QString(hidden ? "HIDDEN " : "") + (locked ? "LOCKED " : "") + (layerFx ? "LAYER FX" : ""));
         }
     }
 

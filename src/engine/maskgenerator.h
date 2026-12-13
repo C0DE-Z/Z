@@ -18,7 +18,9 @@
 // an empty selection for Add/Difference and with a full selection for
 // Subtract/Intersect (so "Subtract" alone cuts a hole, as in After Effects).
 // Each mask is feathered, then inverted, then scaled by its opacity before it
-// is combined.
+// is combined. Masks marked excludeRegion form a second group whose combined
+// area is removed from the result (or from the whole frame if no other masks
+// apply), so they block effects / punch holes in the clip.
 class MaskGenerator {
 public:
     // Feather and expansion values are pixels at this frame height. Masks

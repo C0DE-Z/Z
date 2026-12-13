@@ -85,6 +85,21 @@ void MainWindow::createDocks() {
     activeContainer->setObjectName("activeContainer");
     QVBoxLayout* activeLayout = new QVBoxLayout(activeContainer);
     activeLayout->setContentsMargins(8, 8, 8, 8);
+    const auto makeScopeCombo = [this](QWidget* parent) {
+        auto* combo = new QComboBox(parent);
+        combo->addItem("Clip");
+        combo->addItem("Layer (whole track)");
+        combo->setItemData(0, "Edit the selected clip's own effects and masks", Qt::ToolTipRole);
+        combo->setItemData(1, "Edit effects and masks that apply to every clip on the selected clip's track", Qt::ToolTipRole);
+        combo->setToolTip("Clip: only the selected clip. Layer: every clip on its track (applied after clip effects).");
+        connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) { setLayerScope(index == 1); });
+        return combo;
+    };
+    auto* effectScopeRow = new QHBoxLayout();
+    effectScopeRow->addWidget(new QLabel("Apply to", activeContainer));
+    effectScopeCombo = makeScopeCombo(activeContainer);
+    effectScopeRow->addWidget(effectScopeCombo, 1);
+    activeLayout->addLayout(effectScopeRow);
     activeEffectsList = new QListWidget(activeContainer);
     connect(activeEffectsList, &QListWidget::itemDoubleClicked, this, &MainWindow::onActiveEffectSelected);
     activeLayout->addWidget(activeEffectsList, 1);
@@ -103,10 +118,15 @@ void MainWindow::createDocks() {
     auto* masksTitle = new QLabel("MASKS", masksTab);
     masksTitle->setStyleSheet("font-weight: bold; color: #FF72AA; font-size: 11px; letter-spacing: 0.5px;");
     masksLayout->addWidget(masksTitle);
-    auto* masksHint = new QLabel("Masks belong to the selected clip and combine top to bottom.", masksTab);
+    auto* masksHint = new QLabel("Masks combine top to bottom.", masksTab);
     masksHint->setWordWrap(true);
     masksHint->setStyleSheet("color: #918B92; font-size: 10px;");
     masksLayout->addWidget(masksHint);
+    auto* maskScopeRow = new QHBoxLayout();
+    maskScopeRow->addWidget(new QLabel("Masks for", masksTab));
+    maskScopeCombo = makeScopeCombo(masksTab);
+    maskScopeRow->addWidget(maskScopeCombo, 1);
+    masksLayout->addLayout(maskScopeRow);
 
     auto* drawRow = new QHBoxLayout();
     customMaskShapeCombo = new QComboBox(masksTab);
@@ -205,11 +225,27 @@ void MainWindow::createDocks() {
     customMaskTargetCombo->addItem("All effects");
     customMaskTargetCombo->addItem("Chosen effects");
     customMaskTargetCombo->addItem("Clip (cut out)");
-    customMaskTargetCombo->setToolTip("Limit effects to the mask, or cut the clip itself to the mask");
+    customMaskTargetCombo->addItem("Clip (remove inside)");
+    customMaskTargetCombo->setItemData(2, "Keep only the area inside the mask", Qt::ToolTipRole);
+    customMaskTargetCombo->setItemData(3, "Remove the area inside the mask; keep the rest", Qt::ToolTipRole);
+    customMaskTargetCombo->setToolTip("What the mask controls: effects, or the clip itself");
     auto* targetRow = new QHBoxLayout();
     targetRow->addWidget(new QLabel("Applies to", masksTab));
     targetRow->addWidget(customMaskTargetCombo, 1);
     masksLayout->addLayout(targetRow);
+
+    customMaskEffectActionCombo = new QComboBox(masksTab);
+    customMaskEffectActionCombo->addItem("Effects on");
+    customMaskEffectActionCombo->addItem("Effects off");
+    customMaskEffectActionCombo->setItemData(0, "Effects run only inside the mask", Qt::ToolTipRole);
+    customMaskEffectActionCombo->setItemData(1, "Effects are blocked inside the mask and run everywhere else", Qt::ToolTipRole);
+    customMaskEffectActionCombo->setToolTip("Whether effects run or are blocked inside the mask");
+    customMaskEffectActionRow = new QWidget(masksTab);
+    auto* effectActionLayout = new QHBoxLayout(customMaskEffectActionRow);
+    effectActionLayout->setContentsMargins(0, 0, 0, 0);
+    effectActionLayout->addWidget(new QLabel("Inside mask", customMaskEffectActionRow));
+    effectActionLayout->addWidget(customMaskEffectActionCombo, 1);
+    masksLayout->addWidget(customMaskEffectActionRow);
     customMaskEffectTargets = new QListWidget(masksTab);
     customMaskEffectTargets->setSelectionMode(QAbstractItemView::MultiSelection);
     customMaskEffectTargets->setMaximumHeight(90);
@@ -274,7 +310,7 @@ void MainWindow::createDocks() {
             }
         });
     }
-    for (QComboBox* combo : { customMaskModeCombo, customMaskTargetCombo }) {
+    for (QComboBox* combo : { customMaskModeCombo, customMaskTargetCombo, customMaskEffectActionCombo }) {
         connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
             if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
             updateSelectedCustomMask();
@@ -713,10 +749,10 @@ void MainWindow::createDocks() {
     connect(glWidget, &GLWidget::maskPathDrawn, this,
         [this](const std::vector<MaskPoint>& points, MaskShapeType shape) { createCustomMaskFromPreviewPath(points, shape); });
     connect(glWidget, &GLWidget::maskTransformChanged, this, [this](double posX, double posY, double scaleX, double scaleY, double rotation) {
-        ProjectClip* clip = nullptr;
-        ClipMask* mask = selectedCustomMask(&clip);
+        MaskOwner owner;
+        ClipMask* mask = selectedCustomMask(&owner);
         if (!mask) return;
-        const double localTime = clipLocalPlayhead(*clip);
+        const double localTime = owner.localTime;
         const auto applyTransformValue = [localTime](AnimationCurve& curve, double& base, double value) {
             if (curve.getKeyframes().empty()) base = value;
             else curve.insertKeyframe(localTime, value);
@@ -728,7 +764,7 @@ void MainWindow::createDocks() {
         if (std::abs(current.scaleX - scaleX) > 1e-9) applyTransformValue(mask->scaleXCurve, mask->scaleX, scaleX);
         if (std::abs(current.scaleY - scaleY) > 1e-9) applyTransformValue(mask->scaleYCurve, mask->scaleY, scaleY);
         if (std::abs(current.rotation - rotation) > 1e-9) applyTransformValue(mask->rotationCurve, mask->rotation, rotation);
-        syncMaskToPreview(*clip);
+        syncMaskToPreview(owner);
     });
 
     for (int i = 1; i < leftPanels.size(); ++i) tabifyDockWidget(leftPanels.first(), leftPanels[i]);
@@ -900,6 +936,15 @@ void MainWindow::createDocks() {
                     targetClip = &c;
                     break;
                 }
+            }
+            if (layerScope) {
+                AppState::instance().pushUndoState();
+                track.layerEffects.push_back(createEffectTemplate(pluginId));
+                timelinePanel->update();
+                refreshActiveEffectsList();
+                syncEffectStackToRenderer();
+                onTimelineScrubbed(currentPlayhead);
+                return;
             }
             if (!targetClip) return;
 

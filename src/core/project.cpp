@@ -42,69 +42,11 @@ QJsonArray pointsToJson(const std::vector<MaskPoint>& points) {
     return array;
 }
 
-} // namespace
-
-void retimeMask(ClipMask& mask, double newStart) {
-    if (newStart <= 0.0) return;
-    for (AnimationCurve* curve : { &mask.posXCurve, &mask.posYCurve, &mask.scaleXCurve, &mask.scaleYCurve,
-             &mask.rotationCurve, &mask.featherCurve, &mask.opacityCurve, &mask.expansionCurve }) {
-        MaskPath::retime(*curve, newStart);
-    }
-    MaskPath::retime(mask.pathKeyframes, mask.points, newStart);
-}
-
-bool Project::load(const std::string& filePath) {
-    QFile file(QString::fromStdString(filePath));
-    if (!file.open(QIODevice::ReadOnly)) {
-        return false;
-    }
-
-    QByteArray data = file.readAll();
-    QJsonDocument doc = QJsonDocument::fromJson(data);
-    if (!doc.isObject()) {
-        return false;
-    }
-
-    fromJson(doc.object());
-    return true;
-}
-
-void Project::fromJson(const QJsonObject& root) {
-    clear();
-
-    QJsonArray tracksArray = root.value("tracks").toArray();
-    for (int i = 0; i < tracksArray.size(); ++i) {
-        QJsonObject trackObj = tracksArray[i].toObject();
-        TimelineTrack track;
-        track.id = trackObj.value("id").toInt();
-        track.name = trackObj.value("name").toString().toStdString();
-        track.type = trackObj.value("type").toString().compare("audio", Qt::CaseInsensitive) == 0
-            ? TimelineTrackType::Audio : TimelineTrackType::Video;
-        track.hidden = trackObj.value("hidden").toBool(false);
-        track.locked = trackObj.value("locked").toBool(false);
-
-        QJsonArray clipsArray = trackObj.value("clips").toArray();
-        for (int j = 0; j < clipsArray.size(); ++j) {
-            QJsonObject clipObj = clipsArray[j].toObject();
-            ProjectClip clip;
-            clip.id = clipObj.value("id").toString().toStdString();
-            clip.mediaId = clipObj.value("mediaId").toString(QString::fromStdString(clip.id)).toStdString();
-            clip.linkId = clipObj.value("linkId").toString().toStdString();
-            clip.name = clipObj.value("name").toString(clipObj.value("id").toString()).toStdString();
-            clip.filePath = clipObj.value("filePath").toString().toStdString();
-            clip.datamoshProxyPath = clipObj.value("datamoshProxyPath").toString().toStdString();
-            clip.sourceStart = clipObj.value("sourceStart").toDouble();
-            clip.sourceDuration = clipObj.value("sourceDuration").toDouble();
-            clip.timelineStart = clipObj.value("timelineStart").toDouble();
-            clip.useClipEffects = clipObj.value("useClipEffects").toBool(false);
-
-            QJsonArray clipEffectsArray = clipObj.value("effects").toArray();
-            for (int e = 0; e < clipEffectsArray.size(); ++e) {
-                QJsonObject effectObj = clipEffectsArray[e].toObject();
+AppliedEffect effectFromJson(const QJsonObject& effectObj, const std::string& fallbackInstanceId) {
                 AppliedEffect effect;
                 effect.instanceId = effectObj.value("instanceId").toString().toStdString();
                 if (effect.instanceId.empty()) {
-                    effect.instanceId = clip.id + "_effect_" + std::to_string(e);
+                    effect.instanceId = fallbackInstanceId;
                 }
                 effect.pluginId = effectObj.value("pluginId").toString().toStdString();
                 effect.startOffset = std::max(0.0, effectObj.value("startOffset").toDouble(0.0));
@@ -160,15 +102,10 @@ void Project::fromJson(const QJsonObject& root) {
                         }
                     }
                 }
-                clip.effects.push_back(effect);
-            }
-            if (!clipObj.contains("useClipEffects") && !clip.effects.empty()) {
-                clip.useClipEffects = true;
-            }
+    return effect;
+}
 
-            QJsonArray masksArray = clipObj.value("masks").toArray();
-            for (int mIdx = 0; mIdx < masksArray.size(); ++mIdx) {
-                QJsonObject mObj = masksArray[mIdx].toObject();
+ClipMask maskFromJson(const QJsonObject& mObj) {
                 ClipMask mask;
                 mask.id = mObj.value("id").toString().toStdString();
                 mask.name = mObj.value("name").toString("Mask").toStdString();
@@ -192,6 +129,7 @@ void Project::fromJson(const QJsonObject& root) {
                 mask.opacity = mObj.value("opacity").toDouble(1.0);
                 mask.expansion = mObj.value("expansion").toDouble(0.0);
                 mask.maskSourceClip = mObj.value("maskSourceClip").toBool(false);
+                mask.excludeRegion = mObj.value("excludeRegion").toBool(false);
 
                 auto deserializeCurve = [](AnimationCurve& curve, const QJsonArray& arr) {
                     for (int k = 0; k < arr.size(); ++k) {
@@ -233,20 +171,22 @@ void Project::fromJson(const QJsonObject& root) {
                     mask.targetEffectIds.push_back(effTargetArr[eIdx].toString().toStdString());
                 }
 
-                clip.masks.push_back(mask);
-            }
+    return mask;
+}
 
-            for (auto& mask : clip.masks) {
+// Older projects stored plugin ids as mask targets; map them to instance ids.
+void migrateMaskTargets(std::vector<ClipMask>& masks, const std::vector<AppliedEffect>& effects) {
+            for (auto& mask : masks) {
                 std::vector<std::string> migratedTargets;
                 for (const auto& targetId : mask.targetEffectIds) {
-                    const bool isInstanceId = std::any_of(clip.effects.begin(), clip.effects.end(),
+                    const bool isInstanceId = std::any_of(effects.begin(), effects.end(),
                         [&targetId](const AppliedEffect& effect) { return effect.instanceId == targetId; });
                     if (isInstanceId) {
                         migratedTargets.push_back(targetId);
                         continue;
                     }
                     bool foundPlugin = false;
-                    for (const auto& effect : clip.effects) {
+                    for (const auto& effect : effects) {
                         if (effect.pluginId == targetId) migratedTargets.push_back(effect.instanceId);
                         if (effect.pluginId == targetId) foundPlugin = true;
                     }
@@ -256,6 +196,190 @@ void Project::fromJson(const QJsonObject& root) {
                 migratedTargets.erase(std::unique(migratedTargets.begin(), migratedTargets.end()), migratedTargets.end());
                 mask.targetEffectIds = std::move(migratedTargets);
             }
+}
+
+QJsonObject effectToJson(const AppliedEffect& effect) {
+                QJsonObject effectObj;
+                effectObj["instanceId"] = QString::fromStdString(effect.instanceId);
+                effectObj["pluginId"] = QString::fromStdString(effect.pluginId);
+                effectObj["startOffset"] = effect.startOffset;
+
+                QJsonArray paramsArray;
+                for (const auto& param : effect.parameters) {
+                    QJsonObject paramObj;
+                    paramObj["name"] = QString::fromStdString(param.name);
+                    paramObj["label"] = QString::fromStdString(param.label);
+                    paramObj["min"] = param.minVal;
+                    paramObj["max"] = param.maxVal;
+                    paramObj["default"] = param.defaultVal;
+                    paramObj["value"] = param.currentVal;
+                    paramObj["isBool"] = param.isBool;
+
+                    QJsonArray keyframesArray;
+                    for (const auto& kf : param.curve.getKeyframes()) {
+                        QJsonObject kfObj;
+                        kfObj["time"] = kf.time;
+                        kfObj["value"] = kf.value;
+                        kfObj["mode"] = static_cast<int>(kf.mode);
+                        kfObj["handleInX"] = kf.handleInX;
+                        kfObj["handleInY"] = kf.handleInY;
+                        kfObj["handleOutX"] = kf.handleOutX;
+                        kfObj["handleOutY"] = kf.handleOutY;
+                        keyframesArray.append(kfObj);
+                    }
+                    paramObj["keyframes"] = keyframesArray;
+                    paramsArray.append(paramObj);
+                }
+                effectObj["parameters"] = paramsArray;
+    return effectObj;
+}
+
+QJsonObject maskToJson(const ClipMask& mask) {
+                QJsonObject mObj;
+                mObj["id"] = QString::fromStdString(mask.id);
+                mObj["name"] = QString::fromStdString(mask.name);
+                mObj["shapeType"] = static_cast<int>(mask.shapeType);
+                mObj["mode"] = static_cast<int>(mask.mode);
+                mObj["enabled"] = mask.enabled;
+                mObj["inverted"] = mask.inverted;
+                mObj["closed"] = mask.closed;
+                mObj["posX"] = mask.posX;
+                mObj["posY"] = mask.posY;
+                mObj["scaleX"] = mask.scaleX;
+                mObj["scaleY"] = mask.scaleY;
+                mObj["rotation"] = mask.rotation;
+                mObj["feather"] = mask.feather;
+                mObj["opacity"] = mask.opacity;
+                mObj["expansion"] = mask.expansion;
+                mObj["maskSourceClip"] = mask.maskSourceClip;
+                if (mask.excludeRegion) mObj["excludeRegion"] = true;
+
+                auto serializeCurve = [](const AnimationCurve& curve) {
+                    QJsonArray arr;
+                    for (const auto& kf : curve.getKeyframes()) {
+                        QJsonObject kfObj;
+                        kfObj["time"] = kf.time;
+                        kfObj["value"] = kf.value;
+                        kfObj["mode"] = static_cast<int>(kf.mode);
+                        kfObj["handleInX"] = kf.handleInX;
+                        kfObj["handleInY"] = kf.handleInY;
+                        kfObj["handleOutX"] = kf.handleOutX;
+                        kfObj["handleOutY"] = kf.handleOutY;
+                        arr.append(kfObj);
+                    }
+                    return arr;
+                };
+
+                mObj["posXCurve"] = serializeCurve(mask.posXCurve);
+                mObj["posYCurve"] = serializeCurve(mask.posYCurve);
+                mObj["scaleXCurve"] = serializeCurve(mask.scaleXCurve);
+                mObj["scaleYCurve"] = serializeCurve(mask.scaleYCurve);
+                mObj["rotationCurve"] = serializeCurve(mask.rotationCurve);
+                mObj["featherCurve"] = serializeCurve(mask.featherCurve);
+                mObj["opacityCurve"] = serializeCurve(mask.opacityCurve);
+                mObj["expansionCurve"] = serializeCurve(mask.expansionCurve);
+
+                mObj["points"] = pointsToJson(mask.points);
+                if (!mask.pathKeyframes.empty()) {
+                    QJsonArray pathKeysArr;
+                    for (const auto& key : mask.pathKeyframes) {
+                        QJsonObject keyObj;
+                        keyObj["time"] = key.time;
+                        keyObj["mode"] = static_cast<int>(key.mode);
+                        keyObj["points"] = pointsToJson(key.points);
+                        pathKeysArr.append(keyObj);
+                    }
+                    mObj["pathKeyframes"] = pathKeysArr;
+                }
+
+                QJsonArray effTargetArr;
+                for (const auto& eId : mask.targetEffectIds) {
+                    effTargetArr.append(QString::fromStdString(eId));
+                }
+                mObj["targetEffectIds"] = effTargetArr;
+
+    return mObj;
+}
+
+} // namespace
+
+void retimeMask(ClipMask& mask, double newStart) {
+    if (newStart <= 0.0) return;
+    for (AnimationCurve* curve : { &mask.posXCurve, &mask.posYCurve, &mask.scaleXCurve, &mask.scaleYCurve,
+             &mask.rotationCurve, &mask.featherCurve, &mask.opacityCurve, &mask.expansionCurve }) {
+        MaskPath::retime(*curve, newStart);
+    }
+    MaskPath::retime(mask.pathKeyframes, mask.points, newStart);
+}
+
+bool Project::load(const std::string& filePath) {
+    QFile file(QString::fromStdString(filePath));
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+
+    QByteArray data = file.readAll();
+    QJsonDocument doc = QJsonDocument::fromJson(data);
+    if (!doc.isObject()) {
+        return false;
+    }
+
+    fromJson(doc.object());
+    return true;
+}
+
+void Project::fromJson(const QJsonObject& root) {
+    clear();
+
+    QJsonArray tracksArray = root.value("tracks").toArray();
+    for (int i = 0; i < tracksArray.size(); ++i) {
+        QJsonObject trackObj = tracksArray[i].toObject();
+        TimelineTrack track;
+        track.id = trackObj.value("id").toInt();
+        track.name = trackObj.value("name").toString().toStdString();
+        track.type = trackObj.value("type").toString().compare("audio", Qt::CaseInsensitive) == 0
+            ? TimelineTrackType::Audio : TimelineTrackType::Video;
+        track.hidden = trackObj.value("hidden").toBool(false);
+        track.locked = trackObj.value("locked").toBool(false);
+        const QJsonArray layerEffectsArray = trackObj.value("layerEffects").toArray();
+        for (int e = 0; e < layerEffectsArray.size(); ++e) {
+            track.layerEffects.push_back(effectFromJson(layerEffectsArray[e].toObject(),
+                "layer_" + std::to_string(track.id) + "_effect_" + std::to_string(e)));
+        }
+        for (const QJsonValue& value : trackObj.value("layerMasks").toArray()) {
+            track.layerMasks.push_back(maskFromJson(value.toObject()));
+        }
+        migrateMaskTargets(track.layerMasks, track.layerEffects);
+
+        QJsonArray clipsArray = trackObj.value("clips").toArray();
+        for (int j = 0; j < clipsArray.size(); ++j) {
+            QJsonObject clipObj = clipsArray[j].toObject();
+            ProjectClip clip;
+            clip.id = clipObj.value("id").toString().toStdString();
+            clip.mediaId = clipObj.value("mediaId").toString(QString::fromStdString(clip.id)).toStdString();
+            clip.linkId = clipObj.value("linkId").toString().toStdString();
+            clip.name = clipObj.value("name").toString(clipObj.value("id").toString()).toStdString();
+            clip.filePath = clipObj.value("filePath").toString().toStdString();
+            clip.datamoshProxyPath = clipObj.value("datamoshProxyPath").toString().toStdString();
+            clip.sourceStart = clipObj.value("sourceStart").toDouble();
+            clip.sourceDuration = clipObj.value("sourceDuration").toDouble();
+            clip.timelineStart = clipObj.value("timelineStart").toDouble();
+            clip.useClipEffects = clipObj.value("useClipEffects").toBool(false);
+
+            QJsonArray clipEffectsArray = clipObj.value("effects").toArray();
+            for (int e = 0; e < clipEffectsArray.size(); ++e) {
+                clip.effects.push_back(effectFromJson(clipEffectsArray[e].toObject(), clip.id + "_effect_" + std::to_string(e)));
+            }
+            if (!clipObj.contains("useClipEffects") && !clip.effects.empty()) {
+                clip.useClipEffects = true;
+            }
+
+            QJsonArray masksArray = clipObj.value("masks").toArray();
+            for (int mIdx = 0; mIdx < masksArray.size(); ++mIdx) {
+                clip.masks.push_back(maskFromJson(masksArray[mIdx].toObject()));
+            }
+
+            migrateMaskTargets(clip.masks, clip.effects);
 
             track.clips.push_back(clip);
         }
@@ -443,6 +567,16 @@ QJsonObject Project::toJson() const {
         trackObj["type"] = track.type == TimelineTrackType::Audio ? "audio" : "video";
         if (track.hidden) trackObj["hidden"] = true;
         if (track.locked) trackObj["locked"] = true;
+        if (!track.layerEffects.empty()) {
+            QJsonArray layerEffectsArray;
+            for (const auto& effect : track.layerEffects) layerEffectsArray.append(effectToJson(effect));
+            trackObj["layerEffects"] = layerEffectsArray;
+        }
+        if (!track.layerMasks.empty()) {
+            QJsonArray layerMasksArray;
+            for (const auto& mask : track.layerMasks) layerMasksArray.append(maskToJson(mask));
+            trackObj["layerMasks"] = layerMasksArray;
+        }
 
         QJsonArray clipsArray;
         for (const auto& clip : track.clips) {
@@ -459,109 +593,11 @@ QJsonObject Project::toJson() const {
             clipObj["useClipEffects"] = clip.useClipEffects;
 
             QJsonArray clipEffectsArray;
-            for (const auto& effect : clip.effects) {
-                QJsonObject effectObj;
-                effectObj["instanceId"] = QString::fromStdString(effect.instanceId);
-                effectObj["pluginId"] = QString::fromStdString(effect.pluginId);
-                effectObj["startOffset"] = effect.startOffset;
-
-                QJsonArray paramsArray;
-                for (const auto& param : effect.parameters) {
-                    QJsonObject paramObj;
-                    paramObj["name"] = QString::fromStdString(param.name);
-                    paramObj["label"] = QString::fromStdString(param.label);
-                    paramObj["min"] = param.minVal;
-                    paramObj["max"] = param.maxVal;
-                    paramObj["default"] = param.defaultVal;
-                    paramObj["value"] = param.currentVal;
-                    paramObj["isBool"] = param.isBool;
-
-                    QJsonArray keyframesArray;
-                    for (const auto& kf : param.curve.getKeyframes()) {
-                        QJsonObject kfObj;
-                        kfObj["time"] = kf.time;
-                        kfObj["value"] = kf.value;
-                        kfObj["mode"] = static_cast<int>(kf.mode);
-                        kfObj["handleInX"] = kf.handleInX;
-                        kfObj["handleInY"] = kf.handleInY;
-                        kfObj["handleOutX"] = kf.handleOutX;
-                        kfObj["handleOutY"] = kf.handleOutY;
-                        keyframesArray.append(kfObj);
-                    }
-                    paramObj["keyframes"] = keyframesArray;
-                    paramsArray.append(paramObj);
-                }
-                effectObj["parameters"] = paramsArray;
-                clipEffectsArray.append(effectObj);
-            }
+            for (const auto& effect : clip.effects) clipEffectsArray.append(effectToJson(effect));
             clipObj["effects"] = clipEffectsArray;
 
             QJsonArray masksArray;
-            for (const auto& mask : clip.masks) {
-                QJsonObject mObj;
-                mObj["id"] = QString::fromStdString(mask.id);
-                mObj["name"] = QString::fromStdString(mask.name);
-                mObj["shapeType"] = static_cast<int>(mask.shapeType);
-                mObj["mode"] = static_cast<int>(mask.mode);
-                mObj["enabled"] = mask.enabled;
-                mObj["inverted"] = mask.inverted;
-                mObj["closed"] = mask.closed;
-                mObj["posX"] = mask.posX;
-                mObj["posY"] = mask.posY;
-                mObj["scaleX"] = mask.scaleX;
-                mObj["scaleY"] = mask.scaleY;
-                mObj["rotation"] = mask.rotation;
-                mObj["feather"] = mask.feather;
-                mObj["opacity"] = mask.opacity;
-                mObj["expansion"] = mask.expansion;
-                mObj["maskSourceClip"] = mask.maskSourceClip;
-
-                auto serializeCurve = [](const AnimationCurve& curve) {
-                    QJsonArray arr;
-                    for (const auto& kf : curve.getKeyframes()) {
-                        QJsonObject kfObj;
-                        kfObj["time"] = kf.time;
-                        kfObj["value"] = kf.value;
-                        kfObj["mode"] = static_cast<int>(kf.mode);
-                        kfObj["handleInX"] = kf.handleInX;
-                        kfObj["handleInY"] = kf.handleInY;
-                        kfObj["handleOutX"] = kf.handleOutX;
-                        kfObj["handleOutY"] = kf.handleOutY;
-                        arr.append(kfObj);
-                    }
-                    return arr;
-                };
-
-                mObj["posXCurve"] = serializeCurve(mask.posXCurve);
-                mObj["posYCurve"] = serializeCurve(mask.posYCurve);
-                mObj["scaleXCurve"] = serializeCurve(mask.scaleXCurve);
-                mObj["scaleYCurve"] = serializeCurve(mask.scaleYCurve);
-                mObj["rotationCurve"] = serializeCurve(mask.rotationCurve);
-                mObj["featherCurve"] = serializeCurve(mask.featherCurve);
-                mObj["opacityCurve"] = serializeCurve(mask.opacityCurve);
-                mObj["expansionCurve"] = serializeCurve(mask.expansionCurve);
-
-                mObj["points"] = pointsToJson(mask.points);
-                if (!mask.pathKeyframes.empty()) {
-                    QJsonArray pathKeysArr;
-                    for (const auto& key : mask.pathKeyframes) {
-                        QJsonObject keyObj;
-                        keyObj["time"] = key.time;
-                        keyObj["mode"] = static_cast<int>(key.mode);
-                        keyObj["points"] = pointsToJson(key.points);
-                        pathKeysArr.append(keyObj);
-                    }
-                    mObj["pathKeyframes"] = pathKeysArr;
-                }
-
-                QJsonArray effTargetArr;
-                for (const auto& eId : mask.targetEffectIds) {
-                    effTargetArr.append(QString::fromStdString(eId));
-                }
-                mObj["targetEffectIds"] = effTargetArr;
-
-                masksArray.append(mObj);
-            }
+            for (const auto& mask : clip.masks) masksArray.append(maskToJson(mask));
             clipObj["masks"] = masksArray;
 
             clipsArray.append(clipObj);
