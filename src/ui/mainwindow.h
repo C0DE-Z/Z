@@ -140,11 +140,17 @@ private:
     QCheckBox* customMaskInvertCheck = nullptr;
     QCheckBox* customMaskEditCheck = nullptr;
     QComboBox* customMaskTargetCombo = nullptr;
+    QComboBox* customMaskEffectActionCombo = nullptr;
+    QWidget* customMaskEffectActionRow = nullptr;
     QCheckBox* customMaskClosedCheck = nullptr;
     QLabel* customMaskValueLabels[3] = {nullptr, nullptr, nullptr};
     QPushButton* customMaskTrackButton = nullptr;
     bool syncingCustomMaskControls = false;
     bool clipMoveUndoPending = false;
+    // Effects and Masks panels edit the selected clip, or its whole layer.
+    bool layerScope = false;
+    QComboBox* effectScopeCombo = nullptr;
+    QComboBox* maskScopeCombo = nullptr;
     QSlider* detectSensitivitySlider = nullptr;
     QSlider* detectMinAreaSlider = nullptr;
     QSlider* yoloConfidenceSlider = nullptr;
@@ -282,11 +288,26 @@ private:
     void createCustomMaskFromDetection();
     void createCustomMaskFromPreview(MaskShapeType shape, double posX, double posY, double scaleX, double scaleY);
     void createCustomMaskFromPreviewPath(const std::vector<MaskPoint>& points, MaskShapeType shape);
-    ClipMask* selectedCustomMask(ProjectClip** clipOut = nullptr);
+    // Where masks are being edited: the selected clip (clip-local time) or
+    // the current layer/track (timeline time).
+    struct MaskOwner {
+        std::vector<ClipMask>* masks = nullptr;
+        std::vector<AppliedEffect>* effects = nullptr;
+        double localTime = 0.0;
+        double timelineOffset = 0.0; // timeline time = local time + offset
+        std::string idBase;
+        bool layer = false;
+        explicit operator bool() const { return masks != nullptr; }
+    };
+    MaskOwner currentMaskOwner();
+    ClipMask* selectedCustomMask(MaskOwner* ownerOut = nullptr);
     double clipLocalPlayhead(const ProjectClip& clip) const;
-    std::string uniqueMaskId(const ProjectClip& clip) const;
-    void addMaskToClip(ProjectClip& clip, ClipMask mask, const QString& message);
-    void syncMaskToPreview(const ProjectClip& clip);
+    std::string uniqueMaskId(const MaskOwner& owner) const;
+    void addMaskToOwner(MaskOwner& owner, ClipMask mask, const QString& message);
+    void syncMaskToPreview(const MaskOwner& owner);
+    TimelineTrack* currentLayer();
+    const TimelineTrack* currentLayer() const;
+    void setLayerScope(bool layer);
     void applyMaskPathEdit(const std::vector<MaskPoint>& points, bool closed, bool curved);
     void insertMaskVertex(int segment, float t);
     void removeMaskVertex(int index);

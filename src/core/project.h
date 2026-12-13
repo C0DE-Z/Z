@@ -70,6 +70,10 @@ struct ClipMask {
     // Targeting: empty = all effects on clip
     std::vector<std::string> targetEffectIds;
     bool maskSourceClip = false; // if true, masks the source video clip itself
+    // Inverts what the mask does to its target: for effects, effects are
+    // blocked inside the mask instead of limited to it; for the clip, the
+    // mask area is removed instead of kept (the opposite of a cut-out).
+    bool excludeRegion = false;
 
     double evalProp(const AnimationCurve& curve, double defaultVal, double localTime) const {
         return curve.getKeyframes().empty() ? defaultVal : curve.evaluate(localTime);
@@ -140,8 +144,15 @@ struct TimelineTrack {
     bool hidden = false;
     bool locked = false;
     std::vector<ProjectClip> clips;
+    // Legacy template list: copied into a clip's effects when the clip first
+    // gets an effect. It is never rendered directly.
     std::vector<AppliedEffect> effects;
     std::vector<ProjectTransition> transitions;
+    // Layer (track) effects run after each clip's own effects, on every clip
+    // of the track. Layer masks limit those effects or cut the whole layer;
+    // their keyframes use timeline time, so they stay put when clips move.
+    std::vector<AppliedEffect> layerEffects;
+    std::vector<ClipMask> layerMasks;
 };
 
 struct PatchNode {

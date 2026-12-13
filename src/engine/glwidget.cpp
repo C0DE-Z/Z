@@ -416,8 +416,9 @@ void GLWidget::setPlaybackTime(double time) {
     m_time = time;
 }
 
-void GLWidget::setActiveEffects(const std::vector<AppliedEffect>& effects) {
+void GLWidget::setActiveEffects(const std::vector<AppliedEffect>& effects, size_t layerEffectStart) {
     activeEffects = effects;
+    m_layerEffectStart = layerEffectStart;
 }
 
 void GLWidget::setShowOverlay(bool show) {
@@ -577,21 +578,30 @@ void GLWidget::setMaskData(int width, int height, std::vector<uint8_t>&& maskR) 
     update();
 }
 
+void GLWidget::refreshEditMaskFrom(const std::vector<ClipMask>& masks) {
+    // Keep the edited copy in sync with the project. A mask that is not in
+    // this list (another clip/layer) leaves the copy untouched.
+    if (!m_editMask) return;
+    const auto it = std::find_if(masks.begin(), masks.end(),
+        [this](const ClipMask& mask) { return mask.id == m_editMask->id; });
+    if (it == masks.end()) return;
+    m_editMask = *it;
+    if (m_selectedPointIndex >= static_cast<int>(m_editMask->evalPoints(m_editMaskClipTime).size())) {
+        m_selectedPointIndex = -1;
+    }
+}
+
 void GLWidget::setClipMasks(const std::vector<ClipMask>& masks, double clipLocalTime) {
     m_clipMasks = masks;
     m_clipMaskLocalTime = clipLocalTime;
-    // Keep the edited copy in sync with the project. A mask from another clip
-    // (the playhead moved off the selected clip) leaves the copy untouched.
-    if (m_editMask) {
-        const auto it = std::find_if(masks.begin(), masks.end(),
-            [this](const ClipMask& mask) { return mask.id == m_editMask->id; });
-        if (it != masks.end()) {
-            m_editMask = *it;
-            if (m_selectedPointIndex >= static_cast<int>(m_editMask->evalPoints(m_editMaskClipTime).size())) {
-                m_selectedPointIndex = -1;
-            }
-        }
-    }
+    refreshEditMaskFrom(masks);
+    update();
+}
+
+void GLWidget::setLayerMasks(const std::vector<ClipMask>& masks, double layerTime) {
+    m_layerMasks = masks;
+    m_layerMaskTime = layerTime;
+    refreshEditMaskFrom(masks);
     update();
 }
 
@@ -1157,7 +1167,12 @@ void GLWidget::renderMaskDirectOverlay(QPainter& painter) {
     const QPainterPath rasterEffective = MaskGenerator::outlinePath(mask, sample, raster.width(), raster.height(), pixelScale);
     const QPainterPath effective = rasterToView.map(rasterEffective);
     painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(color.red(), color.green(), color.blue(), mask.inverted ? 14 : 34));
+    if (mask.excludeRegion) {
+        // Hatched: this area is removed / has effects blocked.
+        painter.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 110), Qt::BDiagPattern));
+    } else {
+        painter.setBrush(QColor(color.red(), color.green(), color.blue(), mask.inverted ? 14 : 34));
+    }
     painter.drawPath(effective);
     painter.setBrush(Qt::NoBrush);
     painter.setPen(QPen(QColor(0, 0, 0, 150), 3.5));
@@ -2102,8 +2117,13 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
                 // and effect ID, then applied by the same composite pass in
                 // preview and export. The detector mask remains a fallback.
                 const std::string effectInstanceId = eff.instanceId.empty() ? eff.pluginId : eff.instanceId;
+                // Layer effects are limited by layer masks (timeline time),
+                // clip effects by clip masks (clip-local time).
+                const bool layerEffect = static_cast<size_t>(&eff - activeEffects.data()) >= m_layerEffectStart;
+                const std::vector<ClipMask>& effectMasks = layerEffect ? m_layerMasks : m_clipMasks;
+                const double effectMaskTime = layerEffect ? m_layerMaskTime : m_clipMaskLocalTime;
                 const uint64_t maskSignature = MaskGenerator::signature(
-                    maskW, maskH, m_clipMasks, m_clipMaskLocalTime, effectInstanceId, false, eff.pluginId, maskPixelScale);
+                    maskW, maskH, effectMasks, effectMaskTime, effectInstanceId, false, eff.pluginId, maskPixelScale);
                 bool hasClipMask = maskSignature != 0;
                 if (hasClipMask) {
                     if (m_uploadedMaskSignature != maskSignature) {
@@ -2111,7 +2131,7 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
                         if (cached == m_maskRasterCache.end()) {
                             if (m_maskRasterCache.size() > 16) m_maskRasterCache.clear();
                             std::vector<uint8_t> pixels = MaskGenerator::renderMask(
-                                maskW, maskH, m_clipMasks, m_clipMaskLocalTime, effectInstanceId, false,
+                                maskW, maskH, effectMasks, effectMaskTime, effectInstanceId, false,
                                 eff.pluginId, maskPixelScale);
                             cached = m_maskRasterCache.emplace(maskSignature, std::move(pixels)).first;
                         }
@@ -2229,41 +2249,43 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
         currentTex = writeFbo->texture();
     }
 
-    // Clip-level masks cut the layer itself (its alpha) after all effects.
-    if (!isTransitioning && clipAlphaMaskShader && clipAlphaMaskShader->isLinked()) {
-        const uint64_t clipSig = MaskGenerator::signature(
-            maskW, maskH, m_clipMasks, m_clipMaskLocalTime, "", true, "", maskPixelScale);
-        if (clipSig != 0) {
-            if (m_uploadedMaskSignature != clipSig) {
-                auto cached = m_maskRasterCache.find(clipSig);
-                if (cached == m_maskRasterCache.end()) {
-                    if (m_maskRasterCache.size() > 16) m_maskRasterCache.clear();
-                    cached = m_maskRasterCache.emplace(clipSig, MaskGenerator::renderMask(
-                        maskW, maskH, m_clipMasks, m_clipMaskLocalTime, "", true, "", maskPixelScale)).first;
-                }
-                uploadMaskPixels(cached->second, maskW, maskH, true);
-                m_uploadedMaskSignature = hasMaskTexture ? clipSig : 0;
+    // Cut-out / remove masks act on alpha after all effects: first the clip's
+    // own, then the layer's (so a layer mask cuts every clip on the track).
+    const auto applyAlphaMasks = [&](const std::vector<ClipMask>& masks, double maskTime) {
+        if (isTransitioning || !clipAlphaMaskShader || !clipAlphaMaskShader->isLinked()) return;
+        const uint64_t alphaSig = MaskGenerator::signature(
+            maskW, maskH, masks, maskTime, "", true, "", maskPixelScale);
+        if (alphaSig == 0) return;
+        if (m_uploadedMaskSignature != alphaSig) {
+            auto cached = m_maskRasterCache.find(alphaSig);
+            if (cached == m_maskRasterCache.end()) {
+                if (m_maskRasterCache.size() > 16) m_maskRasterCache.clear();
+                cached = m_maskRasterCache.emplace(alphaSig, MaskGenerator::renderMask(
+                    maskW, maskH, masks, maskTime, "", true, "", maskPixelScale)).first;
             }
-            if (hasMaskTexture) {
-                writeFbo = pickScratchFbo(currentTex);
-                writeFbo->bind();
-                glViewport(0, 0, w, h);
-                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-                glClear(GL_COLOR_BUFFER_BIT);
-                clipAlphaMaskShader->bind();
-                glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, currentTex);
-                clipAlphaMaskShader->setUniformValue("sourceTexture", 0);
-                glActiveTexture(GL_TEXTURE2);
-                glBindTexture(GL_TEXTURE_2D, maskTexture);
-                clipAlphaMaskShader->setUniformValue("maskTexture", 2);
-                renderQuad();
-                clipAlphaMaskShader->release();
-                writeFbo->release();
-                currentTex = writeFbo->texture();
-            }
+            uploadMaskPixels(cached->second, maskW, maskH, true);
+            m_uploadedMaskSignature = hasMaskTexture ? alphaSig : 0;
         }
-    }
+        if (!hasMaskTexture) return;
+        writeFbo = pickScratchFbo(currentTex);
+        writeFbo->bind();
+        glViewport(0, 0, w, h);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        clipAlphaMaskShader->bind();
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, currentTex);
+        clipAlphaMaskShader->setUniformValue("sourceTexture", 0);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, maskTexture);
+        clipAlphaMaskShader->setUniformValue("maskTexture", 2);
+        renderQuad();
+        clipAlphaMaskShader->release();
+        writeFbo->release();
+        currentTex = writeFbo->texture();
+    };
+    applyAlphaMasks(m_clipMasks, m_clipMaskLocalTime);
+    applyAlphaMasks(m_layerMasks, m_layerMaskTime);
 
     if (fboFeedback && passthroughShader && passthroughShader->isLinked()) {
         fboFeedback->bind();

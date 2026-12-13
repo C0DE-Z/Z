@@ -5,6 +5,8 @@
 #include <QPainterPathStroker>
 #include <cmath>
 #include <algorithm>
+#include <latch>
+#include <QThreadPool>
 #include <cstdlib>
 #ifdef Z_HAS_OPENCV_DNN
 #include <opencv2/core.hpp>
@@ -130,15 +132,17 @@ uint64_t MaskGenerator::signature(
     mixValue(height);
     mixValue(pixelScale);
     mixValue(targetSourceClip);
-    mix(targetEffectId.data(), targetEffectId.size());
-    mix(targetPluginId.data(), targetPluginId.size());
+    // The raster depends only on which masks apply, not on which effect asks,
+    // so effects sharing the same masks share one cached raster.
     for (const auto& m : masks) {
         if (!appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) continue;
         any = true;
+        mix(m.id.data(), m.id.size());
         const Sample s = sample(m, clipLocalTime);
         mixValue(static_cast<int>(m.shapeType));
         mixValue(static_cast<int>(m.mode));
         mixValue(m.inverted);
+        mixValue(m.excludeRegion);
         mixValue(m.closed);
         mixValue(s.posX);
         mixValue(s.posY);
@@ -173,82 +177,111 @@ std::vector<uint8_t> MaskGenerator::renderMask(
 ) {
     if (width <= 0 || height <= 0 || masks.empty()) return {};
 
-    std::vector<const ClipMask*> activeMasks;
+    // "Keep" masks select where the effect/clip shows; "exclude" masks remove
+    // their area from that selection (or from everything when there are no
+    // keep masks). Each group combines with its own list order and modes.
+    std::vector<const ClipMask*> keepMasks;
+    std::vector<const ClipMask*> excludeMasks;
     for (const auto& m : masks) {
-        if (appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) activeMasks.push_back(&m);
+        if (!appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) continue;
+        (m.excludeRegion ? excludeMasks : keepMasks).push_back(&m);
     }
-    if (activeMasks.empty()) return {};
+    if (keepMasks.empty() && excludeMasks.empty()) return {};
 
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
-    // Subtract/Intersect as the first operation act on the whole frame.
-    const MaskMode firstMode = activeMasks.front()->mode;
-    const uint8_t initial = (firstMode == MaskMode::Subtract || firstMode == MaskMode::Intersect) ? 255 : 0;
-    std::vector<uint8_t> composite(pixelCount, initial);
     std::vector<uint8_t> layerData(pixelCount);
 
-    for (const auto* mask : activeMasks) {
-        const Sample s = sample(*mask, clipLocalTime);
-        const QPainterPath path = outlinePath(*mask, s, width, height, pixelScale);
+    const auto combineGroup = [&](const std::vector<const ClipMask*>& group) {
+        // Subtract/Intersect as the first operation act on the whole frame.
+        const MaskMode firstMode = group.front()->mode;
+        const uint8_t initial = (firstMode == MaskMode::Subtract || firstMode == MaskMode::Intersect) ? 255 : 0;
+        std::vector<uint8_t> composite(pixelCount, initial);
 
-        QImage layer(width, height, QImage::Format_Grayscale8);
-        layer.fill(0);
-        if (!path.isEmpty()) {
-            QPainter painter(&layer);
-            painter.setRenderHint(QPainter::Antialiasing, true);
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(255, 255, 255));
-            painter.drawPath(path);
-        }
+        for (const auto* mask : group) {
+            const Sample s = sample(*mask, clipLocalTime);
+            const QPainterPath path = outlinePath(*mask, s, width, height, pixelScale);
 
-        // QImage scanlines are padded to a 4-byte boundary for odd widths.
-        // Copy rows into packed storage before applying full-frame operations;
-        // treating constBits() as width*height contiguous bytes corrupts masks.
-        for (int y = 0; y < height; ++y) {
-            std::copy_n(layer.constScanLine(y), width,
-                layerData.begin() + static_cast<size_t>(y) * static_cast<size_t>(width));
-        }
+            QImage layer(width, height, QImage::Format_Grayscale8);
+            layer.fill(0);
+            if (!path.isEmpty()) {
+                QPainter painter(&layer);
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor(255, 255, 255));
+                painter.drawPath(path);
+            }
 
-        const double featherPx = s.feather * pixelScale;
-        if (featherPx > 0.5) {
-            applyFeather(layerData.data(), width, height, static_cast<float>(featherPx));
-        }
-        if (mask->inverted) {
-            for (auto& value : layerData) value = static_cast<uint8_t>(255 - value);
-        }
-        if (s.opacity < 0.999) {
-            const float op = static_cast<float>(s.opacity);
-            for (auto& value : layerData) value = static_cast<uint8_t>(value * op);
-        }
+            // QImage scanlines are padded to a 4-byte boundary for odd widths.
+            // Copy rows into packed storage before applying full-frame operations;
+            // treating constBits() as width*height contiguous bytes corrupts masks.
+            for (int y = 0; y < height; ++y) {
+                std::copy_n(layer.constScanLine(y), width,
+                    layerData.begin() + static_cast<size_t>(y) * static_cast<size_t>(width));
+            }
 
-        switch (mask->mode) {
-            case MaskMode::Add:
-                for (size_t i = 0; i < pixelCount; ++i) {
-                    const int a = composite[i];
-                    const int b = layerData[i];
-                    composite[i] = static_cast<uint8_t>(a + b - (a * b + 127) / 255);
+            const double featherPx = s.feather * pixelScale;
+            if (featherPx > 0.5) {
+                applyFeather(layerData.data(), width, height, static_cast<float>(featherPx));
+            }
+            if (mask->inverted) {
+                for (auto& value : layerData) value = static_cast<uint8_t>(255 - value);
+            }
+            if (s.opacity < 0.999) {
+                const float op = static_cast<float>(s.opacity);
+                for (auto& value : layerData) value = static_cast<uint8_t>(value * op);
+            }
+
+            // The first mask combines with an empty (Add/Difference) or full
+            // (Subtract/Intersect) selection, which reduces to a copy.
+            if (mask == group.front()) {
+                if (mask->mode == MaskMode::Subtract) {
+                    for (size_t i = 0; i < pixelCount; ++i) composite[i] = static_cast<uint8_t>(255 - layerData[i]);
+                } else {
+                    composite = layerData;
                 }
-                break;
-            case MaskMode::Subtract:
-                for (size_t i = 0; i < pixelCount; ++i) {
-                    composite[i] = static_cast<uint8_t>((composite[i] * (255 - layerData[i]) + 127) / 255);
-                }
-                break;
-            case MaskMode::Intersect:
-                for (size_t i = 0; i < pixelCount; ++i) {
-                    composite[i] = static_cast<uint8_t>((composite[i] * layerData[i] + 127) / 255);
-                }
-                break;
-            case MaskMode::Difference:
-                for (size_t i = 0; i < pixelCount; ++i) {
-                    const int a = composite[i];
-                    const int b = layerData[i];
-                    composite[i] = static_cast<uint8_t>((a * (255 - b) + b * (255 - a) + 127) / 255);
-                }
-                break;
+                continue;
+            }
+
+            switch (mask->mode) {
+                case MaskMode::Add:
+                    for (size_t i = 0; i < pixelCount; ++i) {
+                        const int a = composite[i];
+                        const int b = layerData[i];
+                        composite[i] = static_cast<uint8_t>(a + b - (a * b + 127) / 255);
+                    }
+                    break;
+                case MaskMode::Subtract:
+                    for (size_t i = 0; i < pixelCount; ++i) {
+                        composite[i] = static_cast<uint8_t>((composite[i] * (255 - layerData[i]) + 127) / 255);
+                    }
+                    break;
+                case MaskMode::Intersect:
+                    for (size_t i = 0; i < pixelCount; ++i) {
+                        composite[i] = static_cast<uint8_t>((composite[i] * layerData[i] + 127) / 255);
+                    }
+                    break;
+                case MaskMode::Difference:
+                    for (size_t i = 0; i < pixelCount; ++i) {
+                        const int a = composite[i];
+                        const int b = layerData[i];
+                        composite[i] = static_cast<uint8_t>((a * (255 - b) + b * (255 - a) + 127) / 255);
+                    }
+                    break;
+            }
+        }
+        return composite;
+    };
+
+    std::vector<uint8_t> result = keepMasks.empty()
+        ? std::vector<uint8_t>(pixelCount, 255)
+        : combineGroup(keepMasks);
+    if (!excludeMasks.empty()) {
+        const std::vector<uint8_t> excluded = combineGroup(excludeMasks);
+        for (size_t i = 0; i < pixelCount; ++i) {
+            result[i] = static_cast<uint8_t>((result[i] * (255 - excluded[i]) + 127) / 255);
         }
     }
-
-    return composite;
+    return result;
 }
 
 ClipMask MaskGenerator::createRectangleMask(const std::string& id, const std::string& name) {
@@ -374,49 +407,80 @@ std::vector<MaskPoint> MaskGenerator::traceObjectOutline(
             {x1, y1, 0, 0, 0, 0}, {x0, y1, 0, 0, 0, 0}};
 }
 
+namespace {
+// Runs body(begin, end) over [0, count) on up to 8 pooled threads. Uses Qt's
+// global pool so workers are reused; creating threads per call cost more than
+// the blur itself on Windows. Small jobs stay on the calling thread.
+template <typename Body>
+void parallelRanges(int count, size_t workPerItem, const Body& body) {
+    const size_t totalWork = static_cast<size_t>(count) * workPerItem;
+    QThreadPool* pool = QThreadPool::globalInstance();
+    const int threads = totalWork < 150000 ? 1 : std::min({pool->maxThreadCount() + 1, 8, count});
+    if (threads <= 1) {
+        body(0, count);
+        return;
+    }
+    const int chunk = (count + threads - 1) / threads;
+    std::latch done(threads - 1);
+    for (int t = 1; t < threads; ++t) {
+        const int begin = std::min(count, t * chunk);
+        const int end = std::min(count, begin + chunk);
+        pool->start([&body, &done, begin, end] {
+            if (begin < end) body(begin, end);
+            done.count_down();
+        });
+    }
+    body(0, std::min(count, chunk));
+    done.wait();
+}
+} // namespace
+
 void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float featherPx) {
     int radius = static_cast<int>(std::round(featherPx));
     if (radius <= 0 || width <= 0 || height <= 0) return;
     radius = std::min(radius, std::min(width, height) / 2);
+    const int count = 2 * radius + 1;
+    // Exact floor(sum / count) via a 64-bit reciprocal: sums never exceed
+    // 255 * count, far below the 2^40 / count bound where this stays exact.
+    // Integer division per pixel was the dominant cost of feathering.
+    const uint64_t reciprocal = ((uint64_t{1} << 40) + static_cast<uint64_t>(count) - 1) / static_cast<uint64_t>(count);
+    const auto average = [reciprocal](int sum) {
+        return static_cast<uint8_t>((static_cast<uint64_t>(sum) * reciprocal) >> 40);
+    };
+    const size_t stride = static_cast<size_t>(width);
+    std::vector<uint8_t> temp(stride * static_cast<size_t>(height));
 
-    std::vector<uint8_t> temp(width * height);
+    // Horizontal box pass (clamped edges); rows are independent.
+    parallelRanges(height, stride, [&](int firstRow, int lastRow) {
+        for (int y = firstRow; y < lastRow; ++y) {
+            const uint8_t* row = data + static_cast<size_t>(y) * stride;
+            uint8_t* out = temp.data() + static_cast<size_t>(y) * stride;
+            int sum = 0;
+            for (int k = -radius; k <= radius; ++k) sum += row[std::clamp(k, 0, width - 1)];
+            for (int x = 0; x < width; ++x) {
+                out[x] = average(sum);
+                sum += row[std::min(x + radius + 1, width - 1)] - row[std::max(x - radius, 0)];
+            }
+        }
+    });
 
-    // Horizontal pass
-    for (int y = 0; y < height; ++y) {
-        int rowStart = y * width;
-        int sum = 0;
-        int count = 0;
-
+    // Vertical box pass. Running sums are kept per column and updated a whole
+    // row at a time, so memory is read sequentially (the column-by-column
+    // version thrashed the cache and dominated mask time). Same result.
+    // Column ranges are independent, so each thread keeps its own sums.
+    parallelRanges(width, static_cast<size_t>(height), [&](int firstColumn, int lastColumn) {
+        const int span = lastColumn - firstColumn;
+        std::vector<int> sums(static_cast<size_t>(span), 0);
         for (int k = -radius; k <= radius; ++k) {
-            int x = std::clamp(k, 0, width - 1);
-            sum += data[rowStart + x];
-            count++;
+            const uint8_t* row = temp.data() + static_cast<size_t>(std::clamp(k, 0, height - 1)) * stride + firstColumn;
+            for (int x = 0; x < span; ++x) sums[x] += row[x];
         }
-
-        for (int x = 0; x < width; ++x) {
-            temp[rowStart + x] = static_cast<uint8_t>(sum / count);
-            int xRemove = std::clamp(x - radius, 0, width - 1);
-            int xAdd = std::clamp(x + radius + 1, 0, width - 1);
-            sum += data[rowStart + xAdd] - data[rowStart + xRemove];
-        }
-    }
-
-    // Vertical pass
-    for (int x = 0; x < width; ++x) {
-        int sum = 0;
-        int count = 0;
-
-        for (int k = -radius; k <= radius; ++k) {
-            int y = std::clamp(k, 0, height - 1);
-            sum += temp[y * width + x];
-            count++;
-        }
-
         for (int y = 0; y < height; ++y) {
-            data[y * width + x] = static_cast<uint8_t>(sum / count);
-            int yRemove = std::clamp(y - radius, 0, height - 1);
-            int yAdd = std::clamp(y + radius + 1, 0, height - 1);
-            sum += temp[yAdd * width + x] - temp[yRemove * width + x];
+            uint8_t* out = data + static_cast<size_t>(y) * stride + firstColumn;
+            for (int x = 0; x < span; ++x) out[x] = average(sums[x]);
+            const uint8_t* add = temp.data() + static_cast<size_t>(std::min(y + radius + 1, height - 1)) * stride + firstColumn;
+            const uint8_t* remove = temp.data() + static_cast<size_t>(std::max(y - radius, 0)) * stride + firstColumn;
+            for (int x = 0; x < span; ++x) sums[x] += add[x] - remove[x];
         }
-    }
+    });
 }

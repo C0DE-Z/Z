@@ -293,6 +293,42 @@ void testRasterSizeKeepsSourceAspect() {
     assert(MaskGenerator::rasterSize(640, 480, 0, 0) == QSize(640, 480));
 }
 
+void testExcludeMasksBlockEffectsAndPunchHoles() {
+    ClipMask hole = MaskGenerator::createRectangleMask("hole");
+    hole.feather = 0.0;
+    hole.excludeRegion = true;
+    // Effects off inside the mask: the effect runs everywhere except there.
+    const auto blocked = MaskGenerator::renderMask(40, 40, {hole}, 0.0, "blur");
+    assert(blocked.size() == 1600 && blocked[20 * 40 + 20] == 0 && blocked[1 * 40 + 1] == 255);
+
+    // Clip "remove inside" is the exact opposite of "cut out".
+    hole.maskSourceClip = true;
+    ClipMask keep = hole;
+    keep.excludeRegion = false;
+    const auto removed = MaskGenerator::renderMask(40, 40, {hole}, 0.0, "", true);
+    const auto cutOut = MaskGenerator::renderMask(40, 40, {keep}, 0.0, "", true);
+    for (size_t i = 0; i < removed.size(); ++i) assert(removed[i] == 255 - cutOut[i]);
+
+    // Keep + exclude: the excluded area is removed from the kept area,
+    // regardless of list order.
+    ClipMask big = MaskGenerator::createRectangleMask("big");
+    big.feather = 0.0;
+    big.scaleX = big.scaleY = 1.8;
+    ClipMask small = MaskGenerator::createRectangleMask("small");
+    small.feather = 0.0;
+    small.scaleX = small.scaleY = 0.4;
+    small.excludeRegion = true;
+    for (const auto& order : {std::vector<ClipMask>{big, small}, std::vector<ClipMask>{small, big}}) {
+        const auto ring = MaskGenerator::renderMask(100, 100, order, 0.0, "blur");
+        assert(ring[50 * 100 + 50] == 0);   // centre excluded
+        assert(ring[50 * 100 + 20] == 255); // inside the big mask
+        assert(ring[2 * 100 + 2] == 0);     // outside every mask
+    }
+    // Changing the setting changes the cached signature.
+    assert(MaskGenerator::signature(40, 40, {hole}, 0.0, "", true) !=
+        MaskGenerator::signature(40, 40, {keep}, 0.0, "", true));
+}
+
 int main() {
     testOddWidthMaskUsesPackedRows();
     testSingleIntersectMaskRendersNormally();
@@ -314,6 +350,7 @@ int main() {
     testSourceClipMasksAreSeparateFromEffectMasks();
     testConvertToPathMatchesParametricShape();
     testRasterSizeKeepsSourceAspect();
+    testExcludeMasksBlockEffectsAndPunchHoles();
     std::cout << "[PASS] MaskGenerator tests\n";
     return 0;
 }

@@ -14,6 +14,7 @@
 #include <QImage>
 #include <mutex>
 #include <vector>
+#include <cstdint>
 #include <deque>
 #include <unordered_map>
 #include <array>
@@ -90,7 +91,9 @@ public:
 
     void setPlaybackTime(double time);
 
-    void setActiveEffects(const std::vector<AppliedEffect>& effects);
+    // Effects from index layerEffectStart on belong to the layer (track);
+    // they are limited by layer masks instead of clip masks.
+    void setActiveEffects(const std::vector<AppliedEffect>& effects, size_t layerEffectStart = SIZE_MAX);
     // Plugin ids of effects baked into the decoded frame (datamosh, CPU bitwise).
     void setDecoderEffectIds(const std::vector<std::string>& ids) { m_decoderEffectIds = ids; }
     void setShowOverlay(bool show);
@@ -114,6 +117,7 @@ public:
     void setMaskData(int width, int height, const std::vector<uint8_t>& maskR);
     void setMaskData(int width, int height, std::vector<uint8_t>&& maskR);
     void setClipMasks(const std::vector<ClipMask>& masks, double clipLocalTime);
+    void setLayerMasks(const std::vector<ClipMask>& masks, double layerTime);
     // Draw the current timeline/effect state immediately. Export uses this to
     // avoid capturing a queued, stale QOpenGLWidget paint.
     void renderFrameNow();
@@ -216,6 +220,10 @@ private:
     std::vector<std::string> m_detectionMaskEffectIds;
     std::vector<ClipMask> m_clipMasks;
     double m_clipMaskLocalTime = 0.0;
+    std::vector<ClipMask> m_layerMasks;
+    double m_layerMaskTime = 0.0;
+    size_t m_layerEffectStart = SIZE_MAX;
+    void refreshEditMaskFrom(const std::vector<ClipMask>& masks);
     std::unordered_map<uint64_t, std::vector<uint8_t>> m_maskRasterCache;
     uint64_t m_uploadedMaskSignature = 0;
 

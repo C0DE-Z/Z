@@ -395,6 +395,7 @@ void testMaskAndTrackPersistence() {
     MaskPath::setKeyframe(mask.pathKeyframes, 3.0, moved, InterpolationMode::Bezier);
     mask.featherCurve.insertKeyframe(2.0, 12.0);
     mask.targetEffectIds = {"fx-1"};
+    mask.excludeRegion = true;
     clip.masks.push_back(mask);
     track.clips.push_back(clip);
     proj.getTracks().push_back(track);
@@ -410,6 +411,7 @@ void testMaskAndTrackPersistence() {
     assert(loaded.pathKeyframes[1].mode == InterpolationMode::Bezier);
     assert(std::abs(loaded.pathKeyframes[1].points[0].y - moved[0].y) < 1e-6);
     assert(loaded.featherCurve.getKeyframes().size() == 1);
+    assert(loaded.excludeRegion);
 
     // Old projects have no flags or path keys; corrupt enums fall back safely.
     QJsonObject legacyMask;
@@ -431,6 +433,7 @@ void testMaskAndTrackPersistence() {
     assert(legacy.clips[0].masks[0].shapeType == MaskShapeType::Polygon);
     assert(legacy.clips[0].masks[0].mode == MaskMode::Add);
     assert(legacy.clips[0].masks[0].pathKeyframes.empty());
+    assert(!legacy.clips[0].masks[0].excludeRegion);
     proj.clear();
     std::cout << "[PASS] testMaskAndTrackPersistence\n";
 }
@@ -472,6 +475,45 @@ void testCutRetimesMaskAnimation() {
     std::cout << "[PASS] testCutRetimesMaskAnimation\n";
 }
 
+void testLayerEffectsAndMasksPersist() {
+    auto& proj = Project::instance();
+    proj.clear();
+    TimelineTrack track;
+    track.id = 3;
+    track.name = "V1";
+    AppliedEffect effect;
+    effect.instanceId = "layer-fx";
+    effect.pluginId = "some_effect";
+    track.layerEffects.push_back(effect);
+    ClipMask mask;
+    mask.id = "layer-mask";
+    mask.shapeType = MaskShapeType::Ellipse;
+    mask.targetEffectIds = {"layer-fx"};
+    mask.posXCurve.insertKeyframe(12.0, 0.3); // timeline time
+    track.layerMasks.push_back(mask);
+    proj.getTracks().push_back(track);
+
+    const QJsonObject json = proj.toJson();
+    proj.clear();
+    proj.fromJson(json);
+    const auto& loaded = proj.getTracks().at(0);
+    assert(loaded.layerEffects.size() == 1 && loaded.layerEffects[0].instanceId == "layer-fx");
+    assert(loaded.layerMasks.size() == 1 && loaded.layerMasks[0].targetEffectIds.front() == "layer-fx");
+    assert(loaded.layerMasks[0].posXCurve.getKeyframes().front().time == 12.0);
+    assert(loaded.effects.empty()); // legacy template list stays separate
+
+    // Projects without layer data load with empty layers.
+    QJsonObject legacyTrack;
+    legacyTrack["id"] = 1;
+    QJsonObject root;
+    root["tracks"] = QJsonArray { legacyTrack };
+    proj.clear();
+    proj.fromJson(root);
+    assert(proj.getTracks()[0].layerEffects.empty() && proj.getTracks()[0].layerMasks.empty());
+    proj.clear();
+    std::cout << "[PASS] testLayerEffectsAndMasksPersist\n";
+}
+
 int main() {
     std::cout << "=== Running Project Serialization and Cut Precision Unit Tests ===\n";
     testProjectSaveFailure();
@@ -483,6 +525,7 @@ int main() {
     testAnalogShaderPlugins();
     testMaskAndTrackPersistence();
     testCutRetimesMaskAnimation();
+    testLayerEffectsAndMasksPersist();
     std::cout << "=== All Project Tests Passed ===\n";
     return 0;
 }

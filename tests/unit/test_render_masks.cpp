@@ -221,6 +221,13 @@ int main(int argc, char** argv) {
                    "uniform sampler2D videoTexture;\n"
                    "void main() { vec4 c = texture(videoTexture, TexCoord); FragColor = vec4(1.0 - c.rgb, c.a); }\n");
     }
+    {
+        QFile frag(pluginDir.filePath("test_blue.frag"));
+        assert(frag.open(QIODevice::WriteOnly));
+        frag.write("#version 330 core\n// @name Test Blue\nin vec2 TexCoord;\nout vec4 FragColor;\n"
+                   "uniform sampler2D videoTexture;\n"
+                   "void main() { vec4 c = texture(videoTexture, TexCoord); FragColor = vec4(c.rg, 1.0, c.a); }\n");
+    }
     PluginManager::instance().scanPluginsDir(pluginDir.path().toStdString());
     assert(PluginManager::instance().findPlugin("test_invert"));
 
@@ -305,6 +312,86 @@ int main(int argc, char** argv) {
     assert(cut[0] == 0 && cut[3] == 255);                              // corner: masked out -> black
     const size_t centre = (static_cast<size_t>(180) * 640 + 320) * 4;
     assert(cut[centre] == kGrey && cut[centre + 3] == 255);            // centre: untouched footage
+
+    // 3b. Clip "remove inside" is the inverse: the ellipse becomes a hole.
+    ellipse.excludeRegion = true;
+    widget.setClipMasks({ellipse}, 0.0);
+    widget.updateFrame(greyFrame());
+    const double holeCoverage = fraction(sampleGrid(render(widget, 640, 360), 640, 360, opaque));
+    std::printf("clip remove-inside alpha coverage %.3f\n", holeCoverage);
+    assert(std::abs(holeCoverage - (1.0 - 3.14159265 * 0.0625)) < 0.03);
+    ellipse.excludeRegion = false;
+
+    // 3c. "Effects off" inside a mask: the effect runs everywhere else.
+    widget.setActiveEffects({invert});
+    ClipMask block = MaskGenerator::createEllipseMask("block");
+    block.feather = 0.0;
+    block.excludeRegion = true;
+    widget.setClipMasks({block}, 0.0);
+    widget.updateFrame(greyFrame());
+    const double effectCoverage = fraction(sampleGrid(render(widget, 640, 360), 640, 360, inverted));
+    std::printf("effects-off coverage %.3f\n", effectCoverage);
+    assert(std::abs(effectCoverage - (1.0 - 3.14159265 * 0.0625)) < 0.03);
+    widget.setActiveEffects({});
+
+    // 3d. Layer (track) effects and masks. The clip effect (invert) is limited
+    // by a clip ellipse; the layer effect (blue) by a layer rectangle on the
+    // left. Clip masks must not limit layer effects and vice versa.
+    {
+        AppliedEffect blue;
+        blue.instanceId = "layer-blue";
+        blue.pluginId = "test_blue";
+        widget.setActiveEffects({invert, blue}, 1);
+        ClipMask clipEllipse = MaskGenerator::createEllipseMask("clip-ellipse");
+        clipEllipse.feather = 0.0;
+        ClipMask layerRect = MaskGenerator::createRectangleMask("layer-rect");
+        layerRect.feather = 0.0;
+        layerRect.posX = 0.25;            // left quarter centre
+        layerRect.posXCurve.insertKeyframe(100.0, 0.25); // timeline-time key
+        layerRect.posXCurve.insertKeyframe(110.0, 0.75);
+        widget.setClipMasks({clipEllipse}, 0.0);
+        widget.setLayerMasks({layerRect}, 100.0);
+        widget.updateFrame(greyFrame());
+        auto layered = render(widget, 640, 360);
+        const auto blueGrid = sampleGrid(layered, 640, 360, [](const uint8_t* px) { return px[2] == 255; });
+        const auto invertGrid = sampleGrid(layered, 640, 360, inverted);
+        std::printf("layer effect coverage %.3f (rect 0.250), clip effect coverage %.3f (ellipse 0.196)\n",
+            fraction(blueGrid), fraction(invertGrid));
+        assert(std::abs(fraction(blueGrid) - 0.25) < 0.03);
+        assert(std::abs(fraction(invertGrid) - 3.14159265 * 0.0625) < 0.03);
+        // Left-centre is blue (layer mask), frame centre is inverted (clip mask).
+        assert(blueGrid[18 * 64 + 16] == 1 && blueGrid[18 * 64 + 48] == 0);
+        assert(invertGrid[18 * 64 + 32] == 1);
+
+        // Layer masks follow the layer time: at 110 s the rectangle is on the right.
+        widget.setLayerMasks({layerRect}, 110.0);
+        widget.updateFrame(greyFrame());
+        const auto blueLater = sampleGrid(render(widget, 640, 360), 640, 360, [](const uint8_t* px) { return px[2] == 255; });
+        assert(blueLater[18 * 64 + 48] == 1 && blueLater[18 * 64 + 16] == 0);
+
+        // Layer cut-out stacks on the clip cut-out: clip keeps the ellipse,
+        // the layer removes a small rectangle from its centre.
+        widget.setActiveEffects({});
+        ClipMask clipCut = MaskGenerator::createEllipseMask("clip-cut");
+        clipCut.feather = 0.0;
+        clipCut.maskSourceClip = true;
+        ClipMask layerHole = MaskGenerator::createRectangleMask("layer-hole");
+        layerHole.feather = 0.0;
+        layerHole.maskSourceClip = true;
+        layerHole.excludeRegion = true;
+        layerHole.scaleX = layerHole.scaleY = 0.2;
+        widget.setClipMasks({clipCut}, 0.0);
+        widget.setLayerMasks({layerHole}, 0.0);
+        widget.updateFrame(greyFrame());
+        const auto alphaGrid = sampleGrid(render(widget, 640, 360), 640, 360, opaque);
+        const double expected = 3.14159265 * 0.0625 - 0.1 * 0.1;
+        std::printf("clip cut-out minus layer hole: %.3f (expected %.3f)\n", fraction(alphaGrid), expected);
+        assert(std::abs(fraction(alphaGrid) - expected) < 0.03);
+        assert(alphaGrid[18 * 64 + 32] == 0);   // centre removed by the layer
+        assert(alphaGrid[18 * 64 + 24] == 1);   // rest of the clip ellipse kept
+        widget.setLayerMasks({}, 0.0);
+        widget.setClipMasks({}, 0.0);
+    }
 
     // 4. Disabled masks do nothing.
     ellipse.enabled = false;

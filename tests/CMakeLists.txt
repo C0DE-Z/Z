@@ -147,6 +147,22 @@ if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
         "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
 endif()
 
+# Performance benchmark; built with the tests but not run by ctest.
+add_executable(bench_playback
+    bench/bench_playback.cpp
+    ../src/engine/videodecoder.cpp
+    ../src/engine/cpueffects.cpp
+    ../src/engine/maskgenerator.cpp
+    ../src/core/keyframe.cpp
+    ../src/core/maskpath.cpp
+)
+target_include_directories(bench_playback PRIVATE ../src)
+target_link_libraries(bench_playback PRIVATE Qt6::Core Qt6::Gui
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
+if(WIN32)
+    target_link_libraries(bench_playback PRIVATE psapi)
+endif()
+
 if(WIN32 AND EXISTS "${Z_WINDOWS_RUNTIME_DIR}")
     set(Z_TEST_PATH_ENV "${Z_WINDOWS_RUNTIME_DIR};$ENV{PATH}")
     string(REPLACE ";" "\\;" Z_TEST_PATH_ENV "${Z_TEST_PATH_ENV}")
