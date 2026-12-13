@@ -1,7 +1,0 @@
-file,size_MB,psnr_avg_vs_source,ssim_all_vs_source,psnr_avg_vs_rgb_roundtrip,ssim_all_vs_rgb_roundtrip
-export_none_x264_rgba_900.mp4,29.69,36.923569,0.983318,44.473596,0.986054
-export_none_x264_yuv_prefetch_pipeline_900.mp4,29.86,36.868278,0.983317,44.402136,0.985914
-export_none_nvenc_rgba_900.mp4,34.19,37.124675,0.983961,45.285987,0.98655
-export_none_nvenc_yuv_900.mp4,34.29,37.075172,0.984065,45.26537,0.98653
-export_none_nvenc_yuv_prefetch_pipeline_900.mp4,34.29,37.075172,0.984065,45.26537,0.98653
-export_none_900.mp4,24.28,26.565633,0.890433,26.893833,0.892752
