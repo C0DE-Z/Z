@@ -2,6 +2,10 @@
 #define GLWIDGET_H
 
 #include <QOpenGLWidget>
+#include <QTimer>
+#include "engine/colourspace.h"
+#include <limits>
+#include <functional>
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLFramebufferObject>
@@ -123,6 +127,33 @@ public:
     void renderFrameNow();
     QImage grabRenderedFrame();
     bool renderExportFrame(int targetW, int targetH, std::vector<uint8_t>& outRgbaBuffer);
+    // Renders and converts to planar YUV 4:2:0 (I420, BT.601 limited range)
+    // on the GPU, flattened onto black, top-down rows. Size must be even.
+    // Returns false when the frame needs a CPU overlay (detections) or the
+    // conversion is unavailable; callers then use renderExportFrame.
+    bool renderExportFrameYuv420(int targetW, int targetH, std::vector<uint8_t>& outYuv);
+    // Pipelined variant for sequential export: renders this frame and starts
+    // its readback into a pixel-pack buffer, then returns the *previous*
+    // frame's pixels (hasOutput=false on the first call). The GPU copy of
+    // frame N overlaps the CPU work for frame N+1. Call
+    // finishExportYuv420Pipeline() after the last frame (or before switching
+    // to another readback path) to collect the pending frame, and
+    // resetExportYuv420Pipeline() to drop it (e.g. on cancel).
+    bool renderExportFrameYuv420Pipelined(int targetW, int targetH, std::vector<uint8_t>& outYuv, bool& hasOutput);
+    bool finishExportYuv420Pipeline(std::vector<uint8_t>& outYuv, bool& hasOutput);
+    void resetExportYuv420Pipeline();
+    // Frees the export's intermediate render targets (call when an export
+    // ends; the next export starts from cleared targets).
+    void releaseExportTargets();
+    bool exportNeedsCpuOverlay() const { return m_showDetections && !detections.empty(); }
+    // Shows "Loading frame…" (after a short delay, so quick decodes never
+    // flash it) while the frame for the current playhead is being decoded in
+    // the background and the preview still shows an earlier frame.
+    void setFrameLoading(bool loading);
+    bool frameLoadingShown() const;
+    // Matrix used by the YUV export conversions (default BT.601).
+    void setExportYuvMatrix(YuvMatrix matrix) { m_exportYuvMatrix = matrix; }
+    YuvMatrix exportYuvMatrix() const { return m_exportYuvMatrix; }
 
     // Interactive mask editing. The widget keeps its own copy of the edited
     // mask (refreshed by setClipMasks), so project reloads such as undo can
@@ -155,6 +186,14 @@ signals:
 
 public:
 
+    // Diagnostics hook: called after every on-screen preview paint with the
+    // source timestamp of the frame on screen (NaN when none) and the timeline
+    // time the paint was rendered for. Used by the editor benchmarks to check
+    // frame identity and pacing; unset (no cost) in normal use.
+    using PresentObserver = std::function<void(double sourceTimestamp, double timelineTime)>;
+    void setPresentObserver(PresentObserver observer) { m_presentObserver = std::move(observer); }
+    double displayedSourceTimestamp() const { return m_displayedSourceTimestamp; }
+
     double getCurrentFps() const { return currentFps; }
     double getLastRenderTimeMs() const { return m_lastRenderTimeMs; }
     double getAvgRenderTimeMs() const { return m_avgRenderTimeMs; }
@@ -176,6 +215,10 @@ protected:
 private:
     double m_time = 0.0;
     bool hasNewFrame = false;
+    PresentObserver m_presentObserver;
+    YuvMatrix m_exportYuvMatrix = YuvMatrix::Bt601;
+    void setYuvExportUniforms();
+    double m_displayedSourceTimestamp = std::numeric_limits<double>::quiet_NaN();
     DecodedVideoFrame currentFrame;
     std::shared_ptr<const DecodedVideoFrame> sharedCurrentFrame;
     QElapsedTimer fpsTimer;
@@ -186,6 +229,8 @@ private:
     std::deque<double> m_renderTimeHistory;
     bool showOverlay = true;
     QLabel* overlayLabel = nullptr;
+    QLabel* loadingLabel = nullptr;
+    QTimer* loadingDelayTimer = nullptr;
 
     std::mutex m_frameMutex;
     bool isTransitioning = false;
@@ -238,6 +283,21 @@ private:
     QOpenGLFramebufferObject* fboFeedback = nullptr;
     QOpenGLFramebufferObject* fboMask = nullptr;
     QOpenGLFramebufferObject* exportFbo = nullptr;
+    // The preview (widget size) and an export (export size) each keep their
+    // own set of the targets above; the inactive set is parked here. Sharing
+    // one set made every preview repaint during an export reallocate - and
+    // clear - the targets, including the feedback history that feedback
+    // effects read, so exported frames depended on UI repaint timing.
+    struct PipelineTargets {
+        QOpenGLFramebufferObject* ping = nullptr;
+        QOpenGLFramebufferObject* pong = nullptr;
+        QOpenGLFramebufferObject* feedback = nullptr;
+        QOpenGLFramebufferObject* mask = nullptr;
+        QOpenGLFramebufferObject* exportFbo = nullptr;
+    };
+    PipelineTargets parkedTargets;
+    bool exportTargetsActive = false;
+    void usePipelineTargets(bool forExport);
     GLuint renderedTexture = 0;
 
     QOpenGLShaderProgram* passthroughShader = nullptr;
@@ -245,6 +305,13 @@ private:
     QOpenGLShaderProgram* maskCompositeShader = nullptr;
     QOpenGLShaderProgram* alphaGuardShader = nullptr;
     QOpenGLShaderProgram* clipAlphaMaskShader = nullptr;
+    QOpenGLShaderProgram* yuvExportShader = nullptr;
+    QOpenGLFramebufferObject* yuvExportFbo = nullptr;
+    std::array<GLuint, 2> yuvReadbackPbos{};
+    size_t yuvReadbackBytes = 0;
+    int yuvReadbackNext = 0;          // PBO receiving the next readback
+    bool yuvReadbackPending = false;  // the other PBO holds an unread frame
+    bool collectPendingYuvLocked(std::vector<uint8_t>& outYuv);
     QOpenGLShaderProgram* exportBlitShader = nullptr;
     void renderPipeline(int w, int h, bool toScreen, bool isExport);
     void uploadMaskPixels(const std::vector<uint8_t>& pixels, int width, int height, bool flipVertical = false);

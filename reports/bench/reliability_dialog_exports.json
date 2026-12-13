@@ -1,0 +1,56 @@
+{
+ "dialog60_before_throttle_a": {
+  "encoder": "nvenc",
+  "frames": 1800,
+  "seconds": 14.409,
+  "fps": 124.9
+ },
+ "dialog60_before_throttle_b": {
+  "encoder": "nvenc",
+  "frames": 1800,
+  "seconds": 14.322,
+  "fps": 125.7
+ },
+ "dialog60_throttle_a": {
+  "encoder": "nvenc",
+  "frames": 1800,
+  "seconds": 12.097,
+  "fps": 148.8
+ },
+ "dialog60_throttle_b": {
+  "encoder": "nvenc",
+  "frames": 1800,
+  "seconds": 12.471,
+  "fps": 144.3
+ },
+ "dialog60_fbo_a": {
+  "encoder": "nvenc",
+  "frames": 1800,
+  "seconds": 6.229,
+  "fps": 289.0
+ },
+ "dialog60_fbo_b": {
+  "encoder": "nvenc",
+  "frames": 1800,
+  "seconds": 7.133,
+  "fps": 252.3
+ },
+ "dialog60_x264_final": {
+  "encoder": "x264",
+  "frames": 1800,
+  "seconds": 18.392,
+  "fps": 97.9
+ },
+ "fullexport_nvenc": {
+  "encoder": "nvenc",
+  "frames": 39510,
+  "seconds": 306.763,
+  "fps": 128.8
+ },
+ "fullexport_nvenc_final": {
+  "encoder": "nvenc",
+  "frames": 39510,
+  "seconds": 105.589,
+  "fps": 374.2
+ }
+}

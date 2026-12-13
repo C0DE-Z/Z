@@ -2,9 +2,13 @@
 
 #include <string>
 #include <vector>
+#include <atomic>
+#include <memory>
 #include <mutex>
 #include <cstdint>
+#include <functional>
 #include "videoframe.h"
+#include "engine/colourspace.h"
 
 struct AVFormatContext;
 struct AVCodecContext;
@@ -22,14 +26,29 @@ public:
     bool openFile(const std::string& filePath, bool preloadAudio = true, bool allowHardwareAcceleration = true);
     void close();
 
-    bool decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame);
+    // `cancelled` (optional) is polled between packets; when it returns true
+    // the decode stops and returns false, leaving the decoder at a
+    // consistent position for the next request.
+    bool decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
+                       const std::function<bool()>& cancelled = {});
+    // True when the last decodeFrameAt failed because the stream ended before
+    // a frame at the requested time (a request past the last frame), as
+    // opposed to a decoding error.
+    bool lastDecodeReachedEndOfStream() const { return endOfStream.load(std::memory_order_acquire); }
+    // True when decodeFrameAt(timestamp) continues from the current position
+    // (no seek): the same frame again or up to half a second ahead.
+    bool canDecodeWithoutSeek(double timestamp) const;
 
     double getDuration() const { return duration; }
     int getWidth() const { return width; }
     int getHeight() const { return height; }
     double getFps() const { return fps; }
     const std::vector<float>& getAudioSamples() const { return audioSamples; }
+    // The preloaded audio as a shared, immutable buffer (made once; later
+    // calls share it). Avoids copying the whole track on every clip change.
+    std::shared_ptr<const std::vector<float>> sharedAudioSamples();
     bool wasAudioPreloadSkipped() const { return audioPreloadSkipped; }
+    bool hasAudioStream() const { return audioStreamIndex != -1; }
 
     void setDatamoshing(bool datamoshEnabled, double iDropProb, double pDupProb, int pDupCount, double pDropProb);
     void setOpticalSmear(bool smearEnabled, double frameMerge, double frameSmear, double colorBleed, double lumaBias);
@@ -42,6 +61,8 @@ public:
     bool hasActiveCpuEffects() const;
     void setCaptureBase(bool capture);
     bool canUseAsyncFrameCache() const;
+    // How the source's YUV is interpreted (matrix/range, tagged or assumed).
+    std::string colourDescription() const;
 
    
     static bool hasEffectiveDatamoshSettings(
@@ -70,6 +91,8 @@ private:
     int audioStreamIndex = -1;
     SwrContext* swrCtx = nullptr;
     std::vector<float> audioSamples; 
+    std::mutex audioShareMutex;
+    std::shared_ptr<const std::vector<float>> audioShared;
     bool audioPreloadSkipped = false;
 
     double duration = 0.0;
@@ -77,6 +100,9 @@ private:
     int height = 0;
     double fps = 0.0;
     int playbackQualityScale = 1;
+    std::atomic<int> requestedQualityScale{1};
+    void applyRequestedQualityLocked();
+    std::atomic<bool> endOfStream{false};
     double timeBase = 0.0;
     double streamStartTime = 0.0;
     double lastDecodedTime = -999.0;
@@ -120,7 +146,20 @@ private:
     std::vector<uint8_t> referenceFrameAlpha;
     bool referenceFrameHasAlpha = false;
     bool formatLogged = false;
+    // Colour interpretation applied to swsCtx (engine/colourspace.h).
+    YuvInterpretation colour;
+    SwsContext* colourAppliedTo = nullptr;
+    int colourAppliedColorspace = -1;
+    int colourAppliedFullRange = -1;
+    bool colourLogged = false;
+    void applyColourInterpretation(const AVFrame* source);
     mutable std::mutex decodeMutex;
+    // Mirrors "no decoder-local temporal CPU effect is active". Readable
+    // without decodeMutex, which is held for a whole decode: callers that only
+    // ask whether frames may be cached (VideoEngine::requestFrameAsync) used to
+    // block behind the async worker's decode while holding the engine lock.
+    std::atomic<bool> asyncCacheAllowed{true};
+    void refreshAsyncCacheAllowedLocked();
 
     bool seekTo(double timestamp);
     void preDecodeAudio(const std::string& filePath);

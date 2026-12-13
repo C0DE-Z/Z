@@ -191,7 +191,9 @@ public:
     }
 
     bool load(const std::string& filePath);
-    bool save(const std::string& filePath);
+    // Atomic (temporary file + rename). On failure the previous file is
+    // untouched and `error` (if given) says why.
+    bool save(const std::string& filePath, QString* error = nullptr);
     QJsonObject toJson() const;
     void fromJson(const QJsonObject& root);
     void clear();

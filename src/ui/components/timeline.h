@@ -10,6 +10,7 @@
 
 class Timeline : public QWidget {
     Q_OBJECT
+    friend class EditorHarness; // tests/editor: geometry for synthetic input
 public:
     explicit Timeline(QWidget* parent = nullptr);
     double xToTime(int x) const;

@@ -13,7 +13,10 @@
 #include <QDockWidget>
 #include <QMenu>
 #include <QByteArray>
+#include <QDateTime>
+#include <QThreadPool>
 #include "core/project.h"
+#include "core/recovery.h"
 #include "engine/glwidget.h"
 #include "ui/components/timeline.h"
 #include "ui/components/inspector.h"
@@ -29,6 +32,7 @@
 #include <QElapsedTimer>
 #include <QNetworkAccessManager>
 #include <QPointer>
+#include <atomic>
 #include <thread>
 #include <set>
 #include <map>
@@ -41,6 +45,9 @@ class QSaveFile;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
+    // In-process editor tests and benchmarks (tests/editor) drive the real
+    // window through its private slots and members.
+    friend class EditorHarness;
 public:
     MainWindow(QWidget *parent = nullptr);
     ~MainWindow();
@@ -99,6 +106,29 @@ private:
     std::thread importThread;
     std::thread datamoshProxyThread;
     std::set<std::string> datamoshProxyInProgress;
+    // Where preview frames came from: exact cache hit, nearest cached frame
+    // (playback only), or a synchronous decode on the UI thread. Read by the
+    // editor tests and benchmarks; cheap counters otherwise.
+    struct PreviewFrameStats {
+        int exact = 0;
+        int nearest = 0; // late: an earlier frame held while the exact one decodes
+        int synchronous = 0;
+        int missing = 0;
+        double synchronousMsTotal = 0.0;
+        double synchronousMsMax = 0.0;
+        int deferred = 0; // paused seeks handed to the async worker
+        int watchdogDecodes = 0; // deferred frames that had to be decoded on the UI thread
+    };
+    PreviewFrameStats previewFrameStats;
+    // Paused preview waiting for a frame that the async worker is decoding
+    // (a seek too expensive to do on the UI thread). The previous frame stays
+    // on screen with a "Loading frame" indicator until the exact one arrives.
+    std::atomic<bool> previewPending{false};
+    QTimer* pendingPreviewWatchdog = nullptr;
+    std::string pendingPreviewClipKey;
+    double pendingPreviewSourceTime = 0.0;
+    void setPreviewPending(bool pending, const std::string& clipKey = {}, double sourceTime = 0.0);
+    void onPreviewFrameReady(const std::string& clipKey, double timestamp);
     QString currentProjectPath;
     QByteArray savedProjectSnapshot;
     bool projectModified = false;
@@ -359,6 +389,34 @@ private:
     void updateWindowTitle();
     bool writeProject(const QString& path);
     bool maybeSaveProject();
+
+    // Autosave and crash recovery (core/recovery.h).
+    std::unique_ptr<RecoveryManager> recovery;
+    bool recoveryAvailable = false;
+    QThreadPool* backgroundIo = nullptr;   // one thread: autosave file writes, in order
+    QTimer* autosaveTimer = nullptr;
+    QElapsedTimer lastAutosaveClock;
+    quint64 editCounter = 0;
+    quint64 autosavedEditCounter = 0;
+    QDateTime lastSavedAt;
+    QDateTime lastAutosavedAt;
+    QString lastAutosaveError;
+    double lastAutosaveSerializeMs = 0.0;
+    double lastAutosaveWriteMs = 0.0;
+    QLabel* saveStatusLabel = nullptr;
+    QString recoveredSuggestedPath;
+    QString lastParameterUndoKey;
+    QElapsedTimer lastParameterUndoClock;
+    int autosaveIntervalMs() const;
+    void runAutosave(const QString& reason);
+    void onAutosaveFinished(bool ok, const QString& error, quint64 counter, double writeMs);
+    void checkForRecovery();
+    bool recoverSnapshot(const RecoveryManager::Snapshot& snapshot);
+    void updateSaveStatusLabel();
+    void endRecoverySession();
+    // Opens a project file (no file dialog). Returns false and keeps the
+    // current project when the file cannot be read.
+    bool openProjectFile(const QString& path);
 
     void refreshTrackList();
     void updateEffectsState();

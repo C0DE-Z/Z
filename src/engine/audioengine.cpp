@@ -2,6 +2,7 @@
 #include <portaudio.h>
 #include <cmath>
 #include <QDebug>
+#include <QtGlobal>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -29,6 +30,7 @@ bool AudioEngine::init() {
         return false;
     }
 
+    mutedOutput = qEnvironmentVariableIntValue("Z_AUDIO_MUTED") != 0;
     isInitialized.store(true, std::memory_order_release);
     start();
     activePlayback.store(false, std::memory_order_release); 
@@ -72,6 +74,11 @@ bool AudioEngine::start() {
         }
 
         paStream = stream;
+        if (const PaStreamInfo* info = Pa_GetStreamInfo(stream)) {
+            std::lock_guard<std::mutex> lock(audioMutex);
+            outputLatency = std::clamp(info->outputLatency, 0.0, 0.5);
+            qInfo() << "[Audio] Output latency" << outputLatency * 1000.0 << "ms";
+        }
         isRunning.store(true, std::memory_order_release);
     }
 
@@ -86,16 +93,36 @@ void AudioEngine::stop() {
 void AudioEngine::setPlayheadTime(double time) {
     std::lock_guard<std::mutex> lock(audioMutex);
     playheadTime = time;
+    clockFloor = time;
+    clockValid = false;
 }
 
 double AudioEngine::getPlayheadTime() const {
     std::lock_guard<std::mutex> lock(audioMutex);
-    return playheadTime;
+    if (!clockValid || !activePlayback.load(std::memory_order_relaxed)) return playheadTime;
+    const double sinceCallback = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastCallbackTime).count();
+    // If callbacks stop (device lost, stall), stop advancing after 250 ms so
+    // the caller's stall detection can take over.
+    const double elapsed = std::min(sinceCallback, 0.25);
+    const double audible = positionAtCallback - outputLatency + elapsed;
+    // Never before the last seek, never beyond what has been written.
+    return std::clamp(audible, clockFloor, std::max(clockFloor, playheadTime));
+}
+
+double AudioEngine::getOutputLatency() const {
+    std::lock_guard<std::mutex> lock(audioMutex);
+    return outputLatency;
 }
 
 void AudioEngine::loadClipSamples(const std::vector<float>& samples, double timelineOffset, double sourceOffset, double sourceDuration) {
+    loadClipSamples(std::make_shared<const std::vector<float>>(samples), timelineOffset, sourceOffset, sourceDuration);
+}
+
+void AudioEngine::loadClipSamples(std::shared_ptr<const std::vector<float>> samples, double timelineOffset, double sourceOffset, double sourceDuration) {
+    std::shared_ptr<const std::vector<float>> previous;
     std::lock_guard<std::mutex> lock(audioMutex);
-    clipSamples = samples;
+    previous = std::move(clipSamples); // released after the lock (outside the audio callback's path)
+    clipSamples = std::move(samples);
     clipTimelineOffset = timelineOffset;
     clipSourceOffset = std::max(0.0, sourceOffset);
     clipSourceDuration = sourceDuration;
@@ -103,7 +130,7 @@ void AudioEngine::loadClipSamples(const std::vector<float>& samples, double time
 
 void AudioEngine::clearClipSamples() {
     std::lock_guard<std::mutex> lock(audioMutex);
-    clipSamples.clear();
+    clipSamples.reset();
     clipTimelineOffset = 0.0;
     clipSourceOffset = 0.0;
     clipSourceDuration = -1.0;
@@ -131,7 +158,8 @@ void AudioEngine::processAudio(float* outputBuffer, unsigned long framesPerBuffe
     double midSum = 0.0;
     double highSum = 0.0;
 
-    const bool inClipRange = !clipSamples.empty() && 
+    const std::vector<float>* samples = clipSamples.get();
+    const bool inClipRange = samples && !samples->empty() && 
                              (playheadTime >= clipTimelineOffset) && 
                              (clipSourceDuration < 0.0 || playheadTime < clipTimelineOffset + clipSourceDuration);
 
@@ -144,9 +172,9 @@ void AudioEngine::processAudio(float* outputBuffer, unsigned long framesPerBuffe
             float leftSample = 0.0f;
             float rightSample = 0.0f;
 
-            if (idx + 1 < clipSamples.size()) {
-                leftSample = clipSamples[idx];
-                rightSample = clipSamples[idx + 1];
+            if (idx + 1 < samples->size()) {
+                leftSample = (*samples)[idx];
+                rightSample = (*samples)[idx + 1];
             }
 
             outputBuffer[i * 2] = leftSample;
@@ -159,11 +187,20 @@ void AudioEngine::processAudio(float* outputBuffer, unsigned long framesPerBuffe
             highSum += absVal * 0.8;
         }
 
+        positionAtCallback = playheadTime;
+        lastCallbackTime = std::chrono::steady_clock::now();
+        clockValid = true;
         playheadTime += static_cast<double>(framesPerBuffer) / 44100.0;
+        if (mutedOutput) {
+            for (unsigned long i = 0; i < framesPerBuffer * 2; ++i) outputBuffer[i] = 0.0f;
+        }
     } else {
         for (unsigned long i = 0; i < framesPerBuffer * 2; ++i) {
             outputBuffer[i] = 0.0f;
         }
+        positionAtCallback = playheadTime;
+        lastCallbackTime = std::chrono::steady_clock::now();
+        clockValid = true;
         playheadTime += static_cast<double>(framesPerBuffer) / 44100.0;
     }
 

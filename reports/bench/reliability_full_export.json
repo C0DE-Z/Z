@@ -1,0 +1,142 @@
+{
+ "source": {
+  "path": "C:\\Users\\melon\\Videos\\2026-11-06 16-42-25.mp4",
+  "frames": 39515,
+  "duration_s": 1317.167,
+  "codec": "h264 1280x720 yuv420p bt709 tv 30fps",
+  "audio": "aac 48k stereo 1317.12 s"
+ },
+ "project": "one clip, source 0-1317.0 s (39510 frames), entire timeline, NVENC (dialog: GPU NVENC), source resolution/fps, audio on",
+ "export_dialog_runs": [
+  {
+   "phase": "before export-path fixes (same session)",
+   "seconds": 306.763,
+   "fps": 128.8
+  },
+  {
+   "phase": "final",
+   "seconds": 105.589,
+   "fps": 374.2
+  }
+ ],
+ "system_load_final": {
+  "system_cpu_mean_pct": 38.5,
+  "gpu_util_mean_pct": 32.7,
+  "nvenc_util_mean_pct": 48.4,
+  "vram_max_mb": 2391.0,
+  "note": "user applications open during the run (Opera playing YouTube, Discord)"
+ },
+ "ffprobe_video": {
+  "codec_name": "h264",
+  "profile": "Main",
+  "width": 1280,
+  "height": 720,
+  "pix_fmt": "yuv420p",
+  "color_range": "tv",
+  "color_space": "bt709",
+  "color_transfer": "bt709",
+  "color_primaries": "bt709",
+  "r_frame_rate": "30/1",
+  "avg_frame_rate": "30/1",
+  "start_time": "0.000000",
+  "duration": "1317.000000",
+  "nb_read_packets": "39510"
+ },
+ "ffprobe_audio": {
+  "codec_name": "aac",
+  "sample_rate": "48000",
+  "channels": 2,
+  "start_time": "0.000000",
+  "duration": "1317.000000",
+  "bit_rate": "192588"
+ },
+ "psnr_vs_source": {
+  "frames": 39510,
+  "y_min": 34.69,
+  "y_mean": 41.88,
+  "y_p01": 36.34,
+  "u_mean": 48.62,
+  "v_mean": 48.56,
+  "frames_below_30db": 0
+ },
+ "alignment_check": [
+  {
+   "frame": 1800,
+   "source_shift": -1,
+   "y_psnr_db": 24.505539
+  },
+  {
+   "frame": 1800,
+   "source_shift": 0,
+   "y_psnr_db": 41.188028
+  },
+  {
+   "frame": 1800,
+   "source_shift": 1,
+   "y_psnr_db": 24.370301
+  },
+  {
+   "frame": 19500,
+   "source_shift": -1,
+   "y_psnr_db": 19.952458
+  },
+  {
+   "frame": 19500,
+   "source_shift": 0,
+   "y_psnr_db": 39.558204
+  },
+  {
+   "frame": 19500,
+   "source_shift": 1,
+   "y_psnr_db": 20.015928
+  },
+  {
+   "frame": 39000,
+   "source_shift": -1,
+   "y_psnr_db": 37.959311
+  },
+  {
+   "frame": 39000,
+   "source_shift": 0,
+   "y_psnr_db": 42.915793
+  },
+  {
+   "frame": 39000,
+   "source_shift": 1,
+   "y_psnr_db": 37.879616
+  }
+ ],
+ "av_sync": [
+  {
+   "position_s": 5.0,
+   "audio_lag_ms": 0.0,
+   "correlation": 0.998,
+   "ref_rms": 0.2772582471370697
+  },
+  {
+   "position_s": 300.0,
+   "audio_lag_ms": 0.0,
+   "correlation": 0.9938,
+   "ref_rms": 0.22416439652442932
+  },
+  {
+   "position_s": 658.0,
+   "audio_lag_ms": 0.0,
+   "correlation": 0.9974,
+   "ref_rms": 0.39443671703338623
+  },
+  {
+   "position_s": 1000.0,
+   "audio_lag_ms": 0.0,
+   "correlation": 0.9988,
+   "ref_rms": 0.6175795197486877
+  },
+  {
+   "position_s": 1300.0,
+   "audio_lag_ms": 0.0,
+   "correlation": 0.9999,
+   "ref_rms": 0.3573997914791107
+  }
+ ],
+ "partial_files_left": 0
+}

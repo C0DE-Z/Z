@@ -4,9 +4,11 @@
 #include "engine/glwidget.h"
 #include "engine/compositing.h"
 #include "engine/pluginmanager.h"
+#include "engine/videoengine.h"
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -208,6 +210,42 @@ void testPreviewEditing(GLWidget& widget) {
     widget.setActiveEditMask(nullptr);
     std::cout << "[PASS] Preview mask editing\n";
 }
+// Regression: sequential export/playback requests at exact frame times must
+// return each source frame once. A 45 ms cache tolerance used to hand back
+// the previous frame (duplicate) and then skip one (drop).
+void testSequentialFrameSelection() {
+    QTemporaryDir dir;
+    assert(dir.isValid());
+    for (const int rate : {30, 60}) {
+        const QString path = dir.filePath(QString("seq_%1.mp4").arg(rate));
+        QProcess ffmpeg;
+        ffmpeg.start("ffmpeg", {"-v", "error", "-y", "-f", "lavfi",
+            "-i", QString("testsrc2=size=160x90:rate=%1").arg(rate),
+            "-frames:v", "90", "-c:v", "mpeg4", "-q:v", "3", path});
+        if (!ffmpeg.waitForStarted(5000) || !ffmpeg.waitForFinished(30000) || ffmpeg.exitCode() != 0) {
+            std::cout << "[SKIP] Sequential frame selection (ffmpeg CLI unavailable)\n";
+            return;
+        }
+        auto& engine = VideoEngine::instance();
+        const std::string clipId = "seq-test-" + std::to_string(rate);
+        assert(engine.loadVideo(clipId, path.toStdString()));
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = 0; i < 90; ++i) {
+                const double requested = static_cast<double>(i) / rate;
+                // Pass 1 also samples mid-frame times, as preview playback does.
+                const double t = pass == 0 ? requested : requested + 0.45 / rate;
+                DecodedVideoFrame frame;
+                assert(engine.getFrame(clipId, t, frame));
+                if (std::abs(frame.timestamp - requested) > 1e-3) {
+                    std::cerr << "rate " << rate << " frame " << i << " pass " << pass
+                              << ": got pts " << frame.timestamp << " expected " << requested << "\n";
+                    assert(false);
+                }
+            }
+        }
+    }
+    std::cout << "[PASS] Sequential frame selection (30/60 fps, no dup/drop)\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -220,6 +258,16 @@ int main(int argc, char** argv) {
         frag.write("#version 330 core\n// @name Test Invert\nin vec2 TexCoord;\nout vec4 FragColor;\n"
                    "uniform sampler2D videoTexture;\n"
                    "void main() { vec4 c = texture(videoTexture, TexCoord); FragColor = vec4(1.0 - c.rgb, c.a); }\n");
+    }
+    {
+        // Half the current frame, half the previous output: the result
+        // depends on the feedback history.
+        QFile frag(pluginDir.filePath("test_feedback.frag"));
+        assert(frag.open(QIODevice::WriteOnly));
+        frag.write("#version 330 core\n// @name Test Feedback\nin vec2 TexCoord;\nout vec4 FragColor;\n"
+                   "uniform sampler2D videoTexture;\nuniform sampler2D feedbackTexture;\n"
+                   "void main() { vec4 c = texture(videoTexture, TexCoord); vec4 p = texture(feedbackTexture, TexCoord);"
+                   " FragColor = vec4(mix(c.rgb, p.rgb, 0.5), 1.0); }\n");
     }
     {
         QFile frag(pluginDir.filePath("test_blue.frag"));
@@ -393,6 +441,71 @@ int main(int argc, char** argv) {
         widget.setClipMasks({}, 0.0);
     }
 
+    // 3e. GPU YUV export conversion matches the CPU reference (rgbaToI420).
+    {
+        widget.setActiveEffects({});
+        widget.setClipMasks({}, 0.0);
+        DecodedVideoFrame gradient = greyFrame();
+        for (int y = 0; y < kSourceH; ++y) {
+            for (int x = 0; x < kSourceW; ++x) {
+                uint8_t* px = &gradient.rgbData[(static_cast<size_t>(y) * kSourceW + x) * 3];
+                px[0] = static_cast<uint8_t>(x * 255 / kSourceW);
+                px[1] = static_cast<uint8_t>(y * 255 / kSourceH);
+                px[2] = static_cast<uint8_t>((x ^ y) & 0xFF);
+            }
+        }
+        widget.updateFrame(gradient);
+        std::vector<uint8_t> rgbaOut;
+        assert(widget.renderExportFrame(kSourceW, kSourceH, rgbaOut));
+        std::vector<uint8_t> cpu(static_cast<size_t>(kSourceW) * kSourceH * 3 / 2);
+        rgbaToI420(rgbaOut.data(), kSourceW, kSourceH, cpu.data());
+        widget.updateFrame(gradient);
+        std::vector<uint8_t> gpu;
+        assert(widget.renderExportFrameYuv420(kSourceW, kSourceH, gpu));
+        assert(gpu.size() == cpu.size());
+        int maxDiff = 0;
+        for (size_t i = 0; i < gpu.size(); ++i) maxDiff = std::max(maxDiff, std::abs(int(gpu[i]) - int(cpu[i])));
+        std::printf("GPU vs CPU I420 max difference: %d\n", maxDiff);
+        assert(maxDiff <= 1);
+        // Orientation matches the RGBA export path (top-down rows) because the
+        // reference above was computed from renderExportFrame's output.
+
+        // 3f. Pipelined readback returns the same bytes, one frame late, in order.
+        std::vector<DecodedVideoFrame> sequence;
+        for (int k = 0; k < 4; ++k) {
+            DecodedVideoFrame f = gradient;
+            for (size_t i = 0; i < f.rgbData.size(); i += 3) f.rgbData[i] = static_cast<uint8_t>(f.rgbData[i] + 50 * k);
+            sequence.push_back(std::move(f));
+        }
+        std::vector<std::vector<uint8_t>> expected;
+        for (const auto& f : sequence) {
+            widget.updateFrame(f);
+            std::vector<uint8_t> ref;
+            assert(widget.renderExportFrameYuv420(kSourceW, kSourceH, ref));
+            expected.push_back(std::move(ref));
+        }
+        std::vector<std::vector<uint8_t>> received;
+        widget.resetExportYuv420Pipeline();
+        for (const auto& f : sequence) {
+            widget.updateFrame(f);
+            std::vector<uint8_t> out;
+            bool hasOutput = false;
+            assert(widget.renderExportFrameYuv420Pipelined(kSourceW, kSourceH, out, hasOutput));
+            if (hasOutput) received.push_back(out);
+        }
+        std::vector<uint8_t> last;
+        bool hasLast = false;
+        assert(widget.finishExportYuv420Pipeline(last, hasLast));
+        assert(hasLast);
+        received.push_back(last);
+        assert(received.size() == expected.size());
+        for (size_t k = 0; k < expected.size(); ++k) assert(received[k] == expected[k]);
+        bool hasExtra = true;
+        std::vector<uint8_t> extra;
+        assert(widget.finishExportYuv420Pipeline(extra, hasExtra) && !hasExtra);
+        std::cout << "[PASS] Pipelined YUV readback matches synchronous readback\n";
+    }
+
     // 4. Disabled masks do nothing.
     ellipse.enabled = false;
     widget.setClipMasks({ellipse}, 0.0);
@@ -442,8 +555,83 @@ int main(int argc, char** argv) {
         widget.setActiveEffects({});
     }
 
+    // 5. Exported frames don't depend on preview repaints. Preview and export
+    //    render at different sizes; with shared targets every preview paint
+    //    reallocated them and cleared the feedback history of the export.
+    {
+        widget.setClipMasks({}, 0.0);
+        AppliedEffect feedback;
+        feedback.instanceId = "fx-feedback";
+        feedback.pluginId = "test_feedback";
+        widget.setActiveEffects({feedback});
+        std::vector<DecodedVideoFrame> frames;
+        for (int k = 0; k < 4; ++k) {
+            DecodedVideoFrame f = greyFrame();
+            std::fill(f.rgbData.begin(), f.rgbData.end(), static_cast<uint8_t>(k % 2 ? 230 : 20));
+            frames.push_back(std::move(f));
+        }
+        auto exportSequence = [&](bool previewRepaints) {
+            widget.releaseExportTargets(); // each export starts from cleared targets
+            std::vector<std::vector<uint8_t>> out;
+            for (const auto& f : frames) {
+                widget.updateFrame(f);
+                std::vector<uint8_t> rgba;
+                assert(widget.renderExportFrame(320, 180, rgba));
+                out.push_back(std::move(rgba));
+                if (previewRepaints) {
+                    widget.updateFrame(f);
+                    widget.renderFrameNow(); // preview paint at the widget's 400x400
+                }
+            }
+            return out;
+        };
+        const auto undisturbed = exportSequence(false);
+        const auto withPreview = exportSequence(true);
+        assert(undisturbed.size() == withPreview.size());
+        for (size_t k = 0; k < undisturbed.size(); ++k) assert(undisturbed[k] == withPreview[k]);
+        // The feedback really is in play: frame 2 mixes in earlier frames.
+        assert(undisturbed[1] != undisturbed[3] || undisturbed[0] != undisturbed[2]);
+        widget.setActiveEffects({});
+        widget.releaseExportTargets();
+        std::cout << "[PASS] Export frames are independent of preview repaints (feedback effects)\n";
+    }
+
     widget.setClipMasks({}, 0.0);
     testPreviewEditing(widget);
+    testSequentialFrameSelection();
+
+    // 6. Every bundled effect shader compiles and renders. The app compiles a
+    //    shader the first time it is applied, so a broken one would only fail
+    //    (silently) when someone uses it.
+    {
+        widget.setClipMasks({}, 0.0);
+        PluginManager::instance().scanPluginsDir(Z_SOURCE_PLUGINS_DIR);
+        int compiled = 0;
+        std::vector<std::string> failed;
+        for (const auto& bundled : PluginManager::instance().getPlugins()) {
+            if (QString::fromStdString(bundled.category).startsWith("Transitions") || bundled.id == "object_mask") {
+                continue;
+            }
+            AppliedEffect effect;
+            effect.instanceId = "bundled-" + bundled.id;
+            effect.pluginId = bundled.id;
+            effect.parameters = bundled.parameters;
+            widget.setActiveEffects({effect});
+            widget.updateFrame(greyFrame());
+            std::vector<uint8_t> out;
+            assert(widget.renderExportFrame(160, 90, out));
+            const ShaderPlugin* compiledPlugin = PluginManager::instance().findPlugin(bundled.id);
+            if (compiledPlugin && compiledPlugin->isCompiled) {
+                ++compiled;
+            } else {
+                failed.push_back(bundled.id);
+            }
+        }
+        for (const auto& id : failed) std::printf("bundled shader failed to compile: %s\n", id.c_str());
+        assert(failed.empty() && compiled > 50);
+        widget.setActiveEffects({});
+        std::printf("[PASS] All %d bundled effect shaders compile and render\n", compiled);
+    }
     std::cout << "[PASS] Render mask tests\n";
     return 0;
 }

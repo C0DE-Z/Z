@@ -104,6 +104,27 @@ add_executable(test_maskpath
 target_include_directories(test_maskpath PRIVATE ../src)
 add_test(NAME MaskPathTests COMMAND test_maskpath)
 
+add_executable(test_cpueffects
+    unit/test_cpueffects.cpp
+    ../src/engine/cpueffects.cpp
+)
+target_include_directories(test_cpueffects PRIVATE ../src)
+target_link_libraries(test_cpueffects PRIVATE Qt6::Core)
+copy_runtime_dlls_to_target(test_cpueffects)
+add_test(NAME CpuEffectsTests COMMAND test_cpueffects)
+
+add_executable(test_colour
+    unit/test_colour.cpp
+    ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
+    ../src/engine/cpueffects.cpp
+)
+target_include_directories(test_colour PRIVATE ../src)
+target_link_libraries(test_colour PRIVATE Qt6::Core
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
+copy_runtime_dlls_to_target(test_colour)
+add_test(NAME ColourTests COMMAND test_colour)
+
 # Drives the real OpenGL pipeline shared by preview and export.
 add_executable(test_render_masks
     unit/test_render_masks.cpp
@@ -112,6 +133,7 @@ add_executable(test_render_masks
     ../src/core/project.cpp
     ../src/engine/pluginmanager.cpp
     ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
     ../src/engine/cpueffects.cpp
     ../src/engine/detector.cpp
     ../src/engine/videoengine.cpp
@@ -124,6 +146,7 @@ add_executable(test_render_masks
 )
 target_include_directories(test_render_masks PRIVATE ../src)
 set_target_properties(test_render_masks PROPERTIES AUTOMOC ON)
+target_compile_definitions(test_render_masks PRIVATE Z_SOURCE_PLUGINS_DIR="${CMAKE_SOURCE_DIR}/plugins")
 target_link_libraries(test_render_masks PRIVATE
     Qt6::Core Qt6::Widgets Qt6::Gui Qt6::OpenGL Qt6::OpenGLWidgets OpenGL::GL
     PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE
@@ -151,6 +174,7 @@ endif()
 add_executable(bench_playback
     bench/bench_playback.cpp
     ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
     ../src/engine/cpueffects.cpp
     ../src/engine/maskgenerator.cpp
     ../src/core/keyframe.cpp
@@ -163,10 +187,112 @@ if(WIN32)
     target_link_libraries(bench_playback PRIVATE psapi)
 endif()
 
+# Export / per-effect benchmark harness (not run by ctest).
+add_executable(bench_export
+    bench/bench_export.cpp
+    ../src/core/keyframe.cpp
+    ../src/core/maskpath.cpp
+    ../src/core/project.cpp
+    ../src/engine/pluginmanager.cpp
+    ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
+    ../src/engine/cpueffects.cpp
+    ../src/engine/detector.cpp
+    ../src/engine/videoengine.cpp
+    ../src/engine/audioengine.cpp
+    ../src/engine/glwidget.cpp
+    ../src/engine/maskgenerator.cpp
+    ../src/engine/shaders.cpp
+    ../src/media/mediaimporter.cpp
+    ../src/media/exportencoder.cpp
+    ../src/engine/glwidget.h
+)
+target_include_directories(bench_export PRIVATE ../src)
+set_target_properties(bench_export PROPERTIES AUTOMOC ON)
+target_link_libraries(bench_export PRIVATE
+    Qt6::Core Qt6::Widgets Qt6::Gui Qt6::OpenGL Qt6::OpenGLWidgets OpenGL::GL
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE
+    PkgConfig::PORTAUDIO)
+if(OpenCV_FOUND)
+    target_include_directories(bench_export PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(bench_export PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(bench_export PRIVATE Z_HAS_OPENCV_DNN=1)
+endif()
+
+# ---------------------------------------------------------------------------
+# Editor harness: the whole application (minus main.cpp) driven in-process.
+set(Z_EDITOR_APP_SOURCES)
+foreach(z_src IN LISTS Z_SOURCES Z_HEADERS)
+    if(NOT z_src STREQUAL "src/main.cpp")
+        list(APPEND Z_EDITOR_APP_SOURCES "${CMAKE_SOURCE_DIR}/${z_src}")
+    endif()
+endforeach()
+
+function(z_add_editor_executable target_name)
+    add_executable(${target_name} ${ARGN} editor/editor_harness.cpp editor/editor_harness.h ${Z_EDITOR_APP_SOURCES})
+    target_include_directories(${target_name} PRIVATE ../src editor)
+    target_compile_definitions(${target_name} PRIVATE Z_APP_VERSION="${PROJECT_VERSION}")
+    # Function names and line tables for debugger backtraces of hangs.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target_name} PRIVATE -g1)
+    endif()
+    set_target_properties(${target_name} PROPERTIES AUTOMOC ON)
+    target_link_libraries(${target_name} PRIVATE
+        Qt6::Core Qt6::Widgets Qt6::Gui Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets OpenGL::GL
+        PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE
+        PkgConfig::PORTAUDIO SQLite::SQLite3)
+    if(OpenCV_FOUND)
+        target_include_directories(${target_name} PRIVATE ${OpenCV_INCLUDE_DIRS})
+        target_link_libraries(${target_name} PRIVATE ${OpenCV_LIBS})
+        target_compile_definitions(${target_name} PRIVATE Z_HAS_OPENCV_DNN=1)
+    endif()
+endfunction()
+
+# Editing-experience benchmarks (not run by ctest).
+z_add_editor_executable(editor_bench editor/editor_bench.cpp)
+if(WIN32)
+    target_link_libraries(editor_bench PRIVATE psapi)
+endif()
+
+# Functional tests on the real main window (recovery, autosave, saving,
+# missing media, undo/redo, export dialog, failures). Needs a GPU session
+# and the FFmpeg CLI; skips otherwise.
+z_add_editor_executable(test_editor editor/test_editor.cpp)
+if(WIN32)
+    target_link_libraries(test_editor PRIVATE psapi)
+endif()
+copy_runtime_dlls_to_target(test_editor)
+add_test(NAME EditorTests COMMAND test_editor)
+set_tests_properties(EditorTests PROPERTIES LABELS "gpu" TIMEOUT 900)
+if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
+    set_tests_properties(EditorTests PROPERTIES ENVIRONMENT
+        "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
+endif()
+
+# Effect library organisation: bundled plugin folders, generated default
+# plugins, duplicate plugin ids and the effects browser tree.
+add_executable(test_plugins
+    unit/test_plugins.cpp
+    ../src/core/keyframe.cpp
+    ../src/engine/pluginmanager.cpp
+    ../src/ui/components/effectsbrowser.cpp
+    ../src/ui/components/effectsbrowser.h
+)
+target_include_directories(test_plugins PRIVATE ../src)
+set_target_properties(test_plugins PROPERTIES AUTOMOC ON)
+target_compile_definitions(test_plugins PRIVATE Z_SOURCE_PLUGINS_DIR="${CMAKE_SOURCE_DIR}/plugins")
+target_link_libraries(test_plugins PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+copy_runtime_dlls_to_target(test_plugins)
+add_test(NAME PluginTests COMMAND test_plugins)
+if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
+    set_tests_properties(PluginTests PROPERTIES ENVIRONMENT
+        "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
+endif()
+
 if(WIN32 AND EXISTS "${Z_WINDOWS_RUNTIME_DIR}")
     set(Z_TEST_PATH_ENV "${Z_WINDOWS_RUNTIME_DIR};$ENV{PATH}")
     string(REPLACE ";" "\\;" Z_TEST_PATH_ENV "${Z_TEST_PATH_ENV}")
-    foreach(test_name IN ITEMS KeyframeTests MediaImporterTests AppStateTests ProjectTests DetectorTests MaskGeneratorTests MaskPathTests)
+    foreach(test_name IN ITEMS KeyframeTests MediaImporterTests AppStateTests ProjectTests DetectorTests MaskGeneratorTests MaskPathTests CpuEffectsTests ColourTests)
         set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "PATH=${Z_TEST_PATH_ENV}")
     endforeach()
 endif()

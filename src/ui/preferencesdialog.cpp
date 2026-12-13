@@ -5,6 +5,7 @@
 #include <QFormLayout>
 #include <QLabel>
 #include <QSettings>
+#include <algorithm>
 #include <QDialogButtonBox>
 #include <QTableWidget>
 #include <QHeaderView>
@@ -54,10 +55,19 @@ PreferencesDialog::PreferencesDialog(QWidget* parent) : QDialog(parent) {
     generalLayout->setSpacing(10);
 
     QLabel* projectSafetyHint = new QLabel(
-        "Z asks before closing or replacing a project with unsaved changes. Use Save or Save As to keep a project on disk.",
+        "Z asks before closing or replacing a project with unsaved changes. Use Save or Save As to keep a project on disk. "
+        "Autosave keeps a separate recovery copy (your project file is only written when you save); if Z closes "
+        "unexpectedly, it offers to recover that copy on the next start.",
         generalTab);
     projectSafetyHint->setWordWrap(true);
     generalLayout->addRow(projectSafetyHint);
+
+    autosaveSpin = new QSpinBox(generalTab);
+    autosaveSpin->setRange(0, 60);
+    autosaveSpin->setSuffix(" min");
+    autosaveSpin->setSpecialValueText("Off");
+    autosaveSpin->setToolTip("How often unsaved changes are copied to the recovery folder. 0 turns autosave off.");
+    generalLayout->addRow("Autosave every:", autosaveSpin);
     tabWidget->addTab(generalTab, "General");
     buildAppearanceTab();
 
@@ -204,6 +214,7 @@ void PreferencesDialog::loadPreferences() {
     if (qualIdx >= 0) playbackQualityCombo->setCurrentIndex(qualIdx);
 
     fpsOverlayCheck->setChecked(settings.value("Playback/ShowFpsOverlay", true).toBool());
+    autosaveSpin->setValue(settings.value("General/AutoSaveMinutes", 2).toInt());
 
     snapDistanceSpin->setValue(settings.value("Timeline/SnapDistancePx", 15).toInt());
     timecodeFormatCombo->setCurrentIndex(settings.value("Timeline/TimecodeFormat", 0).toInt());
@@ -216,7 +227,7 @@ void PreferencesDialog::loadPreferences() {
 
 void PreferencesDialog::savePreferences() {
     QSettings settings("Z-Creative", "Z");
-    settings.remove("General/AutoSaveMinutes");
+    settings.setValue("General/AutoSaveMinutes", autosaveSpin->value());
     settings.remove("General/PromptOnExit");
 
     settings.setValue("Playback/QualityScale", playbackQualityCombo->currentData().toInt());
@@ -423,6 +434,7 @@ void PreferencesDialog::previewEditingTheme() {
 void PreferencesDialog::resetToDefaults() {
     playbackQualityCombo->setCurrentIndex(0);
     fpsOverlayCheck->setChecked(true);
+    autosaveSpin->setValue(2);
     snapDistanceSpin->setValue(15);
     timecodeFormatCombo->setCurrentIndex(0);
     exportResCombo->setCurrentIndex(0);
@@ -450,6 +462,10 @@ int PreferencesDialog::getTimecodeFormat() {
 
 QString PreferencesDialog::getDefaultExportResolution() {
     return QSettings("Z-Creative", "Z").value("Export/Resolution", "Match Project Source").toString();
+}
+
+int PreferencesDialog::getAutosaveMinutes() {
+    return std::clamp(QSettings("Z-Creative", "Z").value("General/AutoSaveMinutes", 2).toInt(), 0, 60);
 }
 
 int PreferencesDialog::getDefaultExportCrf() {

@@ -24,6 +24,8 @@ public:
     static int getTimecodeFormat();
     static QString getDefaultExportResolution();
     static int getDefaultExportCrf();
+    // Minutes between autosave snapshots; 0 turns autosave off.
+    static int getAutosaveMinutes();
 
 public slots:
     void reject() override;
@@ -59,6 +61,7 @@ private:
     QCheckBox* fpsOverlayCheck = nullptr;
 
     // Timeline
+    QSpinBox* autosaveSpin = nullptr;
     QSpinBox* snapDistanceSpin = nullptr;
     QComboBox* timecodeFormatCombo = nullptr;
 
