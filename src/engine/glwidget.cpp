@@ -277,7 +277,11 @@ QImage GLWidget::grabRenderedFrame() {
     glReadPixels(0, 0, width(), height(), GL_RGBA, GL_UNSIGNED_BYTE, image.bits());
     exportFbo->release();
     doneCurrent();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    return image.flipped(Qt::Vertical);
+#else
     return image.mirrored(false, true);
+#endif
 }
 
 void GLWidget::renderFrameNow() {

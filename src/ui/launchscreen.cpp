@@ -2,7 +2,6 @@
 
 #include <QApplication>
 #include <QFont>
-#include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -17,7 +16,6 @@ std::function<void(const QString&, int)>& reporterSlot() {
 
 constexpr int kWidth = 520;
 constexpr int kHeight = 300;
-const QColor kBackground(8, 8, 10);
 const QColor kPanel(17, 17, 22);
 const QColor kBorder(48, 48, 54);
 const QColor kAccent(255, 79, 145);
@@ -29,52 +27,32 @@ const QColor kMuted(145, 139, 146);
 QPixmap drawArtwork(const QString& version, bool developerBuild, qreal devicePixelRatio) {
     QPixmap pixmap(QSize(kWidth, kHeight) * devicePixelRatio);
     pixmap.setDevicePixelRatio(devicePixelRatio);
-    pixmap.fill(kBackground);
+    pixmap.fill(kPanel);
     QPainter painter(&pixmap);
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
 
     painter.fillRect(QRect(0, 0, kWidth, kHeight), kPanel);
-    QLinearGradient glow(0, 0, kWidth, kHeight);
-    glow.setColorAt(0.0, QColor(255, 79, 145, 38));
-    glow.setColorAt(0.6, QColor(255, 79, 145, 0));
-    painter.fillRect(QRect(0, 0, kWidth, kHeight), glow);
-    painter.fillRect(QRect(0, 0, kWidth, 3), kAccent);
     painter.setPen(kBorder);
     painter.drawRect(QRect(0, 0, kWidth - 1, kHeight - 1));
-
-    // Logo mark: a "Z" in a rounded tile.
-    const QRectF tile(40, 62, 96, 96);
-    QPainterPath tilePath;
-    tilePath.addRoundedRect(tile, 18, 18);
-    painter.fillPath(tilePath, QColor(50, 16, 31));
-    painter.setPen(QPen(kAccent, 2));
-    painter.drawPath(tilePath);
-    QFont logoFont("JetBrains Mono");
-    logoFont.setStyleHint(QFont::Monospace);
-    logoFont.setPixelSize(64);
-    logoFont.setBold(true);
-    painter.setFont(logoFont);
-    painter.setPen(kAccentLight);
-    painter.drawText(tile, Qt::AlignCenter, "Z");
 
     QFont titleFont("Segoe UI");
     titleFont.setPixelSize(30);
     titleFont.setWeight(QFont::DemiBold);
     painter.setFont(titleFont);
     painter.setPen(Qt::white);
-    painter.drawText(QRectF(160, 72, kWidth - 180, 40), Qt::AlignLeft | Qt::AlignVCenter, "Z Video Editor");
+    painter.drawText(QRectF(40, 82, kWidth - 80, 40), Qt::AlignLeft | Qt::AlignVCenter, "Z Video Editor");
 
     QFont detailFont("JetBrains Mono");
     detailFont.setStyleHint(QFont::Monospace);
     detailFont.setPixelSize(12);
     painter.setFont(detailFont);
     painter.setPen(kMuted);
-    painter.drawText(QRectF(162, 114, kWidth - 180, 20), Qt::AlignLeft | Qt::AlignVCenter,
+    painter.drawText(QRectF(42, 124, kWidth - 80, 20), Qt::AlignLeft | Qt::AlignVCenter,
         QString("Version %1").arg(version));
 
     if (developerBuild) {
-        const QRectF badge(162, 140, 92, 20);
+        const QRectF badge(42, 150, 92, 20);
         QPainterPath badgePath;
         badgePath.addRoundedRect(badge, 4, 4);
         painter.fillPath(badgePath, QColor(255, 79, 145, 40));
