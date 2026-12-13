@@ -14,12 +14,19 @@ if [[ ! -f "$exe" || ! -d "$out" || -n "$(ls -A "$out")" ]]; then
 fi
 out=$(cd "$out" && pwd)
 
-# The active MSYS2 environment (e.g. /ucrt64), set by the MSYS2 shell.
-prefix="${MINGW_PREFIX:-/ucrt64}"
-if [[ ! -d "$prefix/bin" ]]; then
-    echo "MSYS2 environment not found at $prefix. Run from an MSYS2 UCRT64 shell." >&2
+# The MSYS2 environment that built z.exe (e.g. /ucrt64 or /mingw64). An MSYS2
+# shell sets MINGW_PREFIX; when called from a batch file (deploy.bat), use the
+# environment that provides windeployqt6 on PATH.
+prefix="${MINGW_PREFIX:-}"
+if [[ -z "$prefix" ]]; then
+    deploy_tool=$(command -v windeployqt6.exe || true)
+    [[ -n "$deploy_tool" ]] && prefix=$(dirname "$(dirname "$deploy_tool")")
+fi
+if [[ -z "$prefix" || ! -d "$prefix/bin" ]]; then
+    echo "Could not find the MSYS2 environment. Run from an MSYS2 UCRT64 shell, or put its bin folder on PATH." >&2
     exit 1
 fi
+echo "Packaging with MSYS2 environment: $prefix"
 
 cp "$exe" "$out/z.exe"
 cp "$prefix/bin/ffmpeg.exe" "$out/"

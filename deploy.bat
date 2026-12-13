@@ -22,7 +22,7 @@ if not exist "%MINGW%\windeployqt6.exe" (
 
 echo === Building latest Z Video Editor ===
 if exist "%BUILD%" rmdir /s /q "%BUILD%"
-cmake -S . -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="%MINGW%\c++.exe" -DCMAKE_PREFIX_PATH="C:\msys64\mingw64"
+cmake -S . -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=OFF -DCMAKE_CXX_COMPILER="%MINGW%\c++.exe" -DCMAKE_PREFIX_PATH="C:\msys64\mingw64"
 if errorlevel 1 (
     echo ERROR: configure failed.
     exit /b 1
