@@ -114,7 +114,13 @@ public:
 #endif
     }
 
-    size_t sampleCount() const { return samples.size(); }
+    size_t sampleCount() const {
+#ifdef Z_STACK_SAMPLER_AVAILABLE
+        return samples.size();
+#else
+        return 0;
+#endif
+    }
 
 private:
 #ifdef Z_STACK_SAMPLER_AVAILABLE
