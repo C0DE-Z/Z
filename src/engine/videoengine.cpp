@@ -257,7 +257,8 @@ bool VideoEngine::loadVideo(const std::string& clipId, const std::string& filePa
         auto decoder = std::make_shared<VideoDecoder>();
         return decoder->openFile(path, preloadAudio, allowHardware) ? decoder : std::shared_ptr<VideoDecoder>();
     };
-    auto mainOpen = std::async(std::launch::async, openDecoder, filePath, true, true);
+    // Audio is streamed by the AudioEngine mixer; nothing is preloaded here.
+    auto mainOpen = std::async(std::launch::async, openDecoder, filePath, false, true);
     auto asyncOpen = std::async(std::launch::async, openDecoder, filePath, false, true);
     struct DatamoshOpen {
         bool direct = false;

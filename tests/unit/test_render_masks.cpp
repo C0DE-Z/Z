@@ -632,6 +632,119 @@ int main(int argc, char** argv) {
         widget.setActiveEffects({});
         std::printf("[PASS] All %d bundled effect shaders compile and render\n", compiled);
     }
+
+    // 7. Every bundled transition compiles, starts on the outgoing clip,
+    //    ends on the incoming clip, and every parameter changes the result.
+    {
+        widget.setActiveEffects({});
+        widget.setClipMasks({}, 0.0);
+        PluginManager::instance().scanPluginsDir(Z_SOURCE_PLUGINS_DIR);
+        DecodedVideoFrame frameA = greyFrame();
+        DecodedVideoFrame frameB = greyFrame();
+        for (int y = 0; y < kSourceH; ++y) {
+            for (int x = 0; x < kSourceW; ++x) {
+                uint8_t* a = &frameA.rgbData[(static_cast<size_t>(y) * kSourceW + x) * 3];
+                uint8_t* b = &frameB.rgbData[(static_cast<size_t>(y) * kSourceW + x) * 3];
+                a[0] = static_cast<uint8_t>(30 + 200 * x / kSourceW);
+                a[1] = static_cast<uint8_t>(((x / 16 + y / 16) % 2) ? 200 : 40);
+                a[2] = 60;
+                b[0] = 20;
+                b[1] = static_cast<uint8_t>(40 + 180 * y / kSourceH);
+                b[2] = static_cast<uint8_t>(((x / 24) % 2) ? 230 : 90);
+            }
+        }
+        const auto renderTransition = [&](const std::string& id, double progress, const std::vector<std::pair<std::string, float>>& params) {
+            // A moves with time (columns rotate) so temporal transitions have history to show.
+            DecodedVideoFrame movingA = frameA;
+            const int shift = static_cast<int>(progress * 200.0) * 3;
+            for (int y = 0; y < kSourceH; ++y) {
+                uint8_t* row = &movingA.rgbData[static_cast<size_t>(y) * kSourceW * 3];
+                std::rotate(row, row + (shift % (kSourceW * 3)), row + kSourceW * 3);
+            }
+            widget.updateTransitionFrames(progress <= 0.0 ? frameA : movingA, frameB, progress, id, params);
+            std::vector<uint8_t> out;
+            assert(widget.renderExportFrame(160, 90, out));
+            return out;
+        };
+        const auto renderPlain = [&](const DecodedVideoFrame& frame) {
+            widget.updateFrame(frame);
+            std::vector<uint8_t> out;
+            assert(widget.renderExportFrame(160, 90, out));
+            return out;
+        };
+        const auto meanDiff = [](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y) {
+            double sum = 0.0;
+            size_t n = 0;
+            for (size_t i = 0; i < x.size() && i < y.size(); ++i) {
+                if (i % 4 == 3) continue;
+                sum += std::abs(int(x[i]) - int(y[i]));
+                ++n;
+            }
+            return n ? sum / n : 1e9;
+        };
+        const auto plainA = renderPlain(frameA);
+        const auto plainB = renderPlain(frameB);
+        int checked = 0;
+        std::vector<std::string> problems;
+        for (const auto& plugin : PluginManager::instance().getPlugins()) {
+            if (!QString::fromStdString(plugin.category).startsWith("Transitions") || plugin.codecTransition) continue;
+            std::vector<std::pair<std::string, float>> defaults;
+            for (const auto& p : plugin.parameters) defaults.emplace_back(p.name, static_cast<float>(p.defaultVal));
+            const auto start = renderTransition(plugin.id, 0.0, defaults);
+            const ShaderPlugin* compiledPlugin = PluginManager::instance().findPlugin(plugin.id);
+            if (!compiledPlugin || !compiledPlugin->isCompiled) {
+                problems.push_back(plugin.id + ": does not compile");
+                continue;
+            }
+            const auto middle = renderTransition(plugin.id, 0.5, defaults);
+            if (const QString shots = qEnvironmentVariable("Z_TEST_SNAPSHOT_DIR"); !shots.isEmpty()) {
+                for (double progress : {0.25, 0.5, 0.75}) {
+                    const auto pixels = renderTransition(plugin.id, progress, defaults);
+                    QImage(pixels.data(), 160, 90, QImage::Format_RGBA8888).copy()
+                        .save(shots + QString("/transition_%1_%2.png").arg(QString::fromStdString(plugin.id)).arg(qRound(progress * 100)));
+                }
+            }
+            const auto end = renderTransition(plugin.id, 1.0, defaults);
+            const double dStart = meanDiff(start, plainA);
+            const double dEnd = meanDiff(end, plainB);
+            const double dMiddle = std::min(meanDiff(middle, plainA), meanDiff(middle, plainB));
+            std::printf("transition %-22s start-A %.2f end-B %.2f middle %.2f\n", plugin.id.c_str(), dStart, dEnd, dMiddle);
+            if (dStart > 3.0) problems.push_back(plugin.id + ": progress 0 is not the outgoing clip");
+            if (dEnd > 3.0) problems.push_back(plugin.id + ": progress 1 is not the incoming clip");
+            if (dMiddle < 1.0) problems.push_back(plugin.id + ": nothing happens mid-transition");
+            for (size_t i = 0; i < plugin.parameters.size(); ++i) {
+                const auto& p = plugin.parameters[i];
+                // Try the range ends and the middle (an angle's ends are the same direction).
+                std::vector<double> candidates = p.isBool ? std::vector<double>{p.defaultVal >= 0.5 ? 0.0 : 1.0}
+                                                          : std::vector<double>{p.minVal, p.maxVal, 0.5 * (p.minVal + p.maxVal)};
+                double effect = 0.0;
+                const bool temporal = [&] {
+                    QFile f(QString::fromStdString(plugin.fragmentShaderPath));
+                    return f.open(QIODevice::ReadOnly) && f.readAll().contains("feedbackTexture");
+                }();
+                // Temporal transitions depend on history: compare after a run of frames.
+                const auto runFrom = [&](const std::vector<std::pair<std::string, float>>& params, double progress) {
+                    std::vector<uint8_t> last;
+                    for (int k = 0; k <= 8; ++k) last = renderTransition(plugin.id, progress - 0.2 + 0.025 * k, params);
+                    return last;
+                };
+                for (double candidate : candidates) {
+                    auto changed = defaults;
+                    changed[i].second = static_cast<float>(candidate);
+                    for (double progress : {0.3, 0.5, 0.7}) {
+                        effect = std::max(effect, temporal
+                            ? meanDiff(runFrom(defaults, progress), runFrom(changed, progress))
+                            : meanDiff(renderTransition(plugin.id, progress, defaults), renderTransition(plugin.id, progress, changed)));
+                    }
+                }
+                if (effect < 0.3) problems.push_back(plugin.id + ": parameter '" + p.name + "' has no visible effect");
+            }
+            ++checked;
+        }
+        for (const auto& problem : problems) std::printf("transition problem: %s\n", problem.c_str());
+        assert(problems.empty() && checked >= 20);
+        std::printf("[PASS] All %d bundled transitions: endpoints, motion and every parameter verified\n", checked);
+    }
     std::cout << "[PASS] Render mask tests\n";
     return 0;
 }

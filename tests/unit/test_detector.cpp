@@ -1,4 +1,9 @@
 #include "engine/detector.h"
+#include "engine/yolomodel.h"
+
+#include <cstdio>
+#include <fstream>
+#include <filesystem>
 
 #include <algorithm>
 #include <cstddef>
@@ -243,11 +248,98 @@ bool testOptionalYoloModel(
 }
 #endif
 
+// Protobuf helpers to write a minimal ONNX ModelProto for metadata tests.
+void putVarint(std::string& out, uint64_t value) {
+    while (value >= 0x80) {
+        out += static_cast<char>((value & 0x7F) | 0x80);
+        value >>= 7;
+    }
+    out += static_cast<char>(value);
+}
+void putBytes(std::string& out, int field, const std::string& bytes) {
+    putVarint(out, (static_cast<uint64_t>(field) << 3) | 2);
+    putVarint(out, bytes.size());
+    out += bytes;
+}
+std::string metadataEntry(const std::string& key, const std::string& value) {
+    std::string entry;
+    putBytes(entry, 1, key);
+    putBytes(entry, 2, value);
+    return entry;
+}
+std::string writeFakeOnnx(const std::string& name, const std::vector<std::pair<std::string, std::string>>& metadata) {
+    std::string model;
+    putVarint(model, (1 << 3) | 0);  // ir_version
+    putVarint(model, 8);
+    putBytes(model, 2, "pytorch");
+    putBytes(model, 7, std::string(200000, '\x01')); // stand-in graph, skipped by length
+    for (const auto& [key, value] : metadata) putBytes(model, 14, metadataEntry(key, value));
+    const std::string path = (std::filesystem::temp_directory_path() / name).string();
+    std::ofstream(path, std::ios::binary) << model;
+    return path;
+}
+
+bool testModelMetadata() {
+    const auto names = YoloModel::parseNames("{0: 'person', 1: \"traffic light\", 3: 'it\\'s'}");
+    if (!expect(names.size() == 4 && names[0] == "person" && names[1] == "traffic light" && names[2] == "class 2" && names[3] == "it's",
+                "Ultralytics names dict parses with sparse ids and quotes")) return false;
+    if (!expect(YoloModel::parseNames("['cat', 'dog']") == std::vector<std::string>({"cat", "dog"}), "names list form parses")) return false;
+    if (!expect(YoloModel::parseNames("not a dict").empty(), "garbage names are rejected")) return false;
+
+    const std::string custom = writeFakeOnnx("z_test_custom.onnx", {{"task", "detect"}, {"names", "{0: 'drone', 1: 'gate', 2: 'pilot'}"}, {"imgsz", "[640, 640]"}});
+    const YoloModelInfo info = YoloModel::inspect(custom);
+    if (!expect(info.validOnnx, "fake ONNX is recognised")) return false;
+    if (!expect(info.classNames == std::vector<std::string>({"drone", "gate", "pilot"}), "custom class names come from the model metadata")) return false;
+    if (!expect(info.classSource == "ONNX metadata (names)" && info.task == "detect" && info.imageSize == 640, "metadata source/task/imgsz read")) return false;
+
+    const std::string bare = writeFakeOnnx("z_test_bare.onnx", {});
+    const YoloModelInfo bareInfo = YoloModel::inspect(bare);
+    if (!expect(bareInfo.validOnnx && bareInfo.classNames.empty() && bareInfo.classSource.empty(),
+                "a model without metadata reports no names (nothing guessed)")) return false;
+    {
+        std::ofstream sidecar((std::filesystem::temp_directory_path() / "z_test_bare.names").string());
+        sidecar << "alpha\nbeta\n\n";
+    }
+    const YoloModelInfo sidecarInfo = YoloModel::inspect(bare);
+    if (!expect(sidecarInfo.classNames == std::vector<std::string>({"alpha", "beta"}) && sidecarInfo.classSource == "z_test_bare.names",
+                "Darknet .names sidecar is used when present")) return false;
+    std::filesystem::remove(std::filesystem::temp_directory_path() / "z_test_bare.names");
+
+    const std::string notOnnx = (std::filesystem::temp_directory_path() / "z_test_text.onnx").string();
+    std::ofstream(notOnnx) << "hello, this is not a model";
+    if (!expect(!YoloModel::inspect(notOnnx).validOnnx, "a non-ONNX file is reported as unsupported")) return false;
+    if (!expect(!YoloModel::inspect("missing-z-model.onnx").readable, "a missing file is reported")) return false;
+    std::filesystem::remove(custom);
+    std::filesystem::remove(bare);
+    std::filesystem::remove(notOnnx);
+
+    // Real installed models (optional): Z_TEST_YOLO_MODELS=path1;path2
+    if (const char* list = std::getenv("Z_TEST_YOLO_MODELS")) {
+        std::string paths = list;
+        size_t start = 0;
+        while (start <= paths.size()) {
+            const size_t end = paths.find(';', start);
+            const std::string path = paths.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            if (!path.empty()) {
+                const YoloModelInfo real = YoloModel::inspect(path);
+                std::cout << "[INFO] " << path << ": valid=" << real.validOnnx << " classes=" << real.classNames.size()
+                          << " source='" << real.classSource << "' task='" << real.task << "' producer='" << real.producer << "'";
+                if (!real.classNames.empty()) std::cout << " first='" << real.classNames.front() << "' last='" << real.classNames.back() << "'";
+                std::cout << '\n';
+            }
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+    }
+    std::cout << "[PASS] testModelMetadata\n";
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
     std::cout << "=== Running Detector Unit Tests ===\n";
-    const bool passed = testMaskGeometry() && testFallbackTracksAndTrails();
+    const bool passed = testMaskGeometry() && testFallbackTracksAndTrails() && testModelMetadata();
 #ifdef Z_HAS_OPENCV_DNN
     if (!passed) return 1;
     if (!testMissingYoloModelReportsActionableError()) return 1;

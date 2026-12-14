@@ -19,12 +19,18 @@ enum class ExportPixelInput {
     Yuv420   // I420 converted on the GPU (opaque exports)
 };
 
-// One piece of the exported soundtrack: `duration` seconds of `file` from
-// `sourceStart`, or silence when `file` is empty. Segments play back to back.
+
 struct AudioSegment {
     QString file;
     double sourceStart = 0.0;
     double duration = 0.0;
+    double timelineOffset = 0.0;
+    double gain = 1.0;
+    // Fades of the clip this segment comes from (see AudioTimelineSegment).
+    double fadeIn = 0.0;
+    double fadeOut = 0.0;
+    double clipOffset = 0.0;
+    double clipDuration = 0.0;
 };
 
 struct EncoderSpec {

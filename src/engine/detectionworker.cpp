@@ -253,6 +253,11 @@ void DetectionWorker::processModelLoad(const Job& job) {
     result.success = loaded;
     result.modelReady = loaded;
     result.status = loaded ? m_detector.status() : error;
+    result.modelPath = job.sourcePath;
+    if (loaded) {
+        result.classNames = m_detector.classNames();
+        result.classSource = m_detector.classSource();
+    }
     deliver(job, std::move(result));
 }
 

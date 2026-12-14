@@ -17,6 +17,9 @@ public:
     void populateTracks(const std::vector<TimelineTrack>& tracks);
     void selectTrack(int index);
     int getSelectedTrack() const;
+    // Tooltip hints for the clip buttons, from the active shortcut bindings
+    // (empty = unassigned, no key shown).
+    void setShortcutHints(const QString& cutClipKey, const QString& deleteClipKey);
 
 signals:
     void trackSelected(int index);
@@ -30,11 +33,15 @@ signals:
     void deleteClipRequested();
     void hideToggleRequested();
     void lockToggleRequested();
+    void muteToggleRequested();
+    void volumeRequested();
     void renameRequested();
     void duplicateRequested();
 
 private:
     QListWidget* trackList;
+    QPushButton* cutClipButton = nullptr;
+    QPushButton* deleteClipButton = nullptr;
 };
 
 #endif

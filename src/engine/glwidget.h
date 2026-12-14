@@ -90,7 +90,11 @@ public:
     void updateFrame(const DecodedVideoFrame& frame);
     void updateFrame(DecodedVideoFrame&& frame);
     void updateFrame(std::shared_ptr<const DecodedVideoFrame> frame);
-    void updateTransitionFrames(const DecodedVideoFrame& frame1, const DecodedVideoFrame& frame2, double progress, const std::string& transitionPluginId);
+    // Transition parameters are bound as float uniforms by name (each
+    // transition shader declares the uniforms listed in its @param lines).
+    void updateTransitionFrames(const DecodedVideoFrame& frame1, const DecodedVideoFrame& frame2, double progress,
+                                const std::string& transitionPluginId,
+                                const std::vector<std::pair<std::string, float>>& transitionParameters = {});
     void clearFrame();
 
     void setPlaybackTime(double time);
@@ -237,6 +241,7 @@ private:
     DecodedVideoFrame transitionFrame1;
     DecodedVideoFrame transitionFrame2;
     double transitionProgress = 0.0;
+    std::vector<std::pair<std::string, float>> transitionUniforms;
     std::string currentTransitionPlugin;
 
     GLuint videoTexture = 0;

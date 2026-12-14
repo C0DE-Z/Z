@@ -74,6 +74,7 @@ add_test(NAME ProjectTests COMMAND test_project)
 add_executable(test_detector
     unit/test_detector.cpp
     ../src/engine/detector.cpp
+    ../src/engine/yolomodel.cpp
 )
 target_include_directories(test_detector PRIVATE ../src)
 target_link_libraries(test_detector PRIVATE Qt6::Gui)
@@ -136,8 +137,11 @@ add_executable(test_render_masks
     ../src/engine/colourspace.cpp
     ../src/engine/cpueffects.cpp
     ../src/engine/detector.cpp
+    ../src/engine/yolomodel.cpp
     ../src/engine/videoengine.cpp
     ../src/engine/audioengine.cpp
+    ../src/engine/audiosource.cpp
+    ../src/core/audiotimeline.cpp
     ../src/engine/glwidget.cpp
     ../src/engine/maskgenerator.cpp
     ../src/engine/shaders.cpp
@@ -198,8 +202,11 @@ add_executable(bench_export
     ../src/engine/colourspace.cpp
     ../src/engine/cpueffects.cpp
     ../src/engine/detector.cpp
+    ../src/engine/yolomodel.cpp
     ../src/engine/videoengine.cpp
     ../src/engine/audioengine.cpp
+    ../src/engine/audiosource.cpp
+    ../src/core/audiotimeline.cpp
     ../src/engine/glwidget.cpp
     ../src/engine/maskgenerator.cpp
     ../src/engine/shaders.cpp
@@ -268,6 +275,57 @@ if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
     set_tests_properties(EditorTests PROPERTIES ENVIRONMENT
         "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
 endif()
+
+# Timeline editing model (linked selection, group moves, clipboard, links).
+add_executable(test_timelineedit
+    unit/test_timelineedit.cpp
+    ../src/core/timelineedit.cpp
+    ../src/core/project.cpp
+    ../src/core/keyframe.cpp
+    ../src/core/maskpath.cpp
+    ../src/engine/pluginmanager.cpp
+)
+target_include_directories(test_timelineedit PRIVATE ../src)
+target_link_libraries(test_timelineedit PRIVATE Qt6::Core Qt6::Gui OpenGL::GL)
+copy_runtime_dlls_to_target(test_timelineedit)
+add_test(NAME TimelineEditTests COMMAND test_timelineedit)
+
+# Audio playback: timeline segment building, streaming decode, mixing,
+# sample-rate conversion and the real-time ring/clock (device optional).
+add_executable(test_audio
+    unit/test_audio.cpp
+    ../src/core/audiotimeline.cpp
+    ../src/core/project.cpp
+    ../src/core/keyframe.cpp
+    ../src/core/maskpath.cpp
+    ../src/engine/pluginmanager.cpp
+    ../src/engine/audiosource.cpp
+    ../src/engine/audioengine.cpp
+)
+target_include_directories(test_audio PRIVATE ../src)
+target_link_libraries(test_audio PRIVATE Qt6::Core Qt6::Gui OpenGL::GL
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWRESAMPLE PkgConfig::PORTAUDIO)
+copy_runtime_dlls_to_target(test_audio)
+add_test(NAME AudioTests COMMAND test_audio)
+# The device part still runs (callbacks, clock, levels) but writes silence.
+set_tests_properties(AudioTests PROPERTIES ENVIRONMENT "Z_AUDIO_MUTED=1")
+
+# Genuine datamosh transition renderer (needs the FFmpeg CLI; skips without it).
+add_executable(test_transitions
+    unit/test_transitions.cpp
+    ../src/media/datamoshtransition.cpp
+    ../src/media/mediaimporter.cpp
+    ../src/media/exportencoder.cpp
+    ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
+    ../src/engine/cpueffects.cpp
+)
+target_include_directories(test_transitions PRIVATE ../src)
+target_link_libraries(test_transitions PRIVATE Qt6::Core Qt6::Gui
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
+copy_runtime_dlls_to_target(test_transitions)
+add_test(NAME TransitionTests COMMAND test_transitions)
+set_tests_properties(TransitionTests PROPERTIES TIMEOUT 300)
 
 # Effect library organisation: bundled plugin folders, generated default
 # plugins, duplicate plugin ids and the effects browser tree.

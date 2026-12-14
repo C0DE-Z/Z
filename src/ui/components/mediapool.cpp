@@ -21,7 +21,8 @@ MediaPool::MediaPool(QWidget* parent) : QWidget(parent) {
     headerLayout->addWidget(title, 1);
 
     QPushButton* importBtn = new QPushButton("+ Import", this);
-    importBtn->setToolTip("Import video clip (Ctrl+I)");
+    importButton = importBtn;
+    setImportShortcutHint(QString());
     importBtn->setStyleSheet("QPushButton { background: #32101F; border: 1px solid #80324F; color: #FFB8D2; padding: 2px 8px; font-size: 10px; font-weight: bold; border-radius: 3px; } QPushButton:hover { background: #5C1E38; border-color: #FF4F91; color: white; }");
     connect(importBtn, &QPushButton::clicked, this, &MediaPool::importRequested);
     headerLayout->addWidget(importBtn);
@@ -104,4 +105,9 @@ void MediaPool::dropEvent(QDropEvent* event) {
             }
         }
     }
+}
+
+void MediaPool::setImportShortcutHint(const QString& key) {
+    if (!importButton) return;
+    importButton->setToolTip(key.isEmpty() ? QStringLiteral("Import video clip") : QString("Import video clip (%1)").arg(key));
 }

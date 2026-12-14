@@ -26,6 +26,8 @@ public:
     static int getDefaultExportCrf();
     // Minutes between autosave snapshots; 0 turns autosave off.
     static int getAutosaveMinutes();
+    // Audio output device name; empty = system default.
+    static QString getAudioOutputDevice();
 
 public slots:
     void reject() override;
@@ -59,6 +61,9 @@ private:
     // Playback
     QComboBox* playbackQualityCombo = nullptr;
     QCheckBox* fpsOverlayCheck = nullptr;
+    QComboBox* audioDeviceCombo = nullptr;
+    class QLabel* audioStatusLabel = nullptr;
+    void refreshAudioStatus();
 
     // Timeline
     QSpinBox* autosaveSpin = nullptr;
@@ -74,7 +79,7 @@ private:
 
     void loadPreferences();
     void populateShortcutsTable();
-    void saveShortcuts();
+    bool saveShortcuts();
 };
 
 #endif // PREFERENCESDIALOG_H

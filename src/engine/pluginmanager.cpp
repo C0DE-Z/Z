@@ -1,4 +1,5 @@
 #include "pluginmanager.h"
+#include "builtintransitions.h"
 #include <algorithm>
 #include <map>
 #include <QDir>
@@ -36,6 +37,12 @@ void PluginManager::scanPluginsDir(const std::string& path) {
         QString fragPath = fileInfo.absoluteFilePath();
         QString baseName = fileInfo.baseName();
 
+        // Plugins replaced by better implementations (left behind in an
+        // installed plugins folder by older releases) are not listed.
+        if (BuiltinTransitions::isRetiredPluginId(baseName.toStdString())) {
+            qInfo().noquote() << "[Plugins] Ignoring retired plugin" << dir.relativeFilePath(fragPath);
+            continue;
+        }
         QFile fragFile(fragPath);
         if (fragFile.open(QIODevice::ReadOnly)) {
             QTextStream in(&fragFile);
@@ -102,6 +109,31 @@ void PluginManager::scanPluginsDir(const std::string& path) {
             }
         }
     }
+
+    // Codec-level transitions (no shader): listed like any other transition.
+    for (const auto& info : BuiltinTransitions::all()) {
+        plugins.erase(std::remove_if(plugins.begin(), plugins.end(),
+            [&](const ShaderPlugin& p) { return p.id == info.id; }), plugins.end());
+        ShaderPlugin plugin;
+        plugin.id = info.id;
+        plugin.name = info.name;
+        plugin.category = info.category;
+        plugin.description = info.description;
+        plugin.codecTransition = true;
+        for (const auto& p : info.parameters) {
+            ShaderParameter param;
+            param.name = p.name;
+            param.label = p.label;
+            param.minVal = p.minVal;
+            param.maxVal = p.maxVal;
+            param.defaultVal = p.defaultVal;
+            param.currentVal = p.defaultVal;
+            param.isBool = p.isBool;
+            param.curve = AnimationCurve(p.defaultVal);
+            plugin.parameters.push_back(param);
+        }
+        plugins.push_back(std::move(plugin));
+    }
 }
 
 ShaderPlugin* PluginManager::findPlugin(const std::string& id) {
@@ -134,79 +166,9 @@ void PluginManager::createDefaultPlugins(const std::string& path) {
         }
     };
 
-    // --- Transitions ---
-    writeFrag("Transitions/cross_dissolve", R"(#version 330 core
-// @name Cross Dissolve
-// @desc Classic cross dissolve transition
-in vec2 TexCoord;
-out vec4 FragColor;
-
-uniform sampler2D videoTexture;
-uniform sampler2D videoTexture2;
-uniform float progress;
-
-void main() {
-    vec4 c1 = texture(videoTexture, TexCoord);
-    vec4 c2 = texture(videoTexture2, TexCoord);
-    FragColor = mix(c1, c2, progress);
-}
-)");
-
-    writeFrag("Transitions/datamosh_transition", R"(#version 330 core
-// @name Datamosh Transition
-// @desc Pixel sorting and offset datamosh effect
-in vec2 TexCoord;
-out vec4 FragColor;
-
-uniform sampler2D videoTexture;
-uniform sampler2D videoTexture2;
-uniform vec2 resolution;
-uniform float progress;
-
-float luma(vec3 color) { return dot(color, vec3(0.299, 0.587, 0.114)); }
-
-void main() {
-    vec4 c2 = texture(videoTexture2, TexCoord);
-    float stepX = 1.0 / resolution.x;
-    float stepY = 1.0 / resolution.y;
-    float l = luma(texture(videoTexture2, TexCoord - vec2(stepX, 0.0)).rgb);
-    float r = luma(texture(videoTexture2, TexCoord + vec2(stepX, 0.0)).rgb);
-    float u = luma(texture(videoTexture2, TexCoord - vec2(0.0, stepY)).rgb);
-    float d = luma(texture(videoTexture2, TexCoord + vec2(0.0, stepY)).rgb);
-    vec2 gradient = vec2(r - l, d - u);
-    vec2 displacedUV = TexCoord + gradient * progress * 0.5;
-    float blocks = 64.0 - progress * 48.0; 
-    vec2 blockUV = floor(displacedUV * blocks) / blocks;
-    vec4 moshedC1 = texture(videoTexture, blockUV);
-    float blend = smoothstep(0.8, 1.0, progress);
-    FragColor = mix(moshedC1, c2, blend);
-}
-)");
-
-    writeFrag("Transitions/glitch_slide", R"(#version 330 core
-// @name Glitch Slide Transition
-// @desc Horizontal slice distortion transition
-// @param progress Progress 0.0 1.0 0.5
-in vec2 TexCoord;
-out vec4 FragColor;
-
-uniform sampler2D videoTexture;
-uniform sampler2D videoTexture2;
-uniform float progress;
-
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
-
-void main() {
-    vec2 uv1 = TexCoord;
-    vec2 uv2 = TexCoord;
-    float offset = hash(vec2(floor(TexCoord.y * 30.0), progress)) * 0.2 * sin(progress * 3.14159);
-    uv1.x -= progress + offset;
-    uv2.x += (1.0 - progress) + offset;
-    vec4 c1 = (uv1.x >= 0.0 && uv1.x <= 1.0) ? texture(videoTexture, uv1) : vec4(0.0);
-    vec4 c2 = (uv2.x >= 0.0 && uv2.x <= 1.0) ? texture(videoTexture2, uv2) : vec4(0.0);
-    FragColor = mix(c1, c2, smoothstep(0.4, 0.6, progress));
-}
-)");
+    // Transitions are bundled in plugins/Transitions/<Category>/ (and the
+    // codec-level datamosh transitions are built in, see builtintransitions.h);
+    // no fallback copies are generated here, so old versions never shadow them.
 
     // --- Retro Gaming / Xbox 360 ---
     writeFrag("Retro Gaming/Xbox 360/xbox360_blades", R"(#version 330 core

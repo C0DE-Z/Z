@@ -128,15 +128,14 @@ void EffectsBrowser::populateEffects() {
         return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
     };
     std::sort(effects.begin(), effects.end(), byCategoryThenName);
-    std::sort(transitions.begin(), transitions.end(), [](const Entry& a, const Entry& b) {
-        return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
-    });
+    std::sort(transitions.begin(), transitions.end(), byCategoryThenName);
 
     for (const auto& entry : effects) {
         addItem(getOrCreateFolder(effectsFolder, entry.category), entry.name, entry.id, entry.description);
     }
+    // "Transitions/Glitch" -> Transitions > Glitch.
     for (const auto& entry : transitions) {
-        addItem(transitionsFolder, entry.name, entry.id, entry.description);
+        addItem(getOrCreateFolder(transitionsFolder, entry.category.section('/', 1)), entry.name, entry.id, entry.description);
     }
 
     effectsTree->expandItem(effectsFolder);
