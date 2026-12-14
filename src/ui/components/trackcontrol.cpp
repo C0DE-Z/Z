@@ -1,6 +1,7 @@
 #include "trackcontrol.h"
 #include <QGridLayout>
 #include <QColor>
+#include <cmath>
 
 TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     this->setObjectName("tracksContainer");
@@ -28,10 +29,12 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     QPushButton* upTrackButton = new QPushButton("Move Up", toolbar);
     QPushButton* downTrackButton = new QPushButton("Move Down", toolbar);
     QPushButton* deleteTrackButton = new QPushButton("Del Track", toolbar);
-    QPushButton* cutClipButton = new QPushButton("Cut Clip", toolbar);
-    QPushButton* deleteClipButton = new QPushButton("Del Clip", toolbar);
+    cutClipButton = new QPushButton("Cut Clip", toolbar);
+    deleteClipButton = new QPushButton("Del Clip", toolbar);
     QPushButton* hideButton = new QPushButton("Hide", toolbar);
     QPushButton* lockButton = new QPushButton("Lock", toolbar);
+    QPushButton* muteButton = new QPushButton("Mute", toolbar);
+    QPushButton* volumeButton = new QPushButton("Volume", toolbar);
     QPushButton* renameButton = new QPushButton("Rename", toolbar);
     QPushButton* duplicateButton = new QPushButton("Duplicate", toolbar);
 
@@ -40,8 +43,9 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     upTrackButton->setToolTip("Move selected track up");
     downTrackButton->setToolTip("Move selected track down");
     deleteTrackButton->setToolTip("Delete selected track");
-    cutClipButton->setToolTip("Cut clip at playhead (C)");
-    deleteClipButton->setToolTip("Delete selected clip (Del)");
+    setShortcutHints(QString(), QString());
+    muteButton->setToolTip("Mute/unmute the selected track's audio in playback and export");
+    volumeButton->setToolTip("Set the selected track's audio volume (dB)");
     hideButton->setToolTip("Show/hide the selected video track in Preview and export");
     lockButton->setToolTip("Lock/unlock the selected track against edits");
     renameButton->setToolTip("Rename the selected track");
@@ -54,6 +58,8 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     toolbarLayout->addWidget(deleteTrackButton, 0, 4);
     toolbarLayout->addWidget(cutClipButton, 1, 0, 1, 2);
     toolbarLayout->addWidget(deleteClipButton, 1, 2, 1, 2);
+    toolbarLayout->addWidget(muteButton, 1, 4);
+    toolbarLayout->addWidget(volumeButton, 3, 0, 1, 5);
     toolbarLayout->addWidget(hideButton, 2, 0);
     toolbarLayout->addWidget(lockButton, 2, 1);
     toolbarLayout->addWidget(renameButton, 2, 2);
@@ -71,6 +77,8 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
     connect(deleteClipButton, &QPushButton::clicked, this, &TrackControl::deleteClipRequested);
     connect(hideButton, &QPushButton::clicked, this, &TrackControl::hideToggleRequested);
     connect(lockButton, &QPushButton::clicked, this, &TrackControl::lockToggleRequested);
+    connect(muteButton, &QPushButton::clicked, this, &TrackControl::muteToggleRequested);
+    connect(volumeButton, &QPushButton::clicked, this, &TrackControl::volumeRequested);
     connect(renameButton, &QPushButton::clicked, this, &TrackControl::renameRequested);
     connect(duplicateButton, &QPushButton::clicked, this, &TrackControl::duplicateRequested);
     connect(trackList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) { emit renameRequested(); });
@@ -91,6 +99,10 @@ void TrackControl::populateTracks(const std::vector<TimelineTrack>& tracks) {
         QString text = QString("%1%2  %3").arg(prefix).arg(number).arg(name);
         if (track.hidden) text += "  · hidden";
         if (track.locked) text += "  · locked";
+        if (track.muted) text += "  · muted";
+        if (std::abs(track.volume - 1.0) > 1e-6) {
+            text += QString("  · %1 dB").arg(track.volume > 0.0 ? 20.0 * std::log10(track.volume) : -60.0, 0, 'f', 1);
+        }
         auto* item = new QListWidgetItem(text, trackList);
         if (track.hidden) item->setForeground(QColor("#6E6870"));
     }
@@ -108,4 +120,12 @@ void TrackControl::selectTrack(int index) {
 
 int TrackControl::getSelectedTrack() const {
     return trackList->currentRow();
+}
+
+void TrackControl::setShortcutHints(const QString& cutClipKey, const QString& deleteClipKey) {
+    const auto hint = [](const QString& text, const QString& key) {
+        return key.isEmpty() ? text : QString("%1 (%2)").arg(text, key);
+    };
+    if (cutClipButton) cutClipButton->setToolTip(hint("Cut the selected clip (and its linked clips) at the playhead", cutClipKey));
+    if (deleteClipButton) deleteClipButton->setToolTip(hint("Delete the selected clips", deleteClipKey));
 }

@@ -142,6 +142,12 @@ QPoint EditorHarness::clipPoint(int trackIndex, int clipIndex, double offsetSeco
     return {w.timelinePanel->timeToX(t), 25 + trackIndex * 35 + 10};
 }
 
+QPoint EditorHarness::clipEdgePoint(int trackIndex, int clipIndex, bool rightEdge) const {
+    const auto& clip = Project::instance().getTracks()[trackIndex].clips[clipIndex];
+    const double t = rightEdge ? clip.timelineStart + clip.sourceDuration : clip.timelineStart;
+    return {w.timelinePanel->timeToX(t) + (rightEdge ? -1 : 1), 25 + trackIndex * 35 + 10};
+}
+
 QPoint EditorHarness::rulerPoint(double timelineTime) const {
     return {w.timelinePanel->timeToX(timelineTime), 10};
 }
@@ -150,6 +156,25 @@ void EditorHarness::click(QWidget* target, const QPoint& pos) {
     QMouseEvent press(QEvent::MouseButtonPress, pos, target->mapToGlobal(pos), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(target, &press);
     QMouseEvent release(QEvent::MouseButtonRelease, pos, target->mapToGlobal(pos), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(target, &release);
+}
+
+void EditorHarness::clickWith(QWidget* target, const QPoint& pos, Qt::KeyboardModifiers modifiers) {
+    QMouseEvent press(QEvent::MouseButtonPress, pos, target->mapToGlobal(pos), Qt::LeftButton, Qt::LeftButton, modifiers);
+    QApplication::sendEvent(target, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, pos, target->mapToGlobal(pos), Qt::LeftButton, Qt::NoButton, modifiers);
+    QApplication::sendEvent(target, &release);
+}
+
+void EditorHarness::drag(QWidget* target, const QPoint& from, const QPoint& to, Qt::KeyboardModifiers modifiers) {
+    QMouseEvent press(QEvent::MouseButtonPress, from, target->mapToGlobal(from), Qt::LeftButton, Qt::LeftButton, modifiers);
+    QApplication::sendEvent(target, &press);
+    for (int step = 1; step <= 5; ++step) {
+        const QPoint p = from + (to - from) * step / 5;
+        QMouseEvent move(QEvent::MouseMove, p, target->mapToGlobal(p), Qt::NoButton, Qt::LeftButton, modifiers);
+        QApplication::sendEvent(target, &move);
+    }
+    QMouseEvent release(QEvent::MouseButtonRelease, to, target->mapToGlobal(to), Qt::LeftButton, Qt::NoButton, modifiers);
     QApplication::sendEvent(target, &release);
 }
 

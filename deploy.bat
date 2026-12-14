@@ -20,7 +20,6 @@ if not exist "%MINGW%\windeployqt6.exe" (
     exit /b 1
 )
 
-echo === Building latest Z Video Editor ===
 if exist "%BUILD%" rmdir /s /q "%BUILD%"
 cmake -S . -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=OFF -DCMAKE_CXX_COMPILER="%MINGW%\c++.exe" -DCMAKE_PREFIX_PATH="C:\msys64\mingw64"
 if errorlevel 1 (
@@ -39,7 +38,6 @@ if not exist "%EXE%" (
     exit /b 1
 )
 
-echo === Bundling Z Video Editor with all required DLLs ===
 if exist %OUT% rmdir /s /q %OUT%
 mkdir "%OUT%"
 if errorlevel 1 exit /b 1
@@ -47,5 +45,4 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 
 echo.
-echo === Done! Fresh distributable build is in: %OUT%\ ===
 exit /b 0

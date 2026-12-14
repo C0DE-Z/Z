@@ -1,5 +1,16 @@
 #include "shortcutmanager.h"
 #include <QSettings>
+#include <QCoreApplication>
+
+namespace {
+
+QString appSettingsOrg() {
+    return QCoreApplication::organizationName().isEmpty() ? QStringLiteral("Z-Creative") : QCoreApplication::organizationName();
+}
+QString appSettingsApp() {
+    return QCoreApplication::applicationName().isEmpty() ? QStringLiteral("Z") : QCoreApplication::applicationName();
+}
+}
 
 ShortcutManager::ShortcutManager() {
     initialize();
@@ -19,8 +30,18 @@ void ShortcutManager::initialize() {
         {"playback.clear_inout", "Playback", "Clear In/Out Range", "Ctrl+Shift+X", "Ctrl+Shift+X"},
 
         // Edit
-        {"edit.cut_clip", "Edit", "Cut Clip at Playhead", "C", "Ctrl+K"},
+        {"edit.cut_clip", "Edit", "Cut Clip at Playhead", "Ctrl+K", "Ctrl+K"},
         {"edit.delete_clip", "Edit", "Delete Selected", "Delete", "Delete"},
+        {"edit.cut_selection", "Edit", "Cut Selected Clips", "Ctrl+X", "Ctrl+X"},
+        {"edit.copy", "Edit", "Copy Selected Clips", "Ctrl+C", "Ctrl+C"},
+        {"edit.paste", "Edit", "Paste Clips at Playhead", "Ctrl+V", "Ctrl+V"},
+        {"edit.duplicate", "Edit", "Duplicate Selected Clips", "Ctrl+D", "Ctrl+D"},
+        {"edit.select_all", "Edit", "Select All Clips", "Ctrl+A", "Ctrl+A"},
+        {"edit.deselect", "Edit", "Deselect All", "Ctrl+Shift+A", "Ctrl+Shift+A"},
+        {"edit.nudge_left", "Edit", "Nudge Selection Left 1 Frame", "Alt+Left", "Alt+Left"},
+        {"edit.nudge_right", "Edit", "Nudge Selection Right 1 Frame", "Alt+Right", "Alt+Right"},
+        {"edit.link", "Edit", "Link Clips", "Ctrl+L", "Ctrl+L"},
+        {"edit.unlink", "Edit", "Unlink Clips", "Ctrl+Shift+L", "Ctrl+Shift+L"},
         {"edit.undo", "Edit", "Undo", "Ctrl+Z", "Ctrl+Z"},
         {"edit.redo", "Edit", "Redo", "Ctrl+Shift+Z", "Ctrl+Shift+Z"},
         {"edit.preferences", "Edit", "Preferences", "Ctrl+,", "Ctrl+,"},
@@ -44,7 +65,7 @@ void ShortcutManager::initialize() {
 }
 
 void ShortcutManager::loadFromSettings() {
-    QSettings settings("Z-Creative", "Z");
+    QSettings settings(appSettingsOrg(), appSettingsApp());
     settings.beginGroup("Shortcuts");
     for (auto& def : definitions) {
         if (settings.contains(def.id)) {
@@ -55,7 +76,7 @@ void ShortcutManager::loadFromSettings() {
 }
 
 void ShortcutManager::saveToSettings() {
-    QSettings settings("Z-Creative", "Z");
+    QSettings settings(appSettingsOrg(), appSettingsApp());
     settings.beginGroup("Shortcuts");
     for (const auto& def : definitions) {
         settings.setValue(def.id, def.currentKey);
@@ -87,4 +108,27 @@ void ShortcutManager::setShortcut(const QString& id, const QKeySequence& sequenc
     if (it != idToIndex.end()) {
         definitions[it.value()].currentKey = sequence.toString(QKeySequence::PortableText);
     }
+}
+
+QString ShortcutManager::displayText(const QString& id) const {
+    return getShortcut(id).toString(QKeySequence::NativeText);
+}
+
+QString ShortcutManager::withShortcut(const QString& text, const QString& id) const {
+    const QString key = displayText(id);
+    return key.isEmpty() ? text : QString("%1 (%2)").arg(text, key);
+}
+
+QStringList ShortcutManager::conflicts() const {
+    QStringList result;
+    for (size_t i = 0; i < definitions.size(); ++i) {
+        const QKeySequence a = getShortcut(definitions[i].id);
+        if (a.isEmpty()) continue;
+        for (size_t j = i + 1; j < definitions.size(); ++j) {
+            if (getShortcut(definitions[j].id) == a) {
+                result << QString("%1 and %2 (%3)").arg(definitions[i].name, definitions[j].name, a.toString(QKeySequence::NativeText));
+            }
+        }
+    }
+    return result;
 }

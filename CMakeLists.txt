@@ -45,17 +45,22 @@ set(Z_SOURCES
     src/core/appstate.cpp
     src/core/recovery.cpp
     src/core/shortcutmanager.cpp
+    src/core/audiotimeline.cpp
+    src/core/timelineedit.cpp
     src/media/mediaimporter.cpp
     src/media/mediaexporter.cpp
     src/media/exportencoder.cpp
+    src/media/datamoshtransition.cpp
     src/engine/pluginmanager.cpp
     src/engine/videodecoder.cpp
     src/engine/colourspace.cpp
     src/engine/cpueffects.cpp
     src/engine/detector.cpp
+    src/engine/yolomodel.cpp
     src/engine/detectionworker.cpp
     src/engine/videoengine.cpp
     src/engine/audioengine.cpp
+    src/engine/audiosource.cpp
     src/engine/glwidget.cpp
     src/engine/maskgenerator.cpp
     src/engine/shaders.cpp
@@ -81,9 +86,12 @@ set(Z_HEADERS
     src/core/appstate.h
     src/core/recovery.h
     src/core/shortcutmanager.h
+    src/core/audiotimeline.h
+    src/core/timelineedit.h
     src/media/mediaimporter.h
     src/media/mediaexporter.h
     src/media/exportencoder.h
+    src/media/datamoshtransition.h
     src/engine/pluginmanager.h
     src/engine/renderbackend.h
     src/engine/videoframe.h
@@ -91,9 +99,11 @@ set(Z_HEADERS
     src/engine/colourspace.h
     src/engine/cpueffects.h
     src/engine/detector.h
+    src/engine/yolomodel.h
     src/engine/detectionworker.h
     src/engine/videoengine.h
     src/engine/audioengine.h
+    src/engine/audiosource.h
     src/engine/glwidget.h
     src/engine/maskgenerator.h
     src/engine/compositing.h

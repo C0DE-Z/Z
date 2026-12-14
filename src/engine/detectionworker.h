@@ -55,6 +55,10 @@ struct DetectionWorkerResult {
     bool cancelled = false;
     bool modelReady = false;
     std::string status;
+    // ModelLoaded: the loaded model and its classes (index = class id).
+    std::string modelPath;
+    std::vector<std::string> classNames;
+    std::string classSource; // empty when names are numbered placeholders
     std::vector<DetectionBox> detections;
     std::vector<uint8_t> mask;
 };

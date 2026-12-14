@@ -7,6 +7,7 @@
 // generated defaults landing in different folders from the shipped ones.
 
 #include "engine/builtineffects.h"
+#include "engine/builtintransitions.h"
 #include "engine/pluginmanager.h"
 #include "ui/components/effectsbrowser.h"
 
@@ -101,8 +102,13 @@ void checkDuplicateIdsPreferNewest() {
     const QDateTime now = QDateTime::currentDateTime();
     writeFrag(temp.path() + "/Old Folder/dup.frag", "Old copy", now.addDays(-30));
     writeFrag(temp.path() + "/New Folder/dup.frag", "New copy", now.addSecs(-60));
+    // A leftover copy of the retired shader "datamosh" transition is ignored.
+    writeFrag(temp.path() + "/Transitions/datamosh_transition.frag", "Datamosh Transition", now);
     PluginManager::instance().scanPluginsDir(temp.path().toStdString());
-    assert(PluginManager::instance().getPlugins().size() == 1);
+    // One shader plugin plus the built-in codec transitions.
+    assert(PluginManager::instance().getPlugins().size() == 1 + BuiltinTransitions::all().size());
+    assert(!plugin("datamosh_transition"));
+    assert(plugin("datamosh_melt") && plugin("datamosh_melt")->codecTransition);
     assert(plugin("dup")->name == "New copy" && plugin("dup")->category == "New Folder");
 
     // The rule is the modification time, not the folder name.
@@ -151,7 +157,24 @@ void checkBrowserTree(const QString& pluginsDir) {
     assert(where("cpu_xor") == "Effects/Bitwise Logic/XOR (Legacy CPU)");
     assert(where("gpu_xor") == "Effects/Bitwise Logic/XOR (Modern GPU)");
     assert(where("optical_smear") == "Effects/Motion & Audio/Optical Smear");
-    assert(where("cross_dissolve") == "Transitions/Cross Dissolve");
+    assert(where("cross_dissolve") == "Transitions/Basic/Cross Dissolve");
+    assert(where("datamosh_melt") == "Transitions/Datamosh/Datamosh Melt");
+    assert(where("datamosh_bloom_transition") == "Transitions/Datamosh/Datamosh Bloom");
+    assert(ids.count("datamosh_transition") == 0); // retired shader imitation
+    // Every bundled transition shader declares a uniform for each parameter.
+    for (const auto& plugin : PluginManager::instance().getPlugins()) {
+        if (!QString::fromStdString(plugin.category).startsWith("Transitions") || plugin.codecTransition) continue;
+        QFile file(QString::fromStdString(plugin.fragmentShaderPath));
+        assert(file.open(QIODevice::ReadOnly));
+        const QString source = QString::fromUtf8(file.readAll());
+        for (const auto& param : plugin.parameters) {
+            if (!source.contains(QString("uniform float %1;").arg(QString::fromStdString(param.name)))) {
+                std::printf("%s: parameter %s has no uniform\n", plugin.id.c_str(), param.name.c_str());
+                assert(false);
+            }
+        }
+        assert(plugin.description != "No description");
+    }
     assert(ids.count("object_mask") == 0);
 
     // Legacy and modern variants sit next to each other.

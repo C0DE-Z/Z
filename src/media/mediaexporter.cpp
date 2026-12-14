@@ -1,4 +1,5 @@
 #include "mediaexporter.h"
+#include "core/audiotimeline.h"
 #include "engine/videoengine.h"
 #include "core/project.h"
 #include "utils/logging.h"
@@ -154,59 +155,26 @@ private:
 }
 
 namespace {
-// The audio the preview plays at each moment of [start, start + duration):
-// the clip on the top-most audio track (or, in projects without audio tracks,
-// the top-most video track) under the playhead. Returned as back-to-back
-// segments; empty when the range has no audio at all.
+// The soundtrack of [start, start + duration): every audible clip, as the
+// preview mixer plays it (AudioTimeline::build), rebased to the export start.
+// Clips whose media has no audio stream are left out. Empty when silent.
 std::vector<AudioSegment> timelineAudioSegments(double start, double duration) {
-    const auto& tracks = Project::instance().getTracks();
-    const bool dedicatedAudio = std::any_of(tracks.begin(), tracks.end(), [](const TimelineTrack& track) {
-        return track.type == TimelineTrackType::Audio;
-    });
-    const auto clipAt = [&](double time) -> const ProjectClip* {
-        for (auto it = tracks.rbegin(); it != tracks.rend(); ++it) {
-            if (it->type != TimelineTrackType::Audio && dedicatedAudio) continue;
-            for (const auto& clip : it->clips) {
-                if (time >= clip.timelineStart && time < clip.timelineStart + clip.sourceDuration) return &clip;
-            }
-        }
-        return nullptr;
-    };
-    const double end = start + duration;
-    std::vector<double> cuts{start, end};
-    for (const auto& track : tracks) {
-        for (const auto& clip : track.clips) {
-            for (const double edge : {clip.timelineStart, clip.timelineStart + clip.sourceDuration}) {
-                if (edge > start && edge < end) cuts.push_back(edge);
-            }
-        }
-    }
-    std::sort(cuts.begin(), cuts.end());
     std::vector<AudioSegment> segments;
-    bool anyAudio = false;
-    for (size_t k = 0; k + 1 < cuts.size(); ++k) {
-        const double a = cuts[k];
-        const double b = cuts[k + 1];
-        if (b - a < 1e-6) continue;
+    const auto timeline = AudioTimeline::clipToRange(AudioTimeline::build(Project::instance().getTracks()), start, duration);
+    for (const AudioTimelineSegment& clip : timeline) {
+        if (!VideoEngine::instance().hasAudioStream(clip.mediaId)) continue;
         AudioSegment segment;
-        segment.duration = b - a;
-        if (const ProjectClip* clip = clipAt(0.5 * (a + b))) {
-            const std::string mediaId = clip->mediaId.empty() ? clip->id : clip->mediaId;
-            if (VideoEngine::instance().hasAudioStream(mediaId)) {
-                segment.file = QString::fromStdString(clip->filePath);
-                segment.sourceStart = clip->sourceStart + (a - clip->timelineStart);
-                anyAudio = true;
-            }
-        }
-        if (!segments.empty() && segments.back().file == segment.file &&
-            (segment.file.isEmpty() ||
-             std::abs(segments.back().sourceStart + segments.back().duration - segment.sourceStart) < 1e-4)) {
-            segments.back().duration += segment.duration;
-        } else {
-            segments.push_back(segment);
-        }
+        segment.file = QString::fromStdString(clip.filePath);
+        segment.sourceStart = clip.sourceStart;
+        segment.duration = clip.duration;
+        segment.timelineOffset = clip.timelineStart;
+        segment.gain = clip.gain;
+        segment.fadeIn = clip.fadeIn;
+        segment.fadeOut = clip.fadeOut;
+        segment.clipOffset = clip.clipOffset;
+        segment.clipDuration = clip.clipDuration;
+        segments.push_back(segment);
     }
-    if (!anyAudio) segments.clear();
     return segments;
 }
 } // namespace
@@ -359,9 +327,7 @@ void MediaExporter::exportVideo(
         settings.preserveAlpha = false;
     }
 
-    // Opaque exports are converted to YUV 4:2:0 on the GPU (2.7x less data
-    // through the pipe, no conversion in FFmpeg). Alpha and CPU-drawn
-    // detection overlays keep the RGBA path.
+   
     EncoderSpec spec;
     spec.width = exportW;
     spec.height = exportH;
@@ -381,8 +347,7 @@ void MediaExporter::exportVideo(
         qWarning() << "NVENC requested but unavailable; exporting with x264.";
     }
     if (settings.includeAudio) {
-        // The soundtrack follows the edited timeline (what the preview
-        // plays), not the active clip's source file.
+
         spec.audioSegments = timelineAudioSegments(settings.startTime, settings.duration);
         spec.duration = settings.duration;
     }

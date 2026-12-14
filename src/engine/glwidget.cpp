@@ -611,12 +611,14 @@ void GLWidget::updateFrame(std::shared_ptr<const DecodedVideoFrame> frame) {
     update();
 }
 
-void GLWidget::updateTransitionFrames(const DecodedVideoFrame& f1, const DecodedVideoFrame& f2, double progress, const std::string& pluginId) {
+void GLWidget::updateTransitionFrames(const DecodedVideoFrame& f1, const DecodedVideoFrame& f2, double progress, const std::string& pluginId,
+                                      const std::vector<std::pair<std::string, float>>& parameters) {
     std::lock_guard<std::mutex> lock(m_frameMutex);
     sharedCurrentFrame.reset();
     transitionFrame1 = f1;
     transitionFrame2 = f2;
     transitionProgress = progress;
+    transitionUniforms = parameters;
     currentTransitionPlugin = pluginId;
     isTransitioning = true;
     hasNewFrame = true;
@@ -2255,7 +2257,7 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
 
     if (isTransitioning) {
         ShaderPlugin* plugin = PluginManager::instance().findPlugin(currentTransitionPlugin);
-        if (plugin) {
+        if (plugin && !plugin->codecTransition) {
             compileCustomPluginShader(*plugin);
             if (plugin->isCompiled && plugin->shaderProgram > 0) {
                 writeFbo->bind();
@@ -2274,10 +2276,23 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, videoTexture2);
 
+                // Temporal transitions read the previous output frame.
+                const GLint feedbackLoc = uniformLocation(plugin->shaderProgram, "feedbackTexture");
+                if (feedbackLoc != -1 && fboFeedback) {
+                    glActiveTexture(GL_TEXTURE2);
+                    glBindTexture(GL_TEXTURE_2D, fboFeedback->texture());
+                    glUniform1i(feedbackLoc, 2);
+                }
+
                 GLint progressLoc = uniformLocation(plugin->shaderProgram, "progress");
                 if (progressLoc != -1) glUniform1f(progressLoc, (float)transitionProgress);
 
                 bindRichUniforms(plugin->shaderProgram);
+                for (const auto& [name, value] : transitionUniforms) {
+                    if (name == "progress") continue; // driven by the timeline, never a user value
+                    const GLint loc = uniformLocation(plugin->shaderProgram, name.c_str());
+                    if (loc != -1) glUniform1f(loc, value);
+                }
 
                 renderQuad();
 

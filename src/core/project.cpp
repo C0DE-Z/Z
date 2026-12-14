@@ -1,5 +1,6 @@
 #include "engine/pluginmanager.h"
 #include "project.h"
+#include "engine/builtintransitions.h"
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -341,6 +342,8 @@ void Project::fromJson(const QJsonObject& root) {
             ? TimelineTrackType::Audio : TimelineTrackType::Video;
         track.hidden = trackObj.value("hidden").toBool(false);
         track.locked = trackObj.value("locked").toBool(false);
+        track.muted = trackObj.value("muted").toBool(false);
+        track.volume = std::clamp(trackObj.value("volume").toDouble(1.0), 0.0, 4.0);
         const QJsonArray layerEffectsArray = trackObj.value("layerEffects").toArray();
         for (int e = 0; e < layerEffectsArray.size(); ++e) {
             track.layerEffects.push_back(effectFromJson(layerEffectsArray[e].toObject(),
@@ -364,6 +367,9 @@ void Project::fromJson(const QJsonObject& root) {
             clip.sourceStart = clipObj.value("sourceStart").toDouble();
             clip.sourceDuration = clipObj.value("sourceDuration").toDouble();
             clip.timelineStart = clipObj.value("timelineStart").toDouble();
+            clip.volume = std::clamp(clipObj.value("volume").toDouble(1.0), 0.0, 4.0);
+            clip.fadeIn = std::max(0.0, clipObj.value("fadeIn").toDouble(0.0));
+            clip.fadeOut = std::max(0.0, clipObj.value("fadeOut").toDouble(0.0));
             clip.useClipEffects = clipObj.value("useClipEffects").toBool(false);
 
             QJsonArray clipEffectsArray = clipObj.value("effects").toArray();
@@ -457,9 +463,11 @@ void Project::fromJson(const QJsonObject& root) {
             transition.duration = transObj.value("duration").toDouble(1.0);
             transition.cutTime = transObj.value("cutTime").toDouble(0.0);
             transition.alignment = transObj.value("alignment").toString("center").toStdString();
+            const bool migratedDatamosh = BuiltinTransitions::isRetiredPluginId(transition.pluginId);
+            if (migratedDatamosh) transition.pluginId = "datamosh_melt";
 
             QJsonArray paramsArray = transObj.value("parameters").toArray();
-            for (int k = 0; k < paramsArray.size(); ++k) {
+            for (int k = 0; !migratedDatamosh && k < paramsArray.size(); ++k) {
                 QJsonObject paramObj = paramsArray[k].toObject();
                 ShaderParameter param;
                 param.name = paramObj.value("name").toString().toStdString();
@@ -573,6 +581,8 @@ QJsonObject Project::toJson() const {
         trackObj["type"] = track.type == TimelineTrackType::Audio ? "audio" : "video";
         if (track.hidden) trackObj["hidden"] = true;
         if (track.locked) trackObj["locked"] = true;
+        if (track.muted) trackObj["muted"] = true;
+        if (std::abs(track.volume - 1.0) > 1e-9) trackObj["volume"] = track.volume;
         if (!track.layerEffects.empty()) {
             QJsonArray layerEffectsArray;
             for (const auto& effect : track.layerEffects) layerEffectsArray.append(effectToJson(effect));
@@ -596,6 +606,9 @@ QJsonObject Project::toJson() const {
             clipObj["sourceStart"] = clip.sourceStart;
             clipObj["sourceDuration"] = clip.sourceDuration;
             clipObj["timelineStart"] = clip.timelineStart;
+            if (std::abs(clip.volume - 1.0) > 1e-9) clipObj["volume"] = clip.volume;
+            if (clip.fadeIn > 0.0) clipObj["fadeIn"] = clip.fadeIn;
+            if (clip.fadeOut > 0.0) clipObj["fadeOut"] = clip.fadeOut;
             clipObj["useClipEffects"] = clip.useClipEffects;
 
             QJsonArray clipEffectsArray;

@@ -75,7 +75,14 @@ public:
     // transition button that opens a menu).
     QPoint clipPoint(int trackIndex, int clipIndex, double offsetSeconds = -1.0) const;
     QPoint rulerPoint(double timelineTime) const;
+    QPoint clipEdgePoint(int trackIndex, int clipIndex, bool rightEdge) const;
     void click(QWidget* target, const QPoint& pos);
+    // Press at `from`, move to `to` in a few steps, release (with modifiers).
+    void drag(QWidget* target, const QPoint& from, const QPoint& to, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
+    void clickWith(QWidget* target, const QPoint& pos, Qt::KeyboardModifiers modifiers);
+    void editCommand(const QString& command) { w.runEditCommand(command); }
+    void deleteSelection() { w.deleteSelectedClip(); }
+    QAction* undo() const { return w.undoAct; }
 
     static bool covers(double pts, double sourceTime, double fps);
 

@@ -55,38 +55,47 @@ QStringList buildArguments(const EncoderSpec& spec) {
       << "-s" << QString("%1x%2").arg(spec.width).arg(spec.height)
       << "-r" << QString::number(spec.fps);
     if (spec.input == ExportPixelInput::Yuv420) {
-        // The GPU already produced limited-range YUV with this matrix. Say so
-        // on the input: with only the output tagged, FFmpeg inserts an
-        // automatic scale pass (unknown -> bt709/tv) on every frame, which
-        // cost ~10% of export throughput.
         a << "-colorspace" << matrixName << "-color_primaries" << matrixName
           << "-color_trc" << matrixName << "-color_range" << "tv";
     }
     a << "-i" << "pipe:0";
     if (!spec.audioSegments.empty()) {
-        // Each segment is its own input with input-side seeking (fast and
-        // sample accurate for audio); silence comes from anullsrc. The pieces
-        // are concatenated in order, so the soundtrack follows the edit.
+
         QStringList filters;
-        QString concatInputs;
+        QString mixInputs;
         int inputIndex = 1;
         int segmentIndex = 0;
         for (const AudioSegment& segment : spec.audioSegments) {
-            if (segment.duration <= 0.0) continue;
+            if (segment.duration <= 0.0 || segment.file.isEmpty()) continue;
             const QString label = QString("s%1").arg(segmentIndex++);
             const QString duration = QString::number(segment.duration, 'f', 6);
-            if (segment.file.isEmpty()) {
-                filters << QString("anullsrc=r=48000:cl=stereo,atrim=duration=%1[%2]").arg(duration, label);
-            } else {
-                a << "-ss" << QString::number(segment.sourceStart, 'f', 6) << "-t" << duration << "-i" << segment.file;
-                filters << QString("[%1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                                   "apad=whole_dur=%2,atrim=duration=%2,asetpts=PTS-STARTPTS[%3]")
-                               .arg(inputIndex++).arg(duration, label);
+            const qint64 delayMs = std::max<qint64>(0, qRound64(segment.timelineOffset * 1000.0));
+            a << "-ss" << QString::number(segment.sourceStart, 'f', 6) << "-t" << duration << "-i" << segment.file;
+            QString gainExpr = QString::number(segment.gain, 'f', 6);
+            const QString clipT = QString("(t+%1)").arg(QString::number(segment.clipOffset, 'f', 6));
+            if (segment.fadeIn > 1e-6) {
+                gainExpr += QString("*min(1,max(0,%1/%2))").arg(clipT, QString::number(segment.fadeIn, 'f', 6));
             }
-            concatInputs += "[" + label + "]";
+            if (segment.fadeOut > 1e-6) {
+                gainExpr += QString("*min(1,max(0,(%1-%2)/%3))").arg(QString::number(segment.clipDuration, 'f', 6), clipT,
+                                                                   QString::number(segment.fadeOut, 'f', 6));
+            }
+            const QString gainFilter = (segment.fadeIn > 1e-6 || segment.fadeOut > 1e-6)
+                ? QString("aeval='val(0)*%1|val(1)*%1':c=same").arg(gainExpr)
+                : QString("volume=%1").arg(gainExpr);
+            filters << QString("[%1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                               "atrim=duration=%2,asetpts=PTS-STARTPTS,%3,adelay=%4:all=1[%5]")
+                           .arg(inputIndex++).arg(duration).arg(gainFilter).arg(delayMs).arg(label);
+            mixInputs += "[" + label + "]";
         }
         if (segmentIndex > 0) {
-            filters << QString("%1concat=n=%2:v=0:a=1[aout]").arg(concatInputs).arg(segmentIndex);
+            const QString total = QString::number(std::max(spec.duration, 0.001), 'f', 6);
+            if (segmentIndex == 1) {
+                filters << QString("%1apad,atrim=duration=%2[aout]").arg(mixInputs, total);
+            } else {
+                filters << QString("%1amix=inputs=%2:normalize=0:dropout_transition=0,apad,atrim=duration=%3[aout]")
+                               .arg(mixInputs).arg(segmentIndex).arg(total);
+            }
             a << "-filter_complex" << filters.join(';')
               << "-map" << "0:v:0" << "-map" << "[aout]"
               << "-c:a" << "aac" << "-b:a" << "192k";
@@ -104,8 +113,7 @@ QStringList buildArguments(const EncoderSpec& spec) {
     } else {
         a << "-map" << "0:v:0";
     }
-    // Colour: RGBA input is converted by FFmpeg with the same matrix the GPU
-    // path uses, and every output is tagged so players decode what Z showed.
+
     if (spec.input == ExportPixelInput::Rgba) {
         a << "-vf" << QString("scale=out_color_matrix=%1:out_range=tv").arg(bt709 ? "bt709" : "bt601");
     }

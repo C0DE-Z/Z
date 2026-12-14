@@ -1,9 +1,11 @@
 #include "core/project.h"
 #include "engine/pluginmanager.h"
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <QFile>
 #include <QDir>
+#include <QDirIterator>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -23,7 +25,14 @@ void testDefaultPluginsPreserveEdits() {
     auto& pm = PluginManager::instance();
     pm.createDefaultPlugins(tempDir.path().toStdString());
 
-    QFile plugin(tempDir.filePath("Transitions/cross_dissolve.frag"));
+    // Transitions are no longer generated (they ship in plugins/Transitions);
+    // use any generated default shader.
+    QString generated;
+    QDirIterator it(tempDir.path(), {"*.frag"}, QDir::Files, QDirIterator::Subdirectories);
+    if (it.hasNext()) generated = it.next();
+    assert(!generated.isEmpty());
+    assert(!generated.contains("/Transitions/"));
+    QFile plugin(generated);
     bool opened = plugin.open(QIODevice::WriteOnly | QIODevice::Truncate);
     assert(opened);
     plugin.write("// customized shader\n");
@@ -514,9 +523,24 @@ void testLayerEffectsAndMasksPersist() {
     std::cout << "[PASS] testLayerEffectsAndMasksPersist\n";
 }
 
+void testRetiredDatamoshTransitionMigrates() {
+    QJsonObject transition{{"id", "t1"}, {"pluginId", "datamosh_transition"}, {"leftClipId", "a"}, {"rightClipId", "b"},
+                           {"duration", 1.5}, {"cutTime", 4.0},
+                           {"parameters", QJsonArray{QJsonObject{{"name", "progress"}, {"value", 0.5}}}}};
+    QJsonObject track{{"id", 1}, {"name", "V1"}, {"type", "video"}, {"clips", QJsonArray{}}, {"transitions", QJsonArray{transition}}};
+    Project::instance().fromJson(QJsonObject{{"tracks", QJsonArray{track}}});
+    const auto& t = Project::instance().getTracks().at(0).transitions.at(0);
+    assert(t.pluginId == "datamosh_melt");
+    assert(t.parameters.empty()); // old shader parameters don't apply to the codec transition
+    assert(std::abs(t.duration - 1.5) < 1e-9);
+    Project::instance().clear();
+    std::cout << "[PASS] testRetiredDatamoshTransitionMigrates\n";
+}
+
 int main() {
     std::cout << "=== Running Project Serialization and Cut Precision Unit Tests ===\n";
     testProjectSaveFailure();
+    testRetiredDatamoshTransitionMigrates();
     testDefaultPluginsPreserveEdits();
     testProjectSerialization();
     testAudioTrackAndLegacyCompatibility();

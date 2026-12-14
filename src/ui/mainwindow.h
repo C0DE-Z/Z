@@ -17,6 +17,9 @@
 #include <QThreadPool>
 #include "core/project.h"
 #include "core/recovery.h"
+#include "core/audiotimeline.h"
+#include "core/timelineedit.h"
+#include "media/datamoshtransition.h"
 #include "engine/glwidget.h"
 #include "ui/components/timeline.h"
 #include "ui/components/inspector.h"
@@ -60,6 +63,7 @@ private slots:
     void exportVideo();
     void togglePlayback();
     void onPlaybackTimer();
+    void syncAudioTimeline();
 
     void onClipSelected(const QString& clipId);
     void onTimelineScrubbed(double time);
@@ -102,7 +106,9 @@ private:
     QElapsedTimer playbackWallClock;
     double playbackStartPlayhead = 0.0;
     double lastAudioPlayhead = -1.0;
-    int audioStallCount = 0;
+    qint64 lastAudioAdvanceMs = 0;
+    bool playbackUsesWallClock = false;
+    std::vector<AudioTimelineSegment> lastAudioTimeline;
     std::thread importThread;
     std::thread datamoshProxyThread;
     std::set<std::string> datamoshProxyInProgress;
@@ -142,7 +148,6 @@ private:
 
     QString selectedClipId;
     QString activeClipId;
-    QString activeAudioClipId;
     QString activeFilePath;
 
     GLWidget* glWidget = nullptr;
@@ -216,7 +221,34 @@ private:
     QComboBox* detectionShapeCombo = nullptr;
     QComboBox* detectionOverlayStyleCombo = nullptr;
     QComboBox* detectionColorModeCombo = nullptr;
-    QLineEdit* yoloModelPathEdit = nullptr;
+    // Installed YOLO models (discovered, remembered, loaded).
+    struct YoloModelEntry {
+        enum class State { Available, Missing, Unsupported, Loading, Loaded, Failed };
+        QString path;
+        QString name;
+        State state = State::Available;
+        QString detail;          // error, or "80 classes (ONNX metadata)"
+        int classCount = 0;      // from metadata; 0 = unknown until loaded
+        QString classSource;
+    };
+    std::vector<YoloModelEntry> yoloModels;
+    QComboBox* yoloModelCombo = nullptr;
+    QPushButton* yoloLoadModelButton = nullptr;
+    QLabel* yoloModelInfoLabel = nullptr;
+    QLabel* detectionClassSourceLabel = nullptr;
+    QString loadedYoloModelPath;
+    QString loadingYoloModelPath;
+    bool yoloAutoLoadAttempted = false;
+    bool yoloDiscoveryRunning = false;
+    QStringList yoloModelSearchFolders() const;
+    void refreshYoloModels();
+    void populateYoloModelCombo(const QString& select);
+    void updateYoloModelInfo();
+    void loadSelectedYoloModel();
+    void autoLoadRememberedYoloModel();
+    void rememberYoloModel(const QString& path);
+    void setDetectionClasses(const std::vector<std::string>& names, const QString& source, const QString& state);
+    YoloModelEntry* yoloModelEntry(const QString& path);
     QLineEdit* detectionClassFilterEdit = nullptr;
     QListWidget* detectionClassList = nullptr;
     QPushButton* detectEntireClipButton = nullptr;
@@ -300,6 +332,66 @@ private:
     QAction* zoomInAct = nullptr;
     QAction* zoomOutAct = nullptr;
     QAction* zoomFitAct = nullptr;
+    QAction* cutSelectionAct = nullptr;
+    QAction* copyAct = nullptr;
+    QAction* pasteAct = nullptr;
+    QAction* duplicateAct = nullptr;
+    QAction* selectAllAct = nullptr;
+    QAction* deselectAct = nullptr;
+    QAction* nudgeLeftAct = nullptr;
+    QAction* nudgeRightAct = nullptr;
+    QAction* linkAct = nullptr;
+    QAction* unlinkAct = nullptr;
+
+    // Tooltips that show an action's active shortcut, refreshed whenever
+    // the bindings change (ShortcutManager is the only source of keys).
+    struct ShortcutTooltip {
+        QPointer<QWidget> widget;
+        QString text;
+        QString shortcutId;
+    };
+    std::vector<ShortcutTooltip> shortcutTooltips;
+    void bindShortcutTooltip(QWidget* widget, const QString& text, const QString& shortcutId);
+    void refreshShortcutHints();
+
+    // Transitions: shader parameters, codec (datamosh) transition cache.
+    struct CodecTransitionState {
+        enum class Stage { Rendering, Ready, Failed };
+        QString key;
+        QString path;
+        std::string mediaId;
+        Stage stage = Stage::Rendering;
+        double progress = 0.0;
+        QString stageText;
+        QString error;
+        std::shared_ptr<std::atomic_bool> cancel;
+    };
+    std::map<QString, CodecTransitionState> codecTransitions; // by cache key
+    QThreadPool codecTransitionPool;
+    bool updatingTransitionLabels = false;
+    std::vector<std::pair<std::string, float>> transitionUniformValues(const ProjectTransition& transition) const;
+    bool codecTransitionRequest(const ProjectTransition& transition, const ProjectClip& left, const ProjectClip& right,
+                                DatamoshTransition::Request& request, double& windowStart) const;
+    CodecTransitionState* ensureCodecTransition(const DatamoshTransition::Request& request);
+    void updateTransitionStatusLabels();
+    bool prepareCodecTransitionsForExport();
+    void editTransition(int trackIndex, int transIndex);
+
+    // Timeline selection editing (see core/timelineedit.h).
+    TimelineEdit::Clipboard clipClipboard;
+    std::vector<TimelineTrack> dragBaseTracks;
+    std::set<std::string> dragSelection;
+    bool selectionDragActive = false;
+    bool selectionDragUndoPending = false;
+    bool trimLeftEdge = false;
+    std::set<std::string> currentSelection() const;
+    void applySelection(const std::set<std::string>& ids, const std::string& primary);
+    void syncSelectionAfterModelChange();
+    void afterTimelineEdit();
+    void runEditCommand(const QString& command);
+    void nudgeSelection(int frames);
+    void setSelectionVolume();
+    void setSelectedTrackVolume();
 
     void createActions();
     void createMenus();
@@ -351,6 +443,7 @@ private:
     void updateEffectMaskBadges();
     void toggleSelectedTrackHidden();
     void toggleSelectedTrackLocked();
+    void toggleSelectedTrackMuted();
     void renameSelectedTrack();
     void duplicateSelectedTrack();
     bool rejectIfTrackLocked(int trackIndex);

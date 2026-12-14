@@ -1,5 +1,6 @@
 #include "preferencesdialog.h"
 #include "core/shortcutmanager.h"
+#include "engine/audioengine.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -84,6 +85,22 @@ PreferencesDialog::PreferencesDialog(QWidget* parent) : QDialog(parent) {
 
     fpsOverlayCheck = new QCheckBox("Show HUD overlay by default", playbackTab);
     playbackLayout->addRow("", fpsOverlayCheck);
+
+    audioDeviceCombo = new QComboBox(playbackTab);
+    audioDeviceCombo->addItem("System default", QString());
+    for (const auto& device : AudioEngine::instance().outputDevices()) {
+        const QString name = QString::fromStdString(device.name);
+        QString label = QString("%1  (%2 ch, %3 Hz)").arg(name).arg(device.maxOutputChannels).arg(device.defaultSampleRate, 0, 'f', 0);
+        if (device.isDefault) label += "  · default";
+        audioDeviceCombo->addItem(label, name);
+    }
+    audioDeviceCombo->setToolTip("Device used for timeline playback. Z plays at the device's own sample rate.");
+    playbackLayout->addRow("Audio Output:", audioDeviceCombo);
+    audioStatusLabel = new QLabel(playbackTab);
+    audioStatusLabel->setWordWrap(true);
+    audioStatusLabel->setStyleSheet("color: #918B92; font-size: 10px;");
+    playbackLayout->addRow("", audioStatusLabel);
+    refreshAudioStatus();
 
     tabWidget->addTab(playbackTab, "Playback & Audio");
 
@@ -189,15 +206,34 @@ void PreferencesDialog::populateShortcutsTable() {
         catItem->setFlags(catItem->flags() & ~Qt::ItemIsEditable);
         shortcutsTable->setItem(row, 1, catItem);
 
-        QKeySequenceEdit* keyEdit = new QKeySequenceEdit(QKeySequence(def.currentKey), shortcutsTable);
+        QKeySequenceEdit* keyEdit = new QKeySequenceEdit(QKeySequence(def.currentKey, QKeySequence::PortableText), shortcutsTable);
+        keyEdit->setClearButtonEnabled(true); // unassigned actions show no key anywhere
+        keyEdit->setMaximumSequenceLength(1);
         keyEdit->setStyleSheet("QKeySequenceEdit { background: #19191F; color: #FFB8D2; border: 1px solid #4E4E58; border-radius: 3px; padding: 2px 6px; font-weight: bold; } QKeySequenceEdit:focus { border-color: #FF4F91; }");
         shortcutsTable->setCellWidget(row, 2, keyEdit);
     }
 }
 
-void PreferencesDialog::saveShortcuts() {
-    if (!shortcutsTable) return;
+bool PreferencesDialog::saveShortcuts() {
+    if (!shortcutsTable) return true;
     const auto& defs = ShortcutManager::instance().getDefinitions();
+    // One key may trigger only one action; otherwise Qt fires neither.
+    QMap<QString, QString> owners;
+    QStringList conflicts;
+    for (int row = 0; row < static_cast<int>(defs.size()) && row < shortcutsTable->rowCount(); ++row) {
+        QKeySequenceEdit* keyEdit = qobject_cast<QKeySequenceEdit*>(shortcutsTable->cellWidget(row, 2));
+        if (!keyEdit || keyEdit->keySequence().isEmpty()) continue;
+        const QString key = keyEdit->keySequence().toString(QKeySequence::NativeText);
+        if (owners.contains(key)) conflicts << QString("%1: %2 and %3").arg(key, owners.value(key), defs[row].name);
+        else owners.insert(key, defs[row].name);
+    }
+    if (!conflicts.isEmpty()) {
+        tabWidget->setCurrentWidget(shortcutsTable->parentWidget());
+        QMessageBox::warning(this, "Shortcut Conflict",
+            "Each shortcut can only be assigned to one action:\n\n" + conflicts.join("\n") +
+            "\n\nChange or clear one of them (select the field and press Backspace) before saving.");
+        return false;
+    }
     for (int row = 0; row < static_cast<int>(defs.size()) && row < shortcutsTable->rowCount(); ++row) {
         QKeySequenceEdit* keyEdit = qobject_cast<QKeySequenceEdit*>(shortcutsTable->cellWidget(row, 2));
         if (keyEdit) {
@@ -205,6 +241,7 @@ void PreferencesDialog::saveShortcuts() {
         }
     }
     ShortcutManager::instance().saveToSettings();
+    return true;
 }
 
 void PreferencesDialog::loadPreferences() {
@@ -214,6 +251,15 @@ void PreferencesDialog::loadPreferences() {
     if (qualIdx >= 0) playbackQualityCombo->setCurrentIndex(qualIdx);
 
     fpsOverlayCheck->setChecked(settings.value("Playback/ShowFpsOverlay", true).toBool());
+    const QString audioDevice = settings.value("Audio/OutputDevice").toString();
+    const int audioIndex = audioDeviceCombo->findData(audioDevice);
+    if (audioIndex >= 0) {
+        audioDeviceCombo->setCurrentIndex(audioIndex);
+    } else if (!audioDevice.isEmpty()) {
+        // Remembered device is not connected right now: keep it selectable.
+        audioDeviceCombo->addItem(audioDevice + "  · not connected", audioDevice);
+        audioDeviceCombo->setCurrentIndex(audioDeviceCombo->count() - 1);
+    }
     autosaveSpin->setValue(settings.value("General/AutoSaveMinutes", 2).toInt());
 
     snapDistanceSpin->setValue(settings.value("Timeline/SnapDistancePx", 15).toInt());
@@ -233,6 +279,19 @@ void PreferencesDialog::savePreferences() {
     settings.setValue("Playback/QualityScale", playbackQualityCombo->currentData().toInt());
     settings.setValue("Playback/ShowFpsOverlay", fpsOverlayCheck->isChecked());
     settings.remove("Playback/AudioBuffer");
+    const QString audioDevice = audioDeviceCombo->currentData().toString();
+    if (audioDevice != settings.value("Audio/OutputDevice").toString() ||
+        QString::fromStdString(AudioEngine::instance().outputDeviceName()).isEmpty()) {
+        settings.setValue("Audio/OutputDevice", audioDevice);
+        if (!AudioEngine::instance().setOutputDevice(audioDevice.toStdString())) {
+            const auto status = AudioEngine::instance().status();
+            QMessageBox::warning(this, "Audio Output",
+                QString("Could not open \"%1\". %2")
+                    .arg(audioDevice.isEmpty() ? QStringLiteral("the default device") : audioDevice,
+                         status.streamOpen ? QString("Using \"%1\" instead.").arg(QString::fromStdString(status.deviceName))
+                                           : QString::fromStdString(status.error)));
+        }
+    }
 
     settings.setValue("Timeline/SnapDistancePx", snapDistanceSpin->value());
     settings.setValue("Timeline/TimecodeFormat", timecodeFormatCombo->currentIndex());
@@ -240,7 +299,7 @@ void PreferencesDialog::savePreferences() {
     settings.setValue("Export/Resolution", exportResCombo->currentText());
     settings.setValue("Export/Crf", exportQualityCombo->currentData().toInt());
 
-    saveShortcuts();
+    if (!saveShortcuts()) return;
 
     if (!editingTheme.builtIn) {
         QString error;
@@ -466,6 +525,22 @@ QString PreferencesDialog::getDefaultExportResolution() {
 
 int PreferencesDialog::getAutosaveMinutes() {
     return std::clamp(QSettings("Z-Creative", "Z").value("General/AutoSaveMinutes", 2).toInt(), 0, 60);
+}
+
+void PreferencesDialog::refreshAudioStatus() {
+    if (!audioStatusLabel) return;
+    const auto status = AudioEngine::instance().status();
+    if (!status.streamOpen) {
+        audioStatusLabel->setText("No audio output: " + QString::fromStdString(status.error.empty() ? "device unavailable" : status.error));
+        return;
+    }
+    audioStatusLabel->setText(QString("Playing through %1 (%2), %3 Hz, %4 ch, %5 ms output latency.")
+        .arg(QString::fromStdString(status.deviceName), QString::fromStdString(status.hostApi))
+        .arg(status.sampleRate, 0, 'f', 0).arg(status.channels).arg(status.outputLatency * 1000.0, 0, 'f', 0));
+}
+
+QString PreferencesDialog::getAudioOutputDevice() {
+    return QSettings("Z-Creative", "Z").value("Audio/OutputDevice").toString();
 }
 
 int PreferencesDialog::getDefaultExportCrf() {

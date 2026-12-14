@@ -12,6 +12,9 @@
 #include "core/logging.h"
 #include "core/project.h"
 #include "core/recovery.h"
+#include "core/shortcutmanager.h"
+#include "engine/audioengine.h"
+#include <QPushButton>
 #include "engine/glwidget.h"
 #include "engine/pluginmanager.h"
 #include "engine/videodecoder.h"
@@ -794,6 +797,181 @@ void testShutdownDuringWork(EditorHarness& h, const QString& dir, const Media& m
 
 } // namespace
 
+
+// ------------------------------------------------------------ editing systems overhaul
+
+double clipStart(const std::string& id) {
+    for (const auto& t : Project::instance().getTracks())
+        for (const auto& c : t.clips)
+            if (c.id == id) return c.timelineStart;
+    return -1.0;
+}
+
+void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const Media& media) {
+    TimelineTrack v = track(1);
+    TimelineTrack a = track(2, TimelineTrackType::Audio);
+    ProjectClip video = clip(media.tone, "v", 0.0, 3.0, 1.0);
+    ProjectClip audio = clip(media.tone, "va", 0.0, 3.0, 1.0);
+    video.linkId = audio.linkId = "L1";
+    v.clips.push_back(video);
+    v.clips.push_back(clip(media.flash, "w", 0.0, 2.0, 6.0));
+    a.clips.push_back(audio);
+    CHECK(h.openProject(writeProjectFile(dir + "/linked.json", {v, a})), "open linked project");
+    Timeline* tl = h.timeline();
+    h.pump(200);
+
+    // Selecting either side selects both.
+    h.click(tl, h.clipPoint(1, 0, 1.0));
+    CHECK(tl->selectedClips() == std::set<std::string>({"v", "va"}), "clicking the audio clip selects the linked pair");
+
+    // Dragging one side moves both, in sync, as one undo step.
+    const QPoint from = h.clipPoint(0, 0, 1.0);
+    h.drag(tl, from, from + QPoint(60, 0), Qt::ShiftModifier); // Shift: no snapping
+    h.pump(100);
+    const double moved = clipStart("v") - 1.0;
+    CHECK(moved > 0.5 && std::abs(clipStart("va") - clipStart("v")) < 1e-9, "linked pair moved together");
+    h.undo()->trigger();
+    h.pump(100);
+    CHECK(std::abs(clipStart("v") - 1.0) < 1e-9 && std::abs(clipStart("va") - 1.0) < 1e-9, "one undo restores the pair");
+    CHECK(tl->selectedClips().size() == 2, "selection survives undo");
+
+    // Ctrl+click adds the other clip; the group keeps its spacing.
+    h.clickWith(tl, h.clipPoint(0, 1, 1.0), Qt::ControlModifier);
+    CHECK(tl->selectedClips().size() == 3, "Ctrl+click adds to the selection");
+    h.drag(tl, h.clipPoint(0, 0, 1.0), h.clipPoint(0, 0, 1.0) + QPoint(40, 0), Qt::ShiftModifier);
+    h.pump(100);
+    CHECK(std::abs((clipStart("w") - clipStart("v")) - 5.0) < 1e-6 && clipStart("v") > 1.0, "group move keeps relative spacing");
+    h.undo()->trigger();
+    h.pump(100);
+
+    // Linked trim: dragging the video's right edge trims the audio too.
+    {
+        double durationV = 0.0;
+        double durationA = 0.0;
+        const auto durations = [&] {
+            for (const auto& t : Project::instance().getTracks())
+                for (const auto& c : t.clips) {
+                    if (c.id == "v") durationV = c.sourceDuration;
+                    if (c.id == "va") durationA = c.sourceDuration;
+                }
+        };
+        const QPoint edge = h.clipEdgePoint(0, 0, true);
+        h.drag(tl, edge, edge - QPoint(20, 0), Qt::ShiftModifier);
+        h.pump(100);
+        durations();
+        std::printf("trim: video %.3f s, audio %.3f s\n", durationV, durationA);
+        CHECK(durationV < 2.95 && std::abs(durationV - durationA) < 1e-9, "linked right-edge trim keeps audio and video equal");
+        h.undo()->trigger();
+        h.pump(100);
+        durations();
+        CHECK(std::abs(durationV - 3.0) < 1e-9 && std::abs(durationA - 3.0) < 1e-9, "undo restores the trim");
+    }
+
+    // Marquee: drag over empty space at the top of both tracks' clips.
+    tl->clearSelection();
+    const QPoint emptyStart = h.clipPoint(0, 0, -1.0) + QPoint(-30, -8);
+    h.drag(tl, QPoint(85, emptyStart.y()), h.clipPoint(1, 0, 2.0));
+    CHECK(tl->selectedClips() == std::set<std::string>({"v", "va"}), "selection box selects the clips it touches");
+
+    // Unlink, then each side selects alone; relink.
+    h.click(tl, h.clipPoint(0, 0, 1.0));
+    h.editCommand("unlink");
+    h.click(tl, h.clipPoint(0, 0, 1.0));
+    CHECK(tl->selectedClips() == std::set<std::string>({"v"}), "after unlinking, the video clip selects alone");
+    h.clickWith(tl, h.clipPoint(1, 0, 1.0), Qt::ControlModifier);
+    h.editCommand("link");
+    h.click(tl, h.clipPoint(0, 1, 1.0));
+    h.click(tl, h.clipPoint(0, 0, 1.0));
+    CHECK(tl->selectedClips() == std::set<std::string>({"v", "va"}), "relinked clips select together");
+
+    // Copy/paste keeps the pair linked to each other only.
+    h.editCommand("copy");
+    h.scrub(10.0);
+    h.editCommand("paste");
+    h.pump(100);
+    const auto pasted = tl->selectedClips();
+    CHECK(pasted.size() == 2 && !pasted.count("v") && !pasted.count("va"), "paste creates a new pair and selects it");
+    std::set<std::string> pastedLinks;
+    for (const auto& t : Project::instance().getTracks())
+        for (const auto& c : t.clips)
+            if (pasted.count(c.id)) pastedLinks.insert(c.linkId);
+    CHECK(pastedLinks.size() == 1 && !pastedLinks.begin()->empty(), "pasted clips share one new link");
+
+    // Delete removes the whole selection; undo brings it back.
+    h.deleteSelection();
+    h.pump(100);
+    int count = 0;
+    for (const auto& t : Project::instance().getTracks()) count += static_cast<int>(t.clips.size());
+    CHECK(count == 3, "delete removed both pasted clips");
+    h.undo()->trigger();
+    h.pump(100);
+    count = 0;
+    for (const auto& t : Project::instance().getTracks()) count += static_cast<int>(t.clips.size());
+    CHECK(count == 5, "undo restored them");
+
+    // Save and reopen keeps link groups.
+    CHECK(h.saveProjectTo(dir + "/linked_saved.json"), "save");
+    CHECK(h.openProject(dir + "/linked_saved.json"), "reopen");
+    h.click(h.timeline(), h.clipPoint(1, 0, 1.0));
+    CHECK(h.timeline()->selectedClips() == std::set<std::string>({"v", "va"}), "links survive save and reopen");
+    h.markSaved();
+    pass("Timeline linking, multi-selection, group move, clipboard, undo, persistence");
+}
+
+void testShortcutTooltips(EditorHarness& h) {
+    QPushButton* cutButton = nullptr;
+    for (QPushButton* button : h.window().findChildren<QPushButton*>()) {
+        if (button->text() == "Cut Clip") cutButton = button;
+    }
+    CHECK(cutButton != nullptr, "Cut Clip button exists");
+    if (!cutButton) return;
+    auto& sm = ShortcutManager::instance();
+    const QKeySequence original = sm.getShortcut("edit.cut_clip");
+    CHECK(cutButton->toolTip().contains(original.toString(QKeySequence::NativeText)), "tooltip shows the active binding");
+    CHECK(!cutButton->toolTip().contains("(C)") || original.toString() == "C", "no stale hardcoded key");
+    sm.setShortcut("edit.cut_clip", QKeySequence("Shift+B"));
+    sm.saveToSettings();
+    CHECK(cutButton->toolTip().contains("Shift+B"), "tooltip follows a changed binding without restart");
+    CHECK(h.cutAction()->shortcut() == QKeySequence("Shift+B"), "the action uses the same binding");
+    sm.setShortcut("edit.cut_clip", QKeySequence());
+    sm.saveToSettings();
+    CHECK(cutButton->toolTip().endsWith("at the playhead"), "an unassigned shortcut shows no key");
+    sm.setShortcut("edit.cut_clip", original);
+    sm.saveToSettings();
+    CHECK(sm.conflicts().isEmpty(), "default bindings have no conflicts");
+    pass("Shortcut tooltips follow the preferences");
+}
+
+void testAudioPlaybackInEditor(EditorHarness& h, const QString& dir, const Media& media) {
+    TimelineTrack v = track(1);
+    TimelineTrack a = track(2, TimelineTrackType::Audio);
+    v.clips.push_back(clip(media.tone, "v", 0.0, 4.0, 0.0));
+    a.clips.push_back(clip(media.tone, "a1", 0.0, 4.0, 0.0));
+    a.clips.push_back(clip(media.tone, "a2", 1.0, 2.0, 1.0)); // overlapping second clip
+    CHECK(h.openProject(writeProjectFile(dir + "/audio.json", {v, a})), "open audio project");
+    h.scrub(0.0);
+    const auto before = AudioEngine::instance().status();
+    CHECK(before.segmentCount == 2, "both audio clips are in the playback mix");
+    if (!before.streamOpen) {
+        std::printf("[SKIP] Audio playback in editor (no output device: %s)\n", before.error.c_str());
+        return;
+    }
+    h.togglePlayback();
+    h.pump(1500);
+    const double playhead = h.playhead();
+    const auto during = AudioEngine::instance().status();
+    h.togglePlayback();
+    std::printf("audio in editor: playhead %.3f s after 1.5 s, callbacks %llu, audible %llu, underruns %llu\n", playhead,
+                static_cast<unsigned long long>(during.callbacks - before.callbacks),
+                static_cast<unsigned long long>(during.audibleCallbacks - before.audibleCallbacks),
+                static_cast<unsigned long long>(during.underruns - before.underruns));
+    CHECK(during.audibleCallbacks > before.audibleCallbacks + 10, "timeline audio reached the device");
+    CHECK(playhead > 1.0 && playhead < 1.7, "playhead follows the audio clock");
+    CHECK(during.underruns == before.underruns, "no underruns, including where the second clip starts");
+    h.markSaved();
+    pass("Audio plays inside the editor (mixed timeline clips)");
+}
+
 int main(int argc, char** argv) {
     QApplication::setOrganizationName("Z-Creative");
     QApplication::setApplicationName("Z-EditorTest"); // own settings, logs and recovery folder
@@ -855,6 +1033,9 @@ int main(int argc, char** argv) {
         if (wants("invalid")) testInvalidData(h, dir, media);
         if (wants("quality")) testQualitySwitchDuringDecode(h, dir);
         if (wants("variants")) testEffectVariants(h, dir, media);
+        if (wants("timeline")) testTimelineLinkingAndSelection(h, dir, media);
+        if (wants("shortcuts")) testShortcutTooltips(h);
+        if (wants("audio")) testAudioPlaybackInEditor(h, dir, media);
         if (wants("stress")) testStressAndMemory(h, dir, media);
         if (wants("shutdown")) testShutdownDuringWork(h, dir, media);
     }
