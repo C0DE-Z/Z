@@ -290,6 +290,50 @@ void main() {
 }
 )";
 
+// Export: converts the rendered RGBA frame to planar YUV 4:2:0 (I420) on the
+// GPU, flattened onto black and flipped to top-down rows, so the CPU reads back
+// 1.5 bytes per pixel instead of 4 and FFmpeg needs no conversion. Uses BT.601
+// limited-range coefficients and 2x2 chroma averaging, matching what FFmpeg's
+// rgba -> yuv420p conversion produced before. Output is a linear byte buffer
+// laid out in rows of `frameSize.x` bytes (Y plane, then U, then V).
+const char* yuvExportShaderSource = R"(#version 330 core
+out vec4 FragColor;
+uniform sampler2D sourceTexture;
+uniform ivec2 frameSize;
+uniform int flattenAlpha;
+// Limited-range coefficients of the output matrix (BT.709 for HD, BT.601 for
+// SD; see engine/colourspace.h). RGB in 0..1.
+uniform vec3 yCoef;
+uniform vec3 uCoef;
+uniform vec3 vCoef;
+vec3 fetchRgb(int x, int y) {
+    vec4 c = texelFetch(sourceTexture, ivec2(x, frameSize.y - 1 - y), 0);
+    return flattenAlpha != 0 ? c.rgb * c.a : c.rgb;
+}
+void main() {
+    int W = frameSize.x;
+    int H = frameSize.y;
+    int L = int(gl_FragCoord.y) * W + int(gl_FragCoord.x);
+    int ySize = W * H;
+    int cW = W / 2;
+    int cSize = cW * (H / 2);
+    float v;
+    if (L < ySize) {
+        vec3 c = fetchRgb(L % W, L / W);
+        v = 16.0 + dot(yCoef, c);
+    } else {
+        int j = L - ySize;
+        bool isV = j >= cSize;
+        if (isV) j -= cSize;
+        int ux = 2 * (j % cW);
+        int uy = 2 * (j / cW);
+        vec3 c = 0.25 * (fetchRgb(ux, uy) + fetchRgb(ux + 1, uy) + fetchRgb(ux, uy + 1) + fetchRgb(ux + 1, uy + 1));
+        v = isV ? 128.0 + dot(vCoef, c) : 128.0 + dot(uCoef, c);
+    }
+    FragColor = vec4(clamp(v, 0.0, 255.0) / 255.0, 0.0, 0.0, 1.0);
+}
+)";
+
 const char* milkdropShaderSource = R"(#version 330 core
 in vec2 TexCoord;
 out vec4 FragColor;

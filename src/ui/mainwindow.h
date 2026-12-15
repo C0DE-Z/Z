@@ -13,7 +13,13 @@
 #include <QDockWidget>
 #include <QMenu>
 #include <QByteArray>
+#include <QDateTime>
+#include <QThreadPool>
 #include "core/project.h"
+#include "core/recovery.h"
+#include "core/audiotimeline.h"
+#include "core/timelineedit.h"
+#include "media/datamoshtransition.h"
 #include "engine/glwidget.h"
 #include "ui/components/timeline.h"
 #include "ui/components/inspector.h"
@@ -27,8 +33,10 @@
 #include <QLineEdit>
 #include <QComboBox>
 #include <QElapsedTimer>
+#include <QProgressBar>
 #include <QNetworkAccessManager>
 #include <QPointer>
+#include <atomic>
 #include <thread>
 #include <set>
 #include <map>
@@ -41,6 +49,9 @@ class QSaveFile;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
+    // In-process editor tests and benchmarks (tests/editor) drive the real
+    // window through its private slots and members.
+    friend class EditorHarness;
 public:
     MainWindow(QWidget *parent = nullptr);
     ~MainWindow();
@@ -53,6 +64,7 @@ private slots:
     void exportVideo();
     void togglePlayback();
     void onPlaybackTimer();
+    void syncAudioTimeline();
 
     void onClipSelected(const QString& clipId);
     void onTimelineScrubbed(double time);
@@ -95,10 +107,35 @@ private:
     QElapsedTimer playbackWallClock;
     double playbackStartPlayhead = 0.0;
     double lastAudioPlayhead = -1.0;
-    int audioStallCount = 0;
+    qint64 lastAudioAdvanceMs = 0;
+    bool playbackUsesWallClock = false;
+    std::vector<AudioTimelineSegment> lastAudioTimeline;
     std::thread importThread;
     std::thread datamoshProxyThread;
     std::set<std::string> datamoshProxyInProgress;
+    // Where preview frames came from: exact cache hit, nearest cached frame
+    // (playback only), or a synchronous decode on the UI thread. Read by the
+    // editor tests and benchmarks; cheap counters otherwise.
+    struct PreviewFrameStats {
+        int exact = 0;
+        int nearest = 0; // late: an earlier frame held while the exact one decodes
+        int synchronous = 0;
+        int missing = 0;
+        double synchronousMsTotal = 0.0;
+        double synchronousMsMax = 0.0;
+        int deferred = 0; // paused seeks handed to the async worker
+        int watchdogDecodes = 0; // deferred frames that had to be decoded on the UI thread
+    };
+    PreviewFrameStats previewFrameStats;
+    // Paused preview waiting for a frame that the async worker is decoding
+    // (a seek too expensive to do on the UI thread). The previous frame stays
+    // on screen with a "Loading frame" indicator until the exact one arrives.
+    std::atomic<bool> previewPending{false};
+    QTimer* pendingPreviewWatchdog = nullptr;
+    std::string pendingPreviewClipKey;
+    double pendingPreviewSourceTime = 0.0;
+    void setPreviewPending(bool pending, const std::string& clipKey = {}, double sourceTime = 0.0);
+    void onPreviewFrameReady(const std::string& clipKey, double timestamp);
     QString currentProjectPath;
     QByteArray savedProjectSnapshot;
     bool projectModified = false;
@@ -112,7 +149,6 @@ private:
 
     QString selectedClipId;
     QString activeClipId;
-    QString activeAudioClipId;
     QString activeFilePath;
 
     GLWidget* glWidget = nullptr;
@@ -186,9 +222,38 @@ private:
     QComboBox* detectionShapeCombo = nullptr;
     QComboBox* detectionOverlayStyleCombo = nullptr;
     QComboBox* detectionColorModeCombo = nullptr;
-    QLineEdit* yoloModelPathEdit = nullptr;
+    // Installed YOLO models (discovered, remembered, loaded).
+    struct YoloModelEntry {
+        enum class State { Available, Missing, Unsupported, Loading, Loaded, Failed };
+        QString path;
+        QString name;
+        State state = State::Available;
+        QString detail;          // error, or "80 classes (ONNX metadata)"
+        std::vector<std::string> classNames; // metadata preview until the worker loads it
+        QString classSource;
+    };
+    std::vector<YoloModelEntry> yoloModels;
+    QComboBox* yoloModelCombo = nullptr;
+    QPushButton* yoloLoadModelButton = nullptr;
+    QLabel* yoloModelInfoLabel = nullptr;
+    QLabel* detectionClassSourceLabel = nullptr;
+    QString loadedYoloModelPath;
+    QString loadingYoloModelPath;
+    bool detectPanelVisible = false;
+    bool yoloDiscoveryRunning = false;
+    QStringList yoloModelSearchFolders() const;
+    void refreshYoloModels();
+    void populateYoloModelCombo(const QString& select);
+    void updateYoloModelInfo();
+    void loadSelectedYoloModel();
+    void autoLoadSelectedYoloModel();
+    void rememberYoloModel(const QString& path);
+    void setDetectionClasses(const std::vector<std::string>& names, const QString& source, const QString& state);
+    YoloModelEntry* yoloModelEntry(const QString& path);
     QLineEdit* detectionClassFilterEdit = nullptr;
     QListWidget* detectionClassList = nullptr;
+    QPushButton* detectionClassAll = nullptr;
+    QPushButton* detectionClassNone = nullptr;
     QPushButton* detectEntireClipButton = nullptr;
     QPushButton* cancelDetectionScanButton = nullptr;
     QLabel* detectionStatusLabel = nullptr;
@@ -205,6 +270,17 @@ private:
     uint64_t maskGeneration = 0;
     uint64_t detectionScanGeneration = 0;
     bool detectionScanInProgress = false;
+    QElapsedTimer scanClock;
+    QLabel* scanStatus = nullptr;
+    QProgressBar* scanProgress = nullptr;
+    QJsonObject pendingScan;
+    QJsonArray pendingSamples;
+    QString pendingClipId;
+    bool displayingScan = false;
+    ProjectClip* detectionClip(const QString& id);
+    void renameDetectionTrack();
+    void saveTrackVisibility();
+    void clearSelectedScan();
     QString detectionWorkerTrackClipId;
     double detectionWorkerTrackSourceTime = -1.0;
     std::vector<DetectionBox> currentDetections;
@@ -226,12 +302,8 @@ private:
         int height = 0;
         std::vector<DetectionBox> detections;
     };
-    struct ClipDetectionCache {
-        double sampleInterval = 1.0;
-        bool complete = false;
-        std::vector<CachedDetectionSample> samples;
-    };
-    std::map<std::string, ClipDetectionCache> clipDetectionCaches;
+    static QJsonArray encodeSample(const DetectionWorkerResult& result);
+    static CachedDetectionSample decodeSample(const QJsonValue& value);
 
     QPointer<QNetworkReply> modelDownloadReply;
     QPointer<QProgressDialog> modelDownloadProgress;
@@ -270,6 +342,66 @@ private:
     QAction* zoomInAct = nullptr;
     QAction* zoomOutAct = nullptr;
     QAction* zoomFitAct = nullptr;
+    QAction* cutSelectionAct = nullptr;
+    QAction* copyAct = nullptr;
+    QAction* pasteAct = nullptr;
+    QAction* duplicateAct = nullptr;
+    QAction* selectAllAct = nullptr;
+    QAction* deselectAct = nullptr;
+    QAction* nudgeLeftAct = nullptr;
+    QAction* nudgeRightAct = nullptr;
+    QAction* linkAct = nullptr;
+    QAction* unlinkAct = nullptr;
+
+    // Tooltips that show an action's active shortcut, refreshed whenever
+    // the bindings change (ShortcutManager is the only source of keys).
+    struct ShortcutTooltip {
+        QPointer<QWidget> widget;
+        QString text;
+        QString shortcutId;
+    };
+    std::vector<ShortcutTooltip> shortcutTooltips;
+    void bindShortcutTooltip(QWidget* widget, const QString& text, const QString& shortcutId);
+    void refreshShortcutHints();
+
+    // Transitions: shader parameters, codec (datamosh) transition cache.
+    struct CodecTransitionState {
+        enum class Stage { Rendering, Ready, Failed };
+        QString key;
+        QString path;
+        std::string mediaId;
+        Stage stage = Stage::Rendering;
+        double progress = 0.0;
+        QString stageText;
+        QString error;
+        std::shared_ptr<std::atomic_bool> cancel;
+    };
+    std::map<QString, CodecTransitionState> codecTransitions; // by cache key
+    QThreadPool codecTransitionPool;
+    bool updatingTransitionLabels = false;
+    std::vector<std::pair<std::string, float>> transitionUniformValues(const ProjectTransition& transition) const;
+    bool codecTransitionRequest(const ProjectTransition& transition, const ProjectClip& left, const ProjectClip& right,
+                                DatamoshTransition::Request& request, double& windowStart) const;
+    CodecTransitionState* ensureCodecTransition(const DatamoshTransition::Request& request);
+    void updateTransitionStatusLabels();
+    bool prepareCodecTransitionsForExport();
+    void editTransition(int trackIndex, int transIndex);
+
+    // Timeline selection editing (see core/timelineedit.h).
+    TimelineEdit::Clipboard clipClipboard;
+    std::vector<TimelineTrack> dragBaseTracks;
+    std::set<std::string> dragSelection;
+    bool selectionDragActive = false;
+    bool selectionDragUndoPending = false;
+    bool trimLeftEdge = false;
+    std::set<std::string> currentSelection() const;
+    void applySelection(const std::set<std::string>& ids, const std::string& primary);
+    void syncSelectionAfterModelChange();
+    void afterTimelineEdit();
+    void runEditCommand(const QString& command);
+    void nudgeSelection(int frames);
+    void setSelectionVolume();
+    void setSelectedTrackVolume();
 
     void createActions();
     void createMenus();
@@ -321,6 +453,7 @@ private:
     void updateEffectMaskBadges();
     void toggleSelectedTrackHidden();
     void toggleSelectedTrackLocked();
+    void toggleSelectedTrackMuted();
     void renameSelectedTrack();
     void duplicateSelectedTrack();
     bool rejectIfTrackLocked(int trackIndex);
@@ -359,6 +492,34 @@ private:
     void updateWindowTitle();
     bool writeProject(const QString& path);
     bool maybeSaveProject();
+
+    // Autosave and crash recovery (core/recovery.h).
+    std::unique_ptr<RecoveryManager> recovery;
+    bool recoveryAvailable = false;
+    QThreadPool* backgroundIo = nullptr;   // one thread: autosave file writes, in order
+    QTimer* autosaveTimer = nullptr;
+    QElapsedTimer lastAutosaveClock;
+    quint64 editCounter = 0;
+    quint64 autosavedEditCounter = 0;
+    QDateTime lastSavedAt;
+    QDateTime lastAutosavedAt;
+    QString lastAutosaveError;
+    double lastAutosaveSerializeMs = 0.0;
+    double lastAutosaveWriteMs = 0.0;
+    QLabel* saveStatusLabel = nullptr;
+    QString recoveredSuggestedPath;
+    QString lastParameterUndoKey;
+    QElapsedTimer lastParameterUndoClock;
+    int autosaveIntervalMs() const;
+    void runAutosave(const QString& reason);
+    void onAutosaveFinished(bool ok, const QString& error, quint64 counter, double writeMs);
+    void checkForRecovery();
+    bool recoverSnapshot(const RecoveryManager::Snapshot& snapshot);
+    void updateSaveStatusLabel();
+    void endRecoverySession();
+    // Opens a project file (no file dialog). Returns false and keeps the
+    // current project when the file cannot be read.
+    bool openProjectFile(const QString& path);
 
     void refreshTrackList();
     void updateEffectsState();

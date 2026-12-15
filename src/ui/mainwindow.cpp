@@ -1,7 +1,9 @@
 #include "mainwindow.h"
+#include <QAbstractButton>
 #include "ui/launchscreen.h"
 #include "core/project.h"
 #include "engine/audioengine.h"
+#include "engine/builtineffects.h"
 #include "engine/pluginmanager.h"
 #include <QFileDialog>
 #include <QMenuBar>
@@ -15,6 +17,10 @@
 #include <QPushButton>
 #include <QHeaderView>
 #include <QShortcut>
+#include <QThread>
+#include <QDoubleSpinBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QScrollArea>
 #include <QDockWidget>
 #include <QVBoxLayout>
@@ -42,6 +48,8 @@
 #include <QJsonObject>
 #include <QDesktopServices>
 #include <QSettings>
+#include <QStandardItemModel>
+#include <QInputDialog>
 #include <QUuid>
 #include <QUrl>
 #include "ui/preferencesdialog.h"
@@ -62,6 +70,8 @@
 #include "media/mediaexporter.h"
 #include "core/appstate.h"
 #include "core/shortcutmanager.h"
+#include "engine/yolomodel.h"
+#include "engine/builtintransitions.h"
 #include "ui/vector_icons.h"
 #include "media/mediaimporter.h"
 
@@ -106,7 +116,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     updateWindowTitle();
 
     StartupProgress::report("Starting audio…", 20);
-    AudioEngine::instance().init();
+    AudioEngine::instance().setOutputDevice(PreferencesDialog::getAudioOutputDevice().toStdString());
+    if (!AudioEngine::instance().init() || !AudioEngine::instance().status().streamOpen) {
+        // Not fatal: editing and export work; playback runs on the wall clock.
+        const QString reason = QString::fromStdString(AudioEngine::instance().status().error);
+        QTimer::singleShot(0, this, [this, reason] {
+            if (statusBar()) statusBar()->showMessage("No audio output: " + reason + " Playback will be silent.", 10000);
+        });
+    }
     StartupProgress::report("Loading effects…", 35);
     QString pluginsPath = QCoreApplication::applicationDirPath() + "/plugins";
     if (!QDir(pluginsPath).exists() && QDir(QDir::currentPath() + "/plugins").exists()) {
@@ -158,22 +175,55 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         });
     });
 
+    // Frames decoded in the background for a paused seek come back here.
+    VideoEngine::instance().setFrameReadyListener([this](const std::string& clipKey, double timestamp) {
+        if (!previewPending.load(std::memory_order_acquire)) return;
+        QMetaObject::invokeMethod(this, [this, clipKey, timestamp] {
+            onPreviewFrameReady(clipKey, timestamp);
+        }, Qt::QueuedConnection);
+    });
+
     playbackTimer = new QTimer(this);
+    playbackTimer->setObjectName("playbackTimer");
     playbackTimer->setTimerType(Qt::PreciseTimer);
     connect(playbackTimer, &QTimer::timeout, this, &MainWindow::onPlaybackTimer);
     liveDetectionTimer.start();
 
     renderStatsTimer = new QTimer(this);
+    renderStatsTimer->setObjectName("renderStatsTimer");
     connect(renderStatsTimer, &QTimer::timeout, this, &MainWindow::updateRenderStats);
     renderStatsTimer->start(125);
 
+    // Autosave and crash recovery.
+    recovery = std::make_unique<RecoveryManager>();
+    recoveryAvailable = recovery->beginSession();
+    if (!recoveryAvailable) {
+        qWarning() << "[Recovery] Cannot write to" << recovery->directory() << "- autosave is unavailable.";
+    }
+    backgroundIo = new QThreadPool(this);
+    backgroundIo->setMaxThreadCount(1);
+    connect(&AppState::instance(), &AppState::stateChanged, this, [this] { ++editCounter; });
+    autosaveTimer = new QTimer(this);
+    autosaveTimer->setObjectName("autosaveTimer");
+    autosaveTimer->setInterval(5000);
+    connect(autosaveTimer, &QTimer::timeout, this, [this] { runAutosave(QStringLiteral("timer")); });
+    autosaveTimer->start();
+    lastAutosaveClock.start();
+
     statusBar()->showMessage("Ready", 3000);
     updateStatusBar();
+    updateSaveStatusLabel();
     updateEffectsState();
+    QTimer::singleShot(0, this, &MainWindow::checkForRecovery);
     QTimer::singleShot(1500, this, [this] { checkForUpdates(false); });
 }
 
 MainWindow::~MainWindow() {
+    // Stop worker callbacks before members go away (blocks until a callback
+    // in progress has returned).
+    VideoEngine::instance().setFrameReadyListener({});
+    // Finish any autosave write before the recovery manager goes away.
+    if (backgroundIo) backgroundIo->waitForDone();
     if (modelDownloadReply) modelDownloadReply->abort();
     modelDownloadFile.reset();
     if (detectionWorker) {
@@ -186,6 +236,10 @@ MainWindow::~MainWindow() {
     if (datamoshProxyThread.joinable()) {
         datamoshProxyThread.join();
     }
+    for (auto& [key, state] : codecTransitions) {
+        if (state.cancel) state.cancel->store(true);
+    }
+    codecTransitionPool.waitForDone();
     AudioEngine::instance().shutdown();
 }
 
@@ -206,23 +260,25 @@ void MainWindow::createTransportToolbar() {
 
     layout->addSpacing(8);
 
-    auto makeBtn = [transportWidget](VectorIcon::Type iconType, const QString& tooltip, int width = 30) {
+    // Tooltips name the action's active shortcut (if any) and follow
+    // changes in Preferences > Shortcuts (see bindShortcutTooltip).
+    auto makeBtn = [this, transportWidget](VectorIcon::Type iconType, const QString& tooltip, const QString& shortcutId, int width = 30) {
         QPushButton* btn = new QPushButton(transportWidget);
         btn->setIcon(VectorIcon::create(iconType, QColor(220, 215, 235), QSize(16, 16)));
         btn->setIconSize(QSize(16, 16));
-        btn->setToolTip(tooltip);
+        bindShortcutTooltip(btn, tooltip, shortcutId);
         btn->setFixedSize(width, 26);
         btn->setStyleSheet("QPushButton { background: #19191F; border: 1px solid #4E4E58; border-radius: 3px; } QPushButton:hover { background: #24242C; border-color: #FF4F91; } QPushButton:pressed { background: #FF4F91; }");
         return btn;
     };
 
-    QPushButton* jumpStartBtn = makeBtn(VectorIcon::Type::JumpStart, "Jump to Start (Home)");
+    QPushButton* jumpStartBtn = makeBtn(VectorIcon::Type::JumpStart, "Jump to Start", "playback.jump_start");
     connect(jumpStartBtn, &QPushButton::clicked, this, [this]() {
         onTimelineScrubbed(0.0);
     });
     layout->addWidget(jumpStartBtn);
 
-    QPushButton* stepBackBtn = makeBtn(VectorIcon::Type::StepBackward, "Previous Frame (Left Arrow)");
+    QPushButton* stepBackBtn = makeBtn(VectorIcon::Type::StepBackward, "Previous Frame", "playback.step_back");
     connect(stepBackBtn, &QPushButton::clicked, this, [this]() {
         double newTime = std::max(0.0, currentPlayhead - (1.0 / 30.0));
         onTimelineScrubbed(newTime);
@@ -232,20 +288,20 @@ void MainWindow::createTransportToolbar() {
     playPauseBtn = new QPushButton(transportWidget);
     playPauseBtn->setIcon(VectorIcon::create(isPlaying ? VectorIcon::Type::Pause : VectorIcon::Type::Play, QColor(245, 158, 248), QSize(18, 18)));
     playPauseBtn->setIconSize(QSize(18, 18));
-    playPauseBtn->setToolTip("Play / Pause (Space)");
+    bindShortcutTooltip(playPauseBtn, "Play / Pause", "playback.toggle");
     playPauseBtn->setFixedSize(44, 26);
     playPauseBtn->setStyleSheet("QPushButton { background: #FF4F91; border: 1px solid #FF72AA; border-radius: 3px; } QPushButton:hover { background: #FF72AA; }");
     connect(playPauseBtn, &QPushButton::clicked, this, &MainWindow::togglePlayback);
     layout->addWidget(playPauseBtn);
 
-    QPushButton* stepFwdBtn = makeBtn(VectorIcon::Type::StepForward, "Next Frame (Right Arrow)");
+    QPushButton* stepFwdBtn = makeBtn(VectorIcon::Type::StepForward, "Next Frame", "playback.step_fwd");
     connect(stepFwdBtn, &QPushButton::clicked, this, [this]() {
         double newTime = std::min(Project::instance().getDuration(), currentPlayhead + (1.0 / 30.0));
         onTimelineScrubbed(newTime);
     });
     layout->addWidget(stepFwdBtn);
 
-    QPushButton* jumpEndBtn = makeBtn(VectorIcon::Type::JumpEnd, "Jump to End (End)");
+    QPushButton* jumpEndBtn = makeBtn(VectorIcon::Type::JumpEnd, "Jump to End", "playback.jump_end");
     connect(jumpEndBtn, &QPushButton::clicked, this, [this]() {
         onTimelineScrubbed(Project::instance().getDuration());
     });
@@ -253,7 +309,7 @@ void MainWindow::createTransportToolbar() {
 
     layout->addSpacing(8);
 
-    loopBtn = makeBtn(VectorIcon::Type::Loop, "Toggle Loop Playback", 32);
+    loopBtn = makeBtn(VectorIcon::Type::Loop, "Toggle Loop Playback", QString(), 32);
     loopBtn->setCheckable(true);
     loopBtn->setChecked(loopPlayback);
     connect(loopBtn, &QPushButton::toggled, this, [this](bool checked) {
@@ -263,7 +319,7 @@ void MainWindow::createTransportToolbar() {
 
     layout->addSpacing(10);
 
-    QPushButton* markInBtn = makeBtn(VectorIcon::Type::MarkIn, "Set Mark In (I)", 32);
+    QPushButton* markInBtn = makeBtn(VectorIcon::Type::MarkIn, "Set Mark In", "playback.mark_in", 32);
     connect(markInBtn, &QPushButton::clicked, this, [this]() {
         markIn = std::max(0.0, currentPlayhead);
         if (markOut >= 0.0 && markOut < markIn) markOut = markIn;
@@ -271,7 +327,7 @@ void MainWindow::createTransportToolbar() {
     });
     layout->addWidget(markInBtn);
 
-    QPushButton* markOutBtn = makeBtn(VectorIcon::Type::MarkOut, "Set Mark Out (O)", 32);
+    QPushButton* markOutBtn = makeBtn(VectorIcon::Type::MarkOut, "Set Mark Out", "playback.mark_out", 32);
     connect(markOutBtn, &QPushButton::clicked, this, [this]() {
         markOut = std::max(0.0, currentPlayhead);
         if (markIn >= 0.0 && markOut < markIn) markIn = markOut;
@@ -279,7 +335,7 @@ void MainWindow::createTransportToolbar() {
     });
     layout->addWidget(markOutBtn);
 
-    QPushButton* clearInOutBtn = makeBtn(VectorIcon::Type::Clear, "Clear In/Out Range (Ctrl+Shift+X)", 32);
+    QPushButton* clearInOutBtn = makeBtn(VectorIcon::Type::Clear, "Clear In/Out Range", "playback.clear_inout", 32);
     connect(clearInOutBtn, &QPushButton::clicked, this, [this]() {
         markIn = -1.0;
         markOut = -1.0;
@@ -289,19 +345,19 @@ void MainWindow::createTransportToolbar() {
 
     layout->addStretch();
 
-    QPushButton* zoomInBtn = makeBtn(VectorIcon::Type::ZoomIn, "Zoom In Timeline (+)", 30);
+    QPushButton* zoomInBtn = makeBtn(VectorIcon::Type::ZoomIn, "Zoom In Timeline", "view.zoom_in", 30);
     connect(zoomInBtn, &QPushButton::clicked, this, [this]() {
         if (timelinePanel) timelinePanel->zoomIn();
     });
     layout->addWidget(zoomInBtn);
 
-    QPushButton* zoomOutBtn = makeBtn(VectorIcon::Type::ZoomOut, "Zoom Out Timeline (-)", 30);
+    QPushButton* zoomOutBtn = makeBtn(VectorIcon::Type::ZoomOut, "Zoom Out Timeline", "view.zoom_out", 30);
     connect(zoomOutBtn, &QPushButton::clicked, this, [this]() {
         if (timelinePanel) timelinePanel->zoomOut();
     });
     layout->addWidget(zoomOutBtn);
 
-    QPushButton* zoomFitBtn = makeBtn(VectorIcon::Type::ZoomFit, "Fit Timeline to Window (Ctrl+0)", 30);
+    QPushButton* zoomFitBtn = makeBtn(VectorIcon::Type::ZoomFit, "Fit Timeline to Window", "view.zoom_fit", 30);
     connect(zoomFitBtn, &QPushButton::clicked, this, [this]() {
         if (timelinePanel) timelinePanel->zoomFit(timelinePanel->width());
     });
@@ -363,12 +419,15 @@ void MainWindow::updateProjectModifiedState() {
     if (modified == projectModified) return;
     projectModified = modified;
     updateWindowTitle();
+    updateSaveStatusLabel();
 }
 
 void MainWindow::updateWindowTitle() {
     QString title = "Z Video Editor";
     if (!currentProjectPath.isEmpty()) {
         title += " - " + QFileInfo(currentProjectPath).fileName();
+    } else if (!recoveredSuggestedPath.isEmpty()) {
+        title += " - " + QFileInfo(recoveredSuggestedPath).fileName();
     }
     if (projectModified) title += " *";
     setWindowTitle(title);
@@ -479,6 +538,8 @@ void MainWindow::createActions() {
     undoAct = new QAction("Undo", this);
     connect(undoAct, &QAction::triggered, this, [this]() {
         if (AppState::instance().undo()) {
+            syncSelectionAfterModelChange();
+            updateTransitionStatusLabels();
             refreshTrackList();
             refreshActiveEffectsList();
             if (timelinePanel) timelinePanel->update();
@@ -491,6 +552,8 @@ void MainWindow::createActions() {
     redoAct = new QAction("Redo", this);
     connect(redoAct, &QAction::triggered, this, [this]() {
         if (AppState::instance().redo()) {
+            syncSelectionAfterModelChange();
+            updateTransitionStatusLabels();
             refreshTrackList();
             refreshActiveEffectsList();
             if (timelinePanel) timelinePanel->update();
@@ -554,6 +617,52 @@ void MainWindow::createActions() {
 
     zoomFitAct = new QAction("Fit Timeline to Window", this);
     connect(zoomFitAct, &QAction::triggered, this, [this]() { if (timelinePanel) timelinePanel->zoomFit(timelinePanel->width()); });
+
+    // Selection editing (multi-clip, link aware). Window-wide shortcuts:
+    // text fields still get their own Ctrl+C/V/A because Qt lets the focus
+    // widget claim standard editing keys first.
+    cutSelectionAct = new QAction("Cut Clips", this);
+    connect(cutSelectionAct, &QAction::triggered, this, [this] { runEditCommand("cut"); });
+    copyAct = new QAction("Copy Clips", this);
+    connect(copyAct, &QAction::triggered, this, [this] { runEditCommand("copy"); });
+    pasteAct = new QAction("Paste Clips at Playhead", this);
+    connect(pasteAct, &QAction::triggered, this, [this] { runEditCommand("paste"); });
+    duplicateAct = new QAction("Duplicate Clips", this);
+    connect(duplicateAct, &QAction::triggered, this, [this] { runEditCommand("duplicate"); });
+    selectAllAct = new QAction("Select All Clips", this);
+    connect(selectAllAct, &QAction::triggered, this, [this] { runEditCommand("select_all"); });
+    deselectAct = new QAction("Deselect All", this);
+    connect(deselectAct, &QAction::triggered, this, [this] { runEditCommand("deselect"); });
+    nudgeLeftAct = new QAction("Nudge Selection Left", this);
+    connect(nudgeLeftAct, &QAction::triggered, this, [this] { nudgeSelection(-1); });
+    nudgeRightAct = new QAction("Nudge Selection Right", this);
+    connect(nudgeRightAct, &QAction::triggered, this, [this] { nudgeSelection(1); });
+    linkAct = new QAction("Link Clips", this);
+    connect(linkAct, &QAction::triggered, this, [this] { runEditCommand("link"); });
+    unlinkAct = new QAction("Unlink Clips", this);
+    connect(unlinkAct, &QAction::triggered, this, [this] { runEditCommand("unlink"); });
+    for (QAction* action : {cutSelectionAct, copyAct, pasteAct, duplicateAct, selectAllAct, deselectAct,
+                            nudgeLeftAct, nudgeRightAct, linkAct, unlinkAct}) {
+        addAction(action); // active even when the menu bar is hidden
+    }
+}
+
+void MainWindow::bindShortcutTooltip(QWidget* widget, const QString& text, const QString& shortcutId) {
+    if (!widget) return;
+    shortcutTooltips.push_back({QPointer<QWidget>(widget), text, shortcutId});
+    widget->setToolTip(shortcutId.isEmpty() ? text : ShortcutManager::instance().withShortcut(text, shortcutId));
+}
+
+void MainWindow::refreshShortcutHints() {
+    auto& sm = ShortcutManager::instance();
+    shortcutTooltips.erase(std::remove_if(shortcutTooltips.begin(), shortcutTooltips.end(),
+        [](const ShortcutTooltip& entry) { return entry.widget.isNull(); }), shortcutTooltips.end());
+    for (const ShortcutTooltip& entry : shortcutTooltips) {
+        entry.widget->setToolTip(entry.shortcutId.isEmpty() ? entry.text : sm.withShortcut(entry.text, entry.shortcutId));
+    }
+    if (trackControl) trackControl->setShortcutHints(sm.displayText("edit.cut_clip"), sm.displayText("edit.delete_clip"));
+    if (mediaPool) mediaPool->setImportShortcutHint(sm.displayText("file.import"));
+    if (timelinePanel) timelinePanel->update(); // empty-timeline hint names the import key
 }
 
 void MainWindow::applyShortcuts() {
@@ -578,6 +687,17 @@ void MainWindow::applyShortcuts() {
     if (zoomInAct) zoomInAct->setShortcut(sm.getShortcut("view.zoom_in"));
     if (zoomOutAct) zoomOutAct->setShortcut(sm.getShortcut("view.zoom_out"));
     if (zoomFitAct) zoomFitAct->setShortcut(sm.getShortcut("view.zoom_fit"));
+    if (cutSelectionAct) cutSelectionAct->setShortcut(sm.getShortcut("edit.cut_selection"));
+    if (copyAct) copyAct->setShortcut(sm.getShortcut("edit.copy"));
+    if (pasteAct) pasteAct->setShortcut(sm.getShortcut("edit.paste"));
+    if (duplicateAct) duplicateAct->setShortcut(sm.getShortcut("edit.duplicate"));
+    if (selectAllAct) selectAllAct->setShortcut(sm.getShortcut("edit.select_all"));
+    if (deselectAct) deselectAct->setShortcut(sm.getShortcut("edit.deselect"));
+    if (nudgeLeftAct) nudgeLeftAct->setShortcut(sm.getShortcut("edit.nudge_left"));
+    if (nudgeRightAct) nudgeRightAct->setShortcut(sm.getShortcut("edit.nudge_right"));
+    if (linkAct) linkAct->setShortcut(sm.getShortcut("edit.link"));
+    if (unlinkAct) unlinkAct->setShortcut(sm.getShortcut("edit.unlink"));
+    refreshShortcutHints();
 }
 
 void MainWindow::createMenus() {
@@ -594,8 +714,21 @@ void MainWindow::createMenus() {
     editMenu->addAction(undoAct);
     editMenu->addAction(redoAct);
     editMenu->addSeparator();
-    editMenu->addAction(cutAct);
+    editMenu->addAction(cutSelectionAct);
+    editMenu->addAction(copyAct);
+    editMenu->addAction(pasteAct);
+    editMenu->addAction(duplicateAct);
     editMenu->addAction(deleteAct);
+    editMenu->addSeparator();
+    editMenu->addAction(cutAct);
+    editMenu->addAction(nudgeLeftAct);
+    editMenu->addAction(nudgeRightAct);
+    editMenu->addSeparator();
+    editMenu->addAction(linkAct);
+    editMenu->addAction(unlinkAct);
+    editMenu->addSeparator();
+    editMenu->addAction(selectAllAct);
+    editMenu->addAction(deselectAct);
     editMenu->addSeparator();
     editMenu->addAction(prefAct);
 
@@ -682,9 +815,14 @@ void MainWindow::createMenus() {
     QMenu* helpMenu = menuBar()->addMenu("&Help");
     helpMenu->addAction("Check for Updates...", this, [this] { checkForUpdates(true); });
     helpMenu->addAction("&About Z...", this, [this]() {
+#ifdef Z_BUILD_LABEL
+        const QString version = QApplication::applicationVersion() + QStringLiteral(" (" Z_BUILD_LABEL ")");
+#else
+        const QString version = QApplication::applicationVersion();
+#endif
         QMessageBox::about(this, "About Z",
             "<h2>Z - A Video Editor</h2>"
-            "<p><b>Version " + QApplication::applicationVersion() + "</b></p>"
+            "<p><b>Version " + version + "</b></p>"
             "<p>Made for experimental video art.</p>"
             "<p>Website: <a href='https://z.codezey.dev'>https://z.codezey.dev</a></p>"
         );
@@ -1036,9 +1174,10 @@ void MainWindow::createCustomMaskFromDetection() {
     mask.scaleY = std::max(0.01, selectedBox.h * 2.0);
 
     size_t trackKeyCount = 0;
-    const auto cacheIt = clipDetectionCaches.find(clip->id);
-    if (cacheIt != clipDetectionCaches.end()) {
-        for (const auto& sample : cacheIt->second.samples) {
+    const auto scanSamples = clip->detectionScan.value("samples").toArray();
+    if (!scanSamples.isEmpty()) {
+        for (const auto& value : scanSamples) {
+            const auto sample = decodeSample(value);
             const auto boxIt = std::find_if(sample.detections.begin(), sample.detections.end(), [trackId](const DetectionBox& box) {
                 return box.trackId == trackId;
             });
@@ -1094,8 +1233,8 @@ void MainWindow::trackSelectedCustomMaskFromDetection() {
         if (statusBar()) statusBar()->showMessage("The selected detection has no track ID. Scan the clip first.", 3500);
         return;
     }
-    const auto cacheIt = clipDetectionCaches.find(clip->id);
-    if (cacheIt == clipDetectionCaches.end() || cacheIt->second.samples.empty()) {
+    const auto scanSamples = clip->detectionScan.value("samples").toArray();
+    if (scanSamples.isEmpty()) {
         if (statusBar()) statusBar()->showMessage("No clip-scan track is cached. Use Detect → Scan Entire Clip first.", 4500);
         return;
     }
@@ -1108,7 +1247,8 @@ void MainWindow::trackSelectedCustomMaskFromDetection() {
 
     struct TransformSample { double time; double x; double y; double sx; double sy; };
     std::vector<TransformSample> keys;
-    for (const auto& sample : cacheIt->second.samples) {
+    for (const auto& value : scanSamples) {
+        const auto sample = decodeSample(value);
         const auto boxIt = std::find_if(sample.detections.begin(), sample.detections.end(), [trackId](const DetectionBox& box) {
             return box.trackId == trackId;
         });
@@ -1506,13 +1646,6 @@ void MainWindow::selectClip(int trackIndex, int clipIndex) {
     activeClipId = QString::fromStdString(clip.id);
     activeFilePath = QString::fromStdString(clip.filePath);
     refreshCustomMaskList();
-    std::vector<float> audioSamples;
-    const std::string mediaId = clip.mediaId.empty() ? clip.id : clip.mediaId;
-    if (VideoEngine::instance().getAudioSamples(mediaId, audioSamples)) {
-        AudioEngine::instance().loadClipSamples(audioSamples, clip.timelineStart, clip.sourceStart, clip.sourceDuration);
-    } else {
-        AudioEngine::instance().clearClipSamples();
-    }
     if (mediaPool) mediaPool->addMedia(activeClipId);
     refreshActiveEffectsList();
     syncEffectStackToRenderer();
@@ -1594,6 +1727,19 @@ void MainWindow::toggleSelectedTrackLocked() {
     refreshTrackList();
     trackControl->selectTrack(index);
     if (timelinePanel) timelinePanel->update();
+}
+
+void MainWindow::toggleSelectedTrackMuted() {
+    auto& tracks = Project::instance().getTracks();
+    const int index = trackControl ? trackControl->getSelectedTrack() : -1;
+    if (index < 0 || index >= static_cast<int>(tracks.size())) return;
+    AppState::instance().pushUndoState();
+    tracks[index].muted = !tracks[index].muted;
+    refreshTrackList();
+    trackControl->selectTrack(index);
+    if (timelinePanel) timelinePanel->update();
+    onTimelineScrubbed(currentPlayhead);
+    if (statusBar()) statusBar()->showMessage(tracks[index].muted ? "Track muted." : "Track unmuted.", 2000);
 }
 
 void MainWindow::renameSelectedTrack() {
@@ -1695,6 +1841,257 @@ void MainWindow::deleteSelectedTrack() {
     selectTrackIndex(std::min(index, static_cast<int>(tracks.size()) - 1));
 }
 
+std::set<std::string> MainWindow::currentSelection() const {
+    const auto& tracks = Project::instance().getTracks();
+    if (timelinePanel && !timelinePanel->selectedClips().empty()) {
+        return TimelineEdit::existingOnly(tracks, timelinePanel->selectedClips());
+    }
+    // Selection made outside the timeline (media pool, tests): the clip and its link partners.
+    if (!selectedClipId.isEmpty()) return TimelineEdit::expandLinked(tracks, {selectedClipId.toStdString()});
+    return {};
+}
+
+void MainWindow::applySelection(const std::set<std::string>& ids, const std::string& primary) {
+    if (timelinePanel) timelinePanel->setSelection(ids, primary);
+    const std::string chosen = timelinePanel ? timelinePanel->primaryClip() : primary;
+    const auto at = TimelineEdit::findClip(Project::instance().getTracks(), chosen);
+    if (at) {
+        selectTrackIndex(at.track);
+        selectClip(at.track, at.clip);
+    } else {
+        selectedClipId.clear();
+    }
+    if (pasteAct && timelinePanel) timelinePanel->setPasteAvailable(!clipClipboard.empty());
+}
+
+void MainWindow::syncSelectionAfterModelChange() {
+    if (timelinePanel) timelinePanel->pruneSelection();
+    if (!selectedClipId.isEmpty() && !TimelineEdit::clipById(Project::instance().getTracks(), selectedClipId.toStdString())) {
+        selectedClipId.clear();
+        if (inspectorPanel) inspectorPanel->clearInspector();
+    }
+}
+
+void MainWindow::afterTimelineEdit() {
+    for (auto& track : Project::instance().getTracks()) sortTrackClips(track);
+    updateTransitionStatusLabels();
+    syncSelectionAfterModelChange();
+    refreshTrackList();
+    refreshActiveEffectsList();
+    if (timelinePanel) {
+        timelinePanel->setDuration(std::max(10.0, Project::instance().getDuration() + 5.0));
+        timelinePanel->setPasteAvailable(!clipClipboard.empty());
+        timelinePanel->update();
+    }
+    onTimelineScrubbed(currentPlayhead);
+    updateStatusBar();
+}
+
+void MainWindow::runEditCommand(const QString& command) {
+    auto& tracks = Project::instance().getTracks();
+    const std::set<std::string> selection = currentSelection();
+    const auto rejectLocked = [&]() {
+        if (!TimelineEdit::anyOnLockedTrack(tracks, selection)) return false;
+        statusBar()->showMessage("A selected clip is on a locked track. Unlock the track to edit it.", 3500);
+        return true;
+    };
+    const auto plural = [](size_t n) { return n == 1 ? QString("1 clip") : QString("%1 clips").arg(n); };
+
+    if (command == "select_all") {
+        std::set<std::string> all;
+        for (const auto& track : tracks) {
+            for (const auto& clip : track.clips) all.insert(clip.id);
+        }
+        applySelection(all, timelinePanel ? timelinePanel->primaryClip() : std::string());
+        statusBar()->showMessage(QString("%1 selected.").arg(plural(all.size())), 2000);
+        return;
+    }
+    if (command == "deselect") {
+        applySelection({}, {});
+        return;
+    }
+    if (command == "paste") {
+        if (clipClipboard.empty()) {
+            statusBar()->showMessage("Nothing to paste: copy clips first.", 2500);
+            return;
+        }
+        AppState::instance().pushUndoState();
+        const auto pasted = TimelineEdit::pasteClips(tracks, clipClipboard, currentPlayhead);
+        afterTimelineEdit();
+        applySelection(pasted, pasted.empty() ? std::string() : *pasted.begin());
+        statusBar()->showMessage(QString("Pasted %1 at the playhead.").arg(plural(pasted.size())), 2500);
+        return;
+    }
+    if (selection.empty()) {
+        statusBar()->showMessage("Select one or more clips first.", 2500);
+        return;
+    }
+    if (command == "copy" || command == "cut") {
+        if (command == "cut" && rejectLocked()) return;
+        clipClipboard = TimelineEdit::copyClips(tracks, selection);
+        if (timelinePanel) timelinePanel->setPasteAvailable(true);
+        if (command == "copy") {
+            statusBar()->showMessage(QString("Copied %1.").arg(plural(clipClipboard.clips.size())), 2000);
+            return;
+        }
+        AppState::instance().pushUndoState();
+        TimelineEdit::deleteClips(tracks, selection);
+        applySelection({}, {});
+        afterTimelineEdit();
+        statusBar()->showMessage(QString("Cut %1.").arg(plural(clipClipboard.clips.size())), 2000);
+        return;
+    }
+    if (command == "delete") {
+        if (rejectLocked()) return;
+        AppState::instance().pushUndoState();
+        const int removed = TimelineEdit::deleteClips(tracks, selection);
+        if (selection.count(activeClipId.toStdString())) {
+            activeClipId.clear();
+            activeFilePath.clear();
+        }
+        applySelection({}, {});
+        if (mediaPool) mediaPool->clearSelection();
+        if (inspectorPanel) inspectorPanel->clearInspector();
+        afterTimelineEdit();
+        statusBar()->showMessage(QString("Deleted %1.").arg(plural(static_cast<size_t>(removed))), 2000);
+        return;
+    }
+    if (command == "duplicate") {
+        if (rejectLocked()) return;
+        AppState::instance().pushUndoState();
+        const auto copies = TimelineEdit::duplicateClips(tracks, selection);
+        afterTimelineEdit();
+        applySelection(copies, copies.empty() ? std::string() : *copies.begin());
+        statusBar()->showMessage(QString("Duplicated %1.").arg(plural(copies.size())), 2000);
+        return;
+    }
+    if (command == "link") {
+        if (rejectLocked()) return;
+        if (!TimelineEdit::canLink(tracks, selection)) {
+            statusBar()->showMessage("Select at least one video clip and one audio clip to link.", 3500);
+            return;
+        }
+        AppState::instance().pushUndoState();
+        TimelineEdit::linkClips(tracks, selection);
+        afterTimelineEdit();
+        applySelection(selection, timelinePanel ? timelinePanel->primaryClip() : std::string());
+        statusBar()->showMessage(QString("Linked %1: they now select and move together.").arg(plural(selection.size())), 3000);
+        return;
+    }
+    if (command == "unlink") {
+        if (rejectLocked()) return;
+        if (!TimelineEdit::canUnlink(tracks, selection)) {
+            statusBar()->showMessage("The selected clips are not linked.", 2500);
+            return;
+        }
+        AppState::instance().pushUndoState();
+        TimelineEdit::unlinkClips(tracks, selection);
+        afterTimelineEdit();
+        statusBar()->showMessage("Clips unlinked: they can now be selected and edited separately.", 3000);
+        return;
+    }
+    if (command == "volume") {
+        setSelectionVolume();
+        return;
+    }
+}
+
+void MainWindow::nudgeSelection(int frames) {
+    auto& tracks = Project::instance().getTracks();
+    const std::set<std::string> selection = currentSelection();
+    if (selection.empty()) return;
+    if (TimelineEdit::anyOnLockedTrack(tracks, selection)) {
+        statusBar()->showMessage("A selected clip is on a locked track.", 2500);
+        return;
+    }
+    double fps = 30.0;
+    if (const ProjectClip* primary = TimelineEdit::clipById(tracks, timelinePanel ? timelinePanel->primaryClip() : selectedClipId.toStdString())) {
+        const double clipFps = VideoEngine::instance().getFps(primary->mediaId.empty() ? primary->id : primary->mediaId);
+        if (clipFps > 1.0) fps = clipFps;
+    }
+    const double delta = TimelineEdit::clampMoveDelta(tracks, selection, frames / fps);
+    if (std::abs(delta) < 1e-9) return;
+    AppState::instance().pushUndoState();
+    const auto result = TimelineEdit::moveClips(tracks, selection, delta, 0);
+    if (!result.ok) statusBar()->showMessage(QString::fromStdString(result.error), 2500);
+    afterTimelineEdit();
+}
+
+void MainWindow::setSelectionVolume() {
+    auto& tracks = Project::instance().getTracks();
+    const std::set<std::string> selection = currentSelection();
+    if (selection.empty()) return;
+    const bool dedicatedAudio = std::any_of(tracks.begin(), tracks.end(), [](const TimelineTrack& t) { return t.type == TimelineTrackType::Audio; });
+    std::vector<ProjectClip*> targets;
+    for (auto& track : tracks) {
+        if (dedicatedAudio && track.type != TimelineTrackType::Audio) continue;
+        for (auto& clip : track.clips) {
+            if (selection.count(clip.id)) targets.push_back(&clip);
+        }
+    }
+    if (targets.empty()) {
+        statusBar()->showMessage("Select an audio clip to change its volume.", 2500);
+        return;
+    }
+    const ProjectClip& first = *targets.front();
+    QDialog dialog(this);
+    dialog.setWindowTitle(targets.size() == 1 ? QString("Clip Audio") : QString("Clip Audio (%1 clips)").arg(targets.size()));
+    auto* form = new QFormLayout(&dialog);
+    auto* gainSpin = new QDoubleSpinBox(&dialog);
+    gainSpin->setRange(-60.0, 12.0);
+    gainSpin->setDecimals(1);
+    gainSpin->setSuffix(" dB");
+    gainSpin->setSpecialValueText("Silent");
+    gainSpin->setValue(first.volume > 0.0 ? std::clamp(20.0 * std::log10(first.volume), -60.0, 12.0) : -60.0);
+    form->addRow("Gain:", gainSpin);
+    auto* fadeInSpin = new QDoubleSpinBox(&dialog);
+    fadeInSpin->setRange(0.0, 30.0);
+    fadeInSpin->setDecimals(2);
+    fadeInSpin->setSuffix(" s");
+    fadeInSpin->setValue(first.fadeIn);
+    form->addRow("Fade in:", fadeInSpin);
+    auto* fadeOutSpin = new QDoubleSpinBox(&dialog);
+    fadeOutSpin->setRange(0.0, 30.0);
+    fadeOutSpin->setDecimals(2);
+    fadeOutSpin->setSuffix(" s");
+    fadeOutSpin->setValue(first.fadeOut);
+    form->addRow("Fade out:", fadeOutSpin);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) return;
+    AppState::instance().pushUndoState();
+    const double db = gainSpin->value();
+    const double linear = db <= -60.0 ? 0.0 : std::pow(10.0, db / 20.0);
+    for (ProjectClip* clip : targets) {
+        clip->volume = linear;
+        clip->fadeIn = std::min(fadeInSpin->value(), clip->sourceDuration);
+        clip->fadeOut = std::min(fadeOutSpin->value(), clip->sourceDuration);
+    }
+    afterTimelineEdit();
+    statusBar()->showMessage(QString("Clip audio: %1 dB, fade in %2 s, fade out %3 s.").arg(db, 0, 'f', 1)
+        .arg(fadeInSpin->value(), 0, 'f', 2).arg(fadeOutSpin->value(), 0, 'f', 2), 3000);
+}
+
+void MainWindow::setSelectedTrackVolume() {
+    auto& tracks = Project::instance().getTracks();
+    const int index = trackControl ? trackControl->getSelectedTrack() : -1;
+    if (index < 0 || index >= static_cast<int>(tracks.size())) return;
+    const double current = tracks[index].volume > 0.0 ? 20.0 * std::log10(tracks[index].volume) : -60.0;
+    bool ok = false;
+    const double db = QInputDialog::getDouble(this, "Track Volume",
+        QString("Volume of \"%1\" (dB):").arg(QString::fromStdString(tracks[index].name)),
+        std::round(current * 10.0) / 10.0, -60.0, 12.0, 1, &ok);
+    if (!ok) return;
+    AppState::instance().pushUndoState();
+    tracks[index].volume = db <= -60.0 ? 0.0 : std::pow(10.0, db / 20.0);
+    refreshTrackList();
+    trackControl->selectTrack(index);
+    onTimelineScrubbed(currentPlayhead);
+    statusBar()->showMessage(QString("Track volume set to %1 dB.").arg(db, 0, 'f', 1), 2500);
+}
+
 void MainWindow::deleteSelectedClip() {
     if (timelinePanel) {
         int tTrack = timelinePanel->getSelectedTransTrackIndex();
@@ -1704,44 +2101,18 @@ void MainWindow::deleteSelectedClip() {
             if (tTrack < static_cast<int>(tracks.size())) {
                 auto& transitions = tracks[tTrack].transitions;
                 if (tIdx < static_cast<int>(transitions.size())) {
+                    if (rejectIfTrackLocked(tTrack)) return;
                     AppState::instance().pushUndoState();
                     transitions.erase(transitions.begin() + tIdx);
                     timelinePanel->clearSelection();
                     timelinePanel->update();
+                    onTimelineScrubbed(currentPlayhead);
                     return;
                 }
             }
         }
     }
-
-    if (selectedClipId.isEmpty()) return;
-    auto& tracks = Project::instance().getTracks();
-    for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
-        const bool owns = std::any_of(tracks[t].clips.begin(), tracks[t].clips.end(),
-            [this](const ProjectClip& c) { return c.id == selectedClipId.toStdString(); });
-        if (owns && rejectIfTrackLocked(t)) return;
-    }
-    AppState::instance().pushUndoState();
-    for (auto& track : tracks) {
-        auto it = std::remove_if(track.clips.begin(), track.clips.end(),
-                                 [this](const ProjectClip& c) { return c.id == selectedClipId.toStdString(); });
-        if (it != track.clips.end()) {
-            track.clips.erase(it, track.clips.end());
-            break; 
-        }
-    }
-    if (activeClipId == selectedClipId) {
-        activeClipId.clear();
-        activeFilePath.clear();
-    }
-    selectedClipId.clear();
-    AudioEngine::instance().clearClipSamples();
-    if (mediaPool) mediaPool->clearSelection();
-    if (timelinePanel) timelinePanel->clearSelection();
-    inspectorPanel->clearInspector();
-    refreshTrackList();
-    timelinePanel->update();
-    onTimelineScrubbed(currentPlayhead);
+    runEditCommand("delete");
 }
 
 void MainWindow::cutClipAtPlayhead() {
@@ -1756,20 +2127,39 @@ void MainWindow::cutClipAtPlayhead() {
         return;
     }
 
-    int index = trackControl ? trackControl->getSelectedTrack() : 0;
-    if (index < 0 || index >= static_cast<int>(tracks.size())) index = 0;
-    if (rejectIfTrackLocked(index)) {
-        if (wasPlaying) togglePlayback();
-        return;
+    // Selected clips under the playhead are cut (with their linked
+    // partners); without a selection, the clip on the current track.
+    ProjectClip* clip = nullptr;
+    const std::set<std::string> selection = currentSelection();
+    std::vector<std::string> selectedUnderPlayhead;
+    for (auto& track : tracks) {
+        for (auto& c : track.clips) {
+            if (selection.count(c.id) && currentPlayhead > c.timelineStart && currentPlayhead < c.timelineStart + c.sourceDuration) {
+                selectedUnderPlayhead.push_back(c.id);
+            }
+        }
     }
-    AppState::instance().pushUndoState();
-
-    auto& track = tracks[index];
-    ProjectClip* clip = clipAtTime(track, currentPlayhead);
+    if (!selectedUnderPlayhead.empty()) {
+        if (TimelineEdit::anyOnLockedTrack(tracks, {selectedUnderPlayhead.begin(), selectedUnderPlayhead.end()})) {
+            statusBar()->showMessage("A selected clip is on a locked track.", 2500);
+            if (wasPlaying) togglePlayback();
+            return;
+        }
+        clip = const_cast<ProjectClip*>(TimelineEdit::clipById(tracks, selectedUnderPlayhead.front()));
+    } else {
+        int index = trackControl ? trackControl->getSelectedTrack() : 0;
+        if (index < 0 || index >= static_cast<int>(tracks.size())) index = 0;
+        if (rejectIfTrackLocked(index)) {
+            if (wasPlaying) togglePlayback();
+            return;
+        }
+        clip = clipAtTime(tracks[index], currentPlayhead);
+    }
     if (!clip) {
         if (wasPlaying) togglePlayback();
         return;
     }
+    AppState::instance().pushUndoState();
 
     const std::string mediaId = clip->mediaId.empty() ? clip->id : clip->mediaId;
     const double fps = std::max(1.0, VideoEngine::instance().getFps(mediaId));
@@ -1786,10 +2176,19 @@ void MainWindow::cutClipAtPlayhead() {
         return;
     }
 
-    // Splits the clip and any linked audio/video partner at the same timeline position.
-    if (!splitLinkedClips(tracks, clip->id, cutTime)) {
+    // Splits the clip and any linked audio/video partner at the same timeline
+    // position, then every other selected clip under the playhead.
+    const std::string primaryCutId = clip->id;
+    if (!splitLinkedClips(tracks, primaryCutId, cutTime)) {
         if (wasPlaying) togglePlayback();
         return;
+    }
+    for (const std::string& id : selectedUnderPlayhead) {
+        if (id == primaryCutId) continue;
+        const ProjectClip* other = TimelineEdit::clipById(tracks, id);
+        if (other && cutTime > other->timelineStart + 0.001 && cutTime < other->timelineStart + other->sourceDuration - 0.001) {
+            splitLinkedClips(tracks, id, cutTime);
+        }
     }
 
     currentPlayhead = cutTime;
@@ -1841,10 +2240,30 @@ void MainWindow::importMediaFile(const QString& filePath, int targetTrack, doubl
     loaderDialog->setAutoReset(false);
     loaderDialog->show();
 
+    // Media id: the file's base name, made unique when a different file with
+    // the same name is already in the project (both share one decoder key otherwise).
+    QString uniqueMediaId = QFileInfo(filePath).baseName();
+    {
+        const QString absolute = QFileInfo(filePath).absoluteFilePath();
+        const auto usedBy = [&](const QString& id) -> QString {
+            for (const auto& track : Project::instance().getTracks()) {
+                for (const auto& clip : track.clips) {
+                    const std::string media = clip.mediaId.empty() ? clip.id : clip.mediaId;
+                    if (QString::fromStdString(media) == id) return QFileInfo(QString::fromStdString(clip.filePath)).absoluteFilePath();
+                }
+            }
+            return QString();
+        };
+        const QString base = uniqueMediaId;
+        for (int n = 2; !usedBy(uniqueMediaId).isEmpty() && usedBy(uniqueMediaId).compare(absolute, Qt::CaseInsensitive) != 0; ++n) {
+            uniqueMediaId = QString("%1_%2").arg(base).arg(n);
+        }
+    }
+
     const QPointer<MainWindow> window(this);
     const QPointer<QProgressDialog> loader(loaderDialog);
     if (importThread.joinable()) importThread.join();
-    importThread = std::thread([window, loader, filePath, targetTrack, targetTime, wasPlaying]() {
+    importThread = std::thread([window, loader, filePath, targetTrack, targetTime, wasPlaying, uniqueMediaId]() {
         auto updateLoader = [window, loader](const QString& text, int percent = -1) {
             if (!window) return;
             QMetaObject::invokeMethod(window.data(), [window, loader, text, percent] {
@@ -1910,7 +2329,7 @@ void MainWindow::importMediaFile(const QString& filePath, int targetTrack, doubl
             standardizedPath = filePath;
         }
 
-        const QString clipId = QFileInfo(filePath).baseName();
+        const QString clipId = uniqueMediaId;
         updateLoader("Loading video and audio streams...");
         const bool loaded = VideoEngine::instance().loadVideo(
             clipId.toStdString(), standardizedPath.toStdString());
@@ -1946,47 +2365,88 @@ void MainWindow::importMediaFile(const QString& filePath, int targetTrack, doubl
             auto& tracks = Project::instance().getTracks();
             int trackIdx = targetTrack;
             const bool droppingOnExistingTrack = trackIdx >= 0 && trackIdx < static_cast<int>(tracks.size());
-            if (!droppingOnExistingTrack) {
-                TimelineTrack videoTrack;
-                videoTrack.id = static_cast<int>(tracks.size()) + 1;
-                videoTrack.name = "Video " + std::to_string(videoTrack.id);
-                videoTrack.type = TimelineTrackType::Video;
-                tracks.push_back(videoTrack);
-                trackIdx = static_cast<int>(tracks.size()) - 1;
-            }
-
+            const bool droppedOnAudioTrack = droppingOnExistingTrack && tracks[trackIdx].type == TimelineTrackType::Audio;
+            const bool hasAudio = VideoEngine::instance().hasAudioStream(videoClip.mediaId);
             videoClip.timelineStart = targetTime >= 0.0 ? targetTime : Project::instance().getDuration();
-            // A fresh import gets a video+audio pair below; link them so edits act on both.
-            if (!droppingOnExistingTrack) videoClip.linkId = videoClip.id + "_link";
+            videoClip.id = TimelineEdit::uniqueClipId(tracks, videoClip.id);
 
-            if (tracks[trackIdx].type == TimelineTrackType::Video) {
-                tracks[trackIdx].clips.push_back(videoClip);
-                window->sortTrackClips(tracks[trackIdx]);
+            // Video component: on the target video track, or a new one.
+            bool placedVideo = false;
+            if (!droppedOnAudioTrack) {
+                if (!droppingOnExistingTrack) {
+                    TimelineTrack videoTrack;
+                    videoTrack.id = static_cast<int>(tracks.size()) + 1;
+                    videoTrack.name = "Video " + std::to_string(videoTrack.id);
+                    videoTrack.type = TimelineTrackType::Video;
+                    tracks.push_back(videoTrack);
+                    trackIdx = static_cast<int>(tracks.size()) - 1;
+                }
+                placedVideo = true;
             }
 
-            // A normal import creates a separately movable audio clip directly
-            // below the video. Both refer to the same decoder/media cache.
-            if (!droppingOnExistingTrack || tracks[trackIdx].type == TimelineTrackType::Audio) {
-                int audioTrackIndex = trackIdx;
-                if (!droppingOnExistingTrack) {
+            // Audio component (only when the file really has an audio stream):
+            // on the dropped-on audio track, else the first unlocked audio
+            // track with room at that time, else a new audio track.
+            int audioTrackIndex = -1;
+            if (hasAudio) {
+                if (droppedOnAudioTrack) {
+                    audioTrackIndex = trackIdx;
+                } else if (droppingOnExistingTrack) {
+                    const double start = videoClip.timelineStart;
+                    const double end = start + videoClip.sourceDuration;
+                    for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
+                        if (tracks[t].type != TimelineTrackType::Audio || tracks[t].locked) continue;
+                        const bool free = std::none_of(tracks[t].clips.begin(), tracks[t].clips.end(), [&](const ProjectClip& c) {
+                            return c.timelineStart < end - 1e-6 && c.timelineStart + c.sourceDuration > start + 1e-6;
+                        });
+                        if (free) {
+                            audioTrackIndex = t;
+                            break;
+                        }
+                    }
+                }
+                if (audioTrackIndex < 0) {
                     TimelineTrack audioTrack;
-                    audioTrack.id = static_cast<int>(tracks.size()) + 1;
+                    int nextId = 1;
+                    for (const auto& track : tracks) nextId = std::max(nextId, track.id + 1);
+                    audioTrack.id = nextId;
                     audioTrack.name = "Audio " + std::to_string(audioTrack.id);
                     audioTrack.type = TimelineTrackType::Audio;
                     tracks.push_back(audioTrack);
                     audioTrackIndex = static_cast<int>(tracks.size()) - 1;
                 }
+            } else if (droppedOnAudioTrack) {
+                QMessageBox::information(window, "No Audio", QString("'%1' has no audio stream to place on an audio track.").arg(QFileInfo(filePath).fileName()));
+                return;
+            }
+
+            // A video+audio pair from one import is linked by default: a
+            // fresh link group id, never derived from file names, so other
+            // clips of the same media stay independent.
+            const bool linkPair = placedVideo && audioTrackIndex >= 0;
+            if (linkPair) videoClip.linkId = "link_" + videoClip.id + "_" + QString::number(QDateTime::currentMSecsSinceEpoch(), 36).toStdString();
+            if (placedVideo) {
+                tracks[trackIdx].clips.push_back(videoClip);
+                window->sortTrackClips(tracks[trackIdx]);
+            }
+            if (audioTrackIndex >= 0) {
                 ProjectClip audioClip = videoClip;
-                audioClip.id += "_audio";
+                audioClip.id = TimelineEdit::uniqueClipId(tracks, videoClip.id + "_audio");
                 audioClip.name += " (Audio)";
+                audioClip.effects.clear();
+                audioClip.masks.clear();
                 tracks[audioTrackIndex].clips.push_back(audioClip);
                 window->sortTrackClips(tracks[audioTrackIndex]);
             }
+            if (!placedVideo) trackIdx = audioTrackIndex;
 
             window->refreshTrackList();
             window->selectTrackIndex(trackIdx);
-            window->activeClipId = clipId;
-            window->selectedClipId = clipId;
+            window->activeClipId = QString::fromStdString(videoClip.id);
+            window->selectedClipId = QString::fromStdString(videoClip.id);
+            if (window->timelinePanel) {
+                window->timelinePanel->setSelection(TimelineEdit::expandLinked(tracks, {videoClip.id}), videoClip.id);
+            }
             window->activeFilePath = standardizedPath;
 
             if (window->timelinePanel) {
@@ -1997,9 +2457,6 @@ void MainWindow::importMediaFile(const QString& filePath, int targetTrack, doubl
 
             if (window->statusBar()) {
                 QString message = QString("Imported: %1 (%2s)").arg(QFileInfo(filePath).fileName()).arg(videoClip.sourceDuration, 0, 'f', 1);
-                if (VideoEngine::instance().wasAudioPreloadSkipped(videoClip.mediaId)) {
-                    message += " — audio preload skipped for this long clip to keep Z stable";
-                }
                 window->statusBar()->showMessage(message, 7000);
             }
             window->updateStatusBar();
@@ -2020,15 +2477,22 @@ void MainWindow::openProject() {
         ? QDir::homePath()
         : QFileInfo(currentProjectPath).absolutePath();
     QString path = QFileDialog::getOpenFileName(this, "Open Project", startPath, "Project Files (*.json)");
-    if (!path.isEmpty()) {
-        if (!maybeSaveProject()) return;
+    if (path.isEmpty()) return;
+    if (!maybeSaveProject()) return;
+    openProjectFile(path);
+}
 
+bool MainWindow::openProjectFile(const QString& path) {
+    bool opened = false;
+    {
         const bool wasPlaying = isPlaying;
         if (wasPlaying) {
             togglePlayback();
         }
 
         if (Project::instance().load(path.toStdString())) {
+            clearDetections();
+            if (scanStatus) scanStatus->setText("Saved scans load with their clips.");
             if (mediaPool) mediaPool->clearMedia();
             std::set<std::string> mediaIds;
             std::vector<std::pair<std::string, ProjectClip>> mediaToLoad;
@@ -2045,18 +2509,36 @@ void MainWindow::openProject() {
             if (mediaCount > 0) {
                 std::atomic<int> completedMedia{0};
                 auto loadFuture = std::async(std::launch::async, [&mediaToLoad, &completedMedia] {
-                    QStringList failures;
-                    for (const auto& [mediaId, clip] : mediaToLoad) {
-                        bool loaded = false;
-                        try {
-                            const QString filePath = QString::fromStdString(clip.filePath);
-                            loaded = MediaImporter::isUsableVideoFile(filePath) &&
-                                VideoEngine::instance().loadVideo(mediaId, clip.filePath, clip.datamoshProxyPath);
-                        } catch (const std::exception& error) {
-                            qWarning() << "Could not load project media" << QString::fromStdString(clip.filePath) << error.what();
+                    // Files are independent: load up to four at a time.
+                    std::vector<char> loadedFlags(mediaToLoad.size(), 0);
+                    std::atomic<size_t> nextIndex{0};
+                    auto loadWorker = [&] {
+                        for (size_t index = nextIndex++; index < mediaToLoad.size(); index = nextIndex++) {
+                            const auto& [mediaId, clip] = mediaToLoad[index];
+                            bool loaded = false;
+                            try {
+                                // loadVideo opens and validates the file itself
+                                // (a separate probe opened every file once more).
+                                int videoWidth = 0;
+                                int videoHeight = 0;
+                                loaded = QFileInfo::exists(QString::fromStdString(clip.filePath)) &&
+                                    VideoEngine::instance().loadVideo(mediaId, clip.filePath, clip.datamoshProxyPath) &&
+                                    VideoEngine::instance().getVideoSize(mediaId, videoWidth, videoHeight);
+                            } catch (const std::exception& error) {
+                                qWarning() << "Could not load project media" << QString::fromStdString(clip.filePath) << error.what();
+                            }
+                            loadedFlags[index] = loaded ? 1 : 0;
+                            ++completedMedia;
                         }
-                        if (!loaded) failures.append(QString::fromStdString(clip.filePath));
-                        ++completedMedia;
+                    };
+                    std::vector<std::future<void>> workers;
+                    const size_t workerCount = std::min<size_t>(4, mediaToLoad.size());
+                    for (size_t w = 1; w < workerCount; ++w) workers.push_back(std::async(std::launch::async, loadWorker));
+                    loadWorker();
+                    for (auto& worker : workers) worker.get();
+                    QStringList failures;
+                    for (size_t index = 0; index < mediaToLoad.size(); ++index) {
+                        if (!loadedFlags[index]) failures.append(QString::fromStdString(mediaToLoad[index].second.filePath));
                     }
                     return failures;
                 });
@@ -2091,22 +2573,43 @@ void MainWindow::openProject() {
                 failedMedia = loadFuture.get();
             }
             if (!failedMedia.isEmpty()) {
-                QMessageBox::warning(this, "Media Needs Re-importing",
-                    "Z could not read the following media file(s):\n\n" + failedMedia.join("\n") +
-                    "\n\nA generated MOV cache may have been interrupted before its final moov atom was written. "
-                    "Please remove the affected clip and re-import the original source file. Future imports now validate and atomically finalize cache files.");
+                QStringList missing;
+                QStringList unreadable;
+                for (const QString& file : failedMedia) {
+                    (QFileInfo::exists(file) ? unreadable : missing) << QDir::toNativeSeparators(file);
+                }
+                QString message = QStringLiteral("The project opened, but some media could not be loaded. "
+                    "Clips that use it show no picture until the file is available again; the project file itself is unchanged.");
+                if (!missing.isEmpty()) {
+                    message += QStringLiteral("\n\nMissing (moved, renamed or on a disconnected drive):\n") + missing.join("\n") +
+                        QStringLiteral("\n\nPut the file back at that location and reopen the project.");
+                }
+                if (!unreadable.isEmpty()) {
+                    message += QStringLiteral("\n\nPresent but unreadable (damaged, incomplete or unsupported):\n") + unreadable.join("\n") +
+                        QStringLiteral("\n\nRe-import the original source file and replace the affected clips.");
+                }
+                qWarning() << "[Open] Media not loaded:" << failedMedia;
+                QMessageBox::warning(this, "Some Media Is Unavailable", message);
             }
             AppState::instance().clear();
+            // The previous project's unsaved changes were saved or discarded
+            // before getting here; its recovery snapshot is no longer wanted.
+            if (recovery && backgroundIo) {
+                RecoveryManager* manager = recovery.get();
+                const QString previousPath = currentProjectPath;
+                backgroundIo->start([manager, previousPath] { manager->removeSnapshot(previousPath); });
+            }
+            recoveredSuggestedPath.clear();
             currentProjectPath = QFileInfo(path).absoluteFilePath();
             savedProjectSnapshot = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
             projectModified = false;
             activeClipId.clear();
             selectedClipId.clear();
-            activeAudioClipId.clear();
             activeFilePath.clear();
             refreshTrackList();
             const auto& tracks = Project::instance().getTracks();
             timelinePanel->clearSelection();
+            updateTransitionStatusLabels(); // starts datamosh renders in the background
             timelinePanel->setDuration(std::max(10.0, Project::instance().getDuration() + 5.0));
             int initialTrackIndex = -1;
             for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
@@ -2131,14 +2634,44 @@ void MainWindow::openProject() {
             updateWindowTitle();
             statusBar()->showMessage(QString("Project '%1' opened.").arg(QFileInfo(path).fileName()), 3000);
             updateStatusBar();
+            opened = true;
         } else {
-            QMessageBox::warning(this, "Open Failed", "Could not read project file format.");
+            const QString backupPath = QFileInfo(path).absoluteFilePath() + QStringLiteral(".bak");
+            const bool hasBackup = QFileInfo::exists(backupPath) &&
+                QFileInfo(backupPath).absoluteFilePath() != QFileInfo(path).absoluteFilePath();
+            QString message = QString("Z could not read the project file:\n%1\n\n"
+                "It is missing, unreadable, or not a Z project (the file may be damaged). "
+                "Nothing was changed: the project that was open before is still open.")
+                .arg(QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()));
+            if (hasBackup) {
+                message += QString("\n\nA backup of the previously saved version exists (%1, saved %2). Open the backup instead?")
+                    .arg(QFileInfo(backupPath).fileName(), QFileInfo(backupPath).lastModified().toString("yyyy-MM-dd HH:mm"));
+                const auto choice = QMessageBox::warning(this, "Open Failed", message, QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Open);
+                if (choice == QMessageBox::Open) {
+                    if (wasPlaying) togglePlayback();
+                    if (openProjectFile(backupPath)) {
+                        // Save writes a normal project file, not over the backup.
+                        currentProjectPath.clear();
+                        recoveredSuggestedPath = QFileInfo(path).absolutePath() + "/" + QFileInfo(path).completeBaseName() + " (from backup).json";
+                        savedProjectSnapshot.clear();
+                        projectModified = true;
+                        updateWindowTitle();
+                        updateSaveStatusLabel();
+                        return true;
+                    }
+                    return false;
+                }
+            } else {
+                QMessageBox::warning(this, "Open Failed", message);
+            }
+            qWarning() << "[Open] Could not read project" << path;
         }
 
         if (wasPlaying) {
             togglePlayback();
         }
     }
+    return opened;
 }
 
 void MainWindow::saveProject() {
@@ -2150,7 +2683,8 @@ void MainWindow::saveProject() {
 }
 
 void MainWindow::saveProjectAs() {
-    const QString startPath = currentProjectPath.isEmpty() ? QDir::homePath() : currentProjectPath;
+    const QString startPath = !currentProjectPath.isEmpty() ? currentProjectPath
+        : (!recoveredSuggestedPath.isEmpty() ? recoveredSuggestedPath : QDir::homePath());
     QString path = QFileDialog::getSaveFileName(this, "Save Project As", startPath, "Project Files (*.json)");
     if (path.isEmpty()) return;
     if (!path.endsWith(".json", Qt::CaseInsensitive)) path += ".json";
@@ -2158,17 +2692,203 @@ void MainWindow::saveProjectAs() {
 }
 
 bool MainWindow::writeProject(const QString& path) {
-    if (!Project::instance().save(path.toStdString())) {
-        QMessageBox::warning(this, "Save Failed", "Could not save the project file. Check that the destination is writable and try again.");
+    const QString absolutePath = QFileInfo(path).absoluteFilePath();
+    // Keep the last saved version as <name>.bak (the "last known good" copy).
+    // The new file itself is written atomically (temporary file + rename), so
+    // an interrupted save leaves the previous version intact either way.
+    const QString backupPath = absolutePath + QStringLiteral(".bak");
+    if (QFileInfo::exists(absolutePath)) {
+        QFile::remove(backupPath);
+        if (!QFile::copy(absolutePath, backupPath)) {
+            qWarning() << "[Save] Could not refresh backup" << backupPath;
+        }
+    }
+    QString error;
+    if (!Project::instance().save(absolutePath.toStdString(), &error)) {
+        qWarning() << "[Save] Failed to save" << absolutePath << ":" << error;
+        QMessageBox::warning(this, "Save Failed",
+            QString("Z could not save the project to:\n%1\n\nReason: %2\n\n"
+                    "Your project is still open and unchanged in Z, and any previous version of the file "
+                    "was left as it was. Try Save As to a different folder.")
+                .arg(QDir::toNativeSeparators(absolutePath), error.isEmpty() ? QStringLiteral("unknown error") : error));
         return false;
     }
-    currentProjectPath = QFileInfo(path).absoluteFilePath();
+    const QString previousPath = currentProjectPath;
+    currentProjectPath = absolutePath;
+    recoveredSuggestedPath.clear();
     savedProjectSnapshot = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
     projectModified = false;
+    lastSavedAt = QDateTime::currentDateTime();
+    autosavedEditCounter = editCounter;
+    // The saved file now holds these changes: drop the autosave snapshots
+    // (queued behind any autosave write still in flight).
+    if (recovery && backgroundIo) {
+        RecoveryManager* manager = recovery.get();
+        backgroundIo->start([manager, previousPath, absolutePath] {
+            manager->removeSnapshot(previousPath);
+            manager->removeSnapshot(absolutePath);
+        });
+    }
     updateWindowTitle();
-    statusBar()->showMessage("Project saved successfully.", 3000);
+    statusBar()->showMessage("Project saved.", 3000);
     updateStatusBar();
+    updateSaveStatusLabel();
     return true;
+}
+
+int MainWindow::autosaveIntervalMs() const {
+    const int overrideMs = qEnvironmentVariableIntValue("Z_AUTOSAVE_INTERVAL_MS");
+    if (overrideMs > 0) return overrideMs;
+    return PreferencesDialog::getAutosaveMinutes() * 60 * 1000;
+}
+
+void MainWindow::runAutosave(const QString& reason) {
+    if (!recoveryAvailable || !recovery || !backgroundIo) return;
+    const bool scheduled = reason == QLatin1String("timer");
+    const int interval = autosaveIntervalMs();
+    if (scheduled && interval <= 0) return; // autosave turned off
+    if (editCounter == autosavedEditCounter) return; // nothing new since the last snapshot
+    if (scheduled && (isPlaying || importInProgress)) return; // never interrupt playback or import
+    if (scheduled && lastAutosaveClock.elapsed() < interval) return;
+    updateProjectModifiedState();
+    if (!projectModified) {
+        autosavedEditCounter = editCounter;
+        return;
+    }
+    // Serialising reads the project, so it runs here on the UI thread; the
+    // file write happens on the background I/O thread.
+    QElapsedTimer serializeTimer;
+    serializeTimer.start();
+    const QByteArray json = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
+    lastAutosaveSerializeMs = serializeTimer.nsecsElapsed() / 1.0e6;
+    const quint64 counter = editCounter;
+    const QString originalPath = currentProjectPath;
+    RecoveryManager* manager = recovery.get();
+    const QPointer<MainWindow> self(this);
+    backgroundIo->start([manager, json, originalPath, counter, self] {
+        QString error;
+        QElapsedTimer writeTimer;
+        writeTimer.start();
+        const bool ok = manager->writeSnapshot(json, originalPath, &error);
+        const double writeMs = writeTimer.nsecsElapsed() / 1.0e6;
+        QMetaObject::invokeMethod(qApp, [self, ok, error, counter, writeMs] {
+            if (self) self->onAutosaveFinished(ok, error, counter, writeMs);
+        }, Qt::QueuedConnection);
+    });
+    lastAutosaveClock.restart();
+}
+
+void MainWindow::onAutosaveFinished(bool ok, const QString& error, quint64 counter, double writeMs) {
+    lastAutosaveWriteMs = writeMs;
+    if (ok) {
+        autosavedEditCounter = std::max(autosavedEditCounter, counter);
+        lastAutosavedAt = QDateTime::currentDateTime();
+        lastAutosaveError.clear();
+    } else {
+        // Not modal: the project is still open; the user can save manually.
+        if (lastAutosaveError.isEmpty()) {
+            statusBar()->showMessage(QString("Autosave failed: %1. Your project is still open - save it with Ctrl+S.").arg(error), 10000);
+        }
+        lastAutosaveError = error.isEmpty() ? QStringLiteral("unknown error") : error;
+        qWarning() << "[Autosave] Failed:" << lastAutosaveError;
+    }
+    updateSaveStatusLabel();
+}
+
+void MainWindow::updateSaveStatusLabel() {
+    if (!statusBar()) return;
+    if (!saveStatusLabel) {
+        saveStatusLabel = new QLabel(this);
+        saveStatusLabel->setObjectName("saveStatusLabel");
+        saveStatusLabel->setStyleSheet("color: #888898; font-size: 10px; padding-right: 12px;");
+        statusBar()->addPermanentWidget(saveStatusLabel);
+    }
+    QString text;
+    if (!projectModified) {
+        text = lastSavedAt.isValid() ? QString("Saved %1").arg(lastSavedAt.toString("HH:mm")) : QStringLiteral("No unsaved changes");
+    } else {
+        text = QStringLiteral("Unsaved changes");
+        if (!lastAutosaveError.isEmpty()) {
+            text += QStringLiteral(" - autosave failed");
+        } else if (lastAutosavedAt.isValid() && autosavedEditCounter == editCounter) {
+            text += QString(" - recoverable (autosaved %1)").arg(lastAutosavedAt.toString("HH:mm"));
+        } else if (!recoveryAvailable || autosaveIntervalMs() <= 0) {
+            text += QStringLiteral(" - autosave off");
+        }
+    }
+    saveStatusLabel->setText(text);
+    saveStatusLabel->setToolTip(recovery ? QString("Autosave snapshots: %1").arg(QDir::toNativeSeparators(recovery->directory())) : QString());
+}
+
+void MainWindow::checkForRecovery() {
+    if (!recovery) return;
+    const auto snapshots = recovery->orphanedSnapshots();
+    for (const auto& snapshot : snapshots) {
+        const QString name = snapshot.originalPath.isEmpty()
+            ? QStringLiteral("an untitled project") : QFileInfo(snapshot.originalPath).fileName();
+        QMessageBox box(QMessageBox::Warning, "Recover Unsaved Work",
+            QString("Z did not close properly last time.\n\n"
+                    "Unsaved changes to %1 from %2 can be recovered.\n\n"
+                    "Recover opens them as a new, unsaved project. Your original project file is not changed.")
+                .arg(name, snapshot.savedAt.toLocalTime().toString("yyyy-MM-dd HH:mm")),
+            QMessageBox::NoButton, this);
+        QAbstractButton* recoverButton = box.addButton("Recover", QMessageBox::AcceptRole);
+        box.addButton("Not Now", QMessageBox::RejectRole);
+        QAbstractButton* discardButton = box.addButton("Discard", QMessageBox::DestructiveRole);
+        box.setDefaultButton(qobject_cast<QPushButton*>(recoverButton));
+        box.exec();
+        if (box.clickedButton() == recoverButton) {
+            if (recoverSnapshot(snapshot)) {
+                recovery->discard(snapshot);
+                break; // one project at a time; others are offered next start
+            }
+        } else if (box.clickedButton() == discardButton) {
+            recovery->discard(snapshot);
+        }
+    }
+}
+
+bool MainWindow::recoverSnapshot(const RecoveryManager::Snapshot& snapshot) {
+    QJsonObject project;
+    QString originalPath;
+    QString error;
+    if (!RecoveryManager::readSnapshot(snapshot.file, project, &originalPath, nullptr, &error)) {
+        QMessageBox::warning(this, "Recovery Failed",
+            QString("The recovery snapshot could not be read (%1). It has been kept in:\n%2")
+                .arg(error, QDir::toNativeSeparators(snapshot.file)));
+        return false;
+    }
+    // Open through the normal project path (media loading, validation).
+    const QString temporary = recovery->directory() + QStringLiteral("/recovered-%1.json").arg(snapshot.sessionId);
+    {
+        QSaveFile file(temporary);
+        if (!file.open(QIODevice::WriteOnly) ||
+            file.write(QJsonDocument(project).toJson(QJsonDocument::Compact)) < 0 || !file.commit()) {
+            QMessageBox::warning(this, "Recovery Failed", QString("Could not prepare the recovered project: %1").arg(file.errorString()));
+            return false;
+        }
+    }
+    const bool opened = openProjectFile(temporary);
+    QFile::remove(temporary);
+    if (!opened) return false;
+    // A recovered project is new and unsaved; Save asks where to put it.
+    currentProjectPath.clear();
+    recoveredSuggestedPath = originalPath.isEmpty() ? QString()
+        : QFileInfo(originalPath).absolutePath() + "/" + QFileInfo(originalPath).completeBaseName() + " (Recovered).json";
+    savedProjectSnapshot.clear();
+    projectModified = true;
+    ++editCounter;
+    updateWindowTitle();
+    updateSaveStatusLabel();
+    statusBar()->showMessage(QString("Recovered unsaved changes from %1. Save the project to keep them.")
+        .arg(snapshot.savedAt.toLocalTime().toString("HH:mm")), 10000);
+    runAutosave(QStringLiteral("recovered"));
+    return true;
+}
+
+void MainWindow::endRecoverySession() {
+    if (backgroundIo) backgroundIo->waitForDone();
+    if (recovery) recovery->endSession();
 }
 
 bool MainWindow::maybeSaveProject() {
@@ -2195,41 +2915,58 @@ void MainWindow::togglePlayback() {
     }
     if (isPlaying) {
         playbackTimer->start(16);
+        syncAudioTimeline();
         AudioEngine::instance().setPlayheadTime(currentPlayhead);
-        bool audioOk = AudioEngine::instance().start();
+        const bool audioOk = AudioEngine::instance().start();
         playbackWallClock.restart();
         playbackStartPlayhead = currentPlayhead;
         lastAudioPlayhead = currentPlayhead;
-        audioStallCount = 0;
-        qDebug() << "[Playback] START at" << currentPlayhead << "s. Audio hardware active:" << audioOk;
+        lastAudioAdvanceMs = 0;
+        playbackUsesWallClock = !audioOk;
+        if (!audioOk) {
+            const auto audioStatus = AudioEngine::instance().status();
+            const QString reason = audioStatus.error.empty() ? QStringLiteral("no audio output device")
+                                                             : QString::fromStdString(audioStatus.error);
+            statusBar()->showMessage("Playing without sound: " + reason, 8000);
+        }
+        qDebug() << "[Playback] START at" << currentPlayhead << "s. Audio output active:" << audioOk;
     } else {
         playbackTimer->stop();
         AudioEngine::instance().stop();
+        AudioEngine::instance().setPlayheadTime(currentPlayhead);
         qDebug() << "[Playback] STOP at" << currentPlayhead << "s";
     }
 }
 
-void MainWindow::onPlaybackTimer() {
-    double audioTime = AudioEngine::instance().getPlayheadTime();
-    double wallElapsed = playbackWallClock.nsecsElapsed() / 1.0e9;
-    double expectedWallTime = playbackStartPlayhead + wallElapsed;
+void MainWindow::syncAudioTimeline() {
+    std::vector<AudioTimelineSegment> segments = AudioTimeline::build(Project::instance().getTracks());
+    if (segments == lastAudioTimeline) return;
+    lastAudioTimeline = segments;
+    AudioEngine::instance().setTimeline(std::move(segments), true);
+}
 
-    if (std::abs(audioTime - lastAudioPlayhead) > 0.0005) {
-        currentPlayhead = audioTime;
-        lastAudioPlayhead = audioTime;
-        audioStallCount = 0;
-    } else {
-        audioStallCount++;
-        if (audioStallCount > 4) {
-            currentPlayhead = expectedWallTime;
-            AudioEngine::instance().setPlayheadTime(currentPlayhead);
-            lastAudioPlayhead = currentPlayhead;
-            if (audioStallCount == 5) {
-                qDebug() << "[Playback] Audio playhead inactive; falling back to wall-clock timing at" << currentPlayhead << "s";
-            }
-        } else {
+void MainWindow::onPlaybackTimer() {
+    // Audio is the master clock: the playhead follows the samples the device
+    // is playing. Before the first buffer is audible (output latency) the
+    // clock holds at the start position. If the audio clock stops advancing
+    // for longer than any device latency (no device, device lost) playback
+    // continues on the wall clock from the last audio position instead.
+    const qint64 nowMs = playbackWallClock.elapsed();
+    const double audioTime = AudioEngine::instance().getPlayheadTime();
+    if (!playbackUsesWallClock) {
+        if (audioTime > lastAudioPlayhead + 0.0005) {
             currentPlayhead = audioTime;
+            lastAudioPlayhead = audioTime;
+            lastAudioAdvanceMs = nowMs;
+        } else if (nowMs - lastAudioAdvanceMs > 750) {
+            playbackUsesWallClock = true;
+            playbackStartPlayhead = currentPlayhead;
+            playbackWallClock.restart();
+            qWarning() << "[Playback] Audio clock stalled; continuing on the wall clock at" << currentPlayhead << "s";
+            statusBar()->showMessage("Audio output stopped responding; playback continues without sound.", 6000);
         }
+    } else {
+        currentPlayhead = playbackStartPlayhead + playbackWallClock.nsecsElapsed() / 1.0e9;
     }
 
     double maxDuration = std::max(10.0, Project::instance().getDuration());
@@ -2243,7 +2980,7 @@ void MainWindow::onPlaybackTimer() {
             playbackStartPlayhead = loopStart;
             playbackWallClock.restart();
             lastAudioPlayhead = loopStart;
-            audioStallCount = 0;
+            lastAudioAdvanceMs = 0;
             AudioEngine::instance().setPlayheadTime(loopStart);
         } else {
             qDebug() << "[Playback] Track end reached (" << loopEnd << "s) -> stopping playback";
@@ -2258,43 +2995,27 @@ void MainWindow::onPlaybackTimer() {
 }
 
 void MainWindow::onTimelineScrubbed(double time) {
+    if (isPlaying && std::abs(time - currentPlayhead) > 1e-6) {
+        // A seek while playing (timeline click, jump, frame step): restart
+        // the audio there and re-anchor both clocks.
+        AudioEngine::instance().setPlayheadTime(time);
+        playbackWallClock.restart();
+        playbackStartPlayhead = time;
+        lastAudioPlayhead = time;
+        lastAudioAdvanceMs = 0;
+    }
     currentPlayhead = time;
     updateTimecodeDisplay(time);
     timelinePanel->setPlayhead(time);
     inspectorPanel->setCurrentTime(time);
     glWidget->setPlaybackTime(time);
 
-    // Audio lanes are independent from the visible clip stack. Existing
-    // projects without audio lanes retain their original video-attached audio.
-    const auto& allTracks = Project::instance().getTracks();
-    const bool hasDedicatedAudioTracks = std::any_of(allTracks.begin(), allTracks.end(), [](const TimelineTrack& track) {
-        return track.type == TimelineTrackType::Audio;
-    });
-    const ProjectClip* activeAudioClip = nullptr;
-    for (auto it = allTracks.rbegin(); it != allTracks.rend() && !activeAudioClip; ++it) {
-        if (it->type != TimelineTrackType::Audio && hasDedicatedAudioTracks) continue;
-        for (const auto& clip : it->clips) {
-            if (time >= clip.timelineStart && time < clip.timelineStart + clip.sourceDuration) {
-                activeAudioClip = &clip;
-                break;
-            }
-        }
-    }
-    if (activeAudioClip) {
-        const QString audioClipId = QString::fromStdString(activeAudioClip->id);
-        if (activeAudioClipId != audioClipId) {
-            const std::string mediaId = activeAudioClip->mediaId.empty() ? activeAudioClip->id : activeAudioClip->mediaId;
-            std::vector<float> audioSamples;
-            if (VideoEngine::instance().getAudioSamples(mediaId, audioSamples)) {
-                AudioEngine::instance().loadClipSamples(audioSamples, activeAudioClip->timelineStart, activeAudioClip->sourceStart, activeAudioClip->sourceDuration);
-            } else {
-                AudioEngine::instance().clearClipSamples();
-            }
-            activeAudioClipId = audioClipId;
-        }
-    } else if (!activeAudioClipId.isEmpty()) {
-        AudioEngine::instance().clearClipSamples();
-        activeAudioClipId.clear();
+    // Preview audio: every audible clip is mixed by the audio engine (see
+    // AudioTimeline::build). Rebuilt here because every edit ends with a
+    // refresh through this function; the engine is only updated on change.
+    syncAudioTimeline();
+    if (!isPlaying) {
+        AudioEngine::instance().setPlayheadTime(time);
     }
 
     const ProjectClip* topClip = nullptr;
@@ -2373,27 +3094,58 @@ void MainWindow::onTimelineScrubbed(double time) {
         double progress = (time - transStart) / activeTrans->duration;
         progress = std::clamp(progress, 0.0, 1.0);
 
-        double localTime1 = transLeftClip->sourceStart + std::max(0.0, time - transLeftClip->timelineStart);
-        double localTime2 = transRightClip->sourceStart + std::max(0.0, time - transRightClip->timelineStart);
-        if (!isPlaying) {
-            AudioEngine::instance().setPlayheadTime(time);
-        }
+        // Source times use the clips' handles: the media past the left
+        // clip's out point and before the right clip's in point. Where the
+        // media has no more frames the decoder holds its first/last frame.
+        double localTime1 = std::max(0.0, transLeftClip->sourceStart + (time - transLeftClip->timelineStart));
+        double localTime2 = std::max(0.0, transRightClip->sourceStart + (time - transRightClip->timelineStart));
 
         DecodedVideoFrame frame1, frame2;
         const ProjectClip* effectClip = progress < 0.5 ? transLeftClip : transRightClip;
         applyEffectsToRenderer(time, topTrack, effectClip);
         const std::string mediaId1 = transLeftClip->mediaId.empty() ? transLeftClip->id : transLeftClip->mediaId;
         const std::string mediaId2 = transRightClip->mediaId.empty() ? transRightClip->id : transRightClip->mediaId;
-        bool gotFrame1 = VideoEngine::instance().getFrame(mediaId1, localTime1, frame1);
-        bool gotFrame2 = VideoEngine::instance().getFrame(mediaId2, localTime2, frame2);
 
-        if (gotFrame1 && gotFrame2 && !frame1.rgbData.empty() && !frame2.rgbData.empty()) {
-            glWidget->updateTransitionFrames(frame1, frame2, progress, activeTrans->pluginId);
-        } else if (gotFrame1 && !frame1.rgbData.empty()) {
-            glWidget->updateFrame(frame1);
-        } else if (gotFrame2 && !frame2.rgbData.empty()) {
-            glWidget->updateFrame(frame2);
+        if (BuiltinTransitions::isCodecTransition(activeTrans->pluginId)) {
+            // Genuine datamosh: frames come from the rendered cache clip, in
+            // preview and export alike. Until it exists, a plain cut is shown
+            // (never a shader imitation) and the status bar says why.
+            DatamoshTransition::Request request;
+            double windowStart = transStart;
+            CodecTransitionState* state = nullptr;
+            if (codecTransitionRequest(*activeTrans, *transLeftClip, *transRightClip, request, windowStart)) {
+                state = ensureCodecTransition(request);
+            }
+            DecodedVideoFrame moshFrame;
+            if (state && state->stage == CodecTransitionState::Stage::Ready &&
+                VideoEngine::instance().getFrame(state->mediaId, std::max(0.0, time - windowStart), moshFrame) &&
+                !moshFrame.rgbData.empty()) {
+                glWidget->updateFrame(std::move(moshFrame));
+            } else {
+                const bool beforeCut = time < cutPoint;
+                DecodedVideoFrame cutFrame;
+                if (VideoEngine::instance().getFrame(beforeCut ? mediaId1 : mediaId2, beforeCut ? localTime1 : localTime2, cutFrame) &&
+                    !cutFrame.rgbData.empty()) {
+                    glWidget->updateFrame(std::move(cutFrame));
+                }
+                if (state && statusBar() && !isPlaying) {
+                    statusBar()->showMessage(state->stage == CodecTransitionState::Stage::Failed
+                        ? "Datamosh transition could not be rendered (" + state->error + "); showing a plain cut."
+                        : QString("Rendering datamosh transition… %1% (showing a plain cut until it is ready)").arg(qRound(state->progress * 100)),
+                        4000);
+                }
+            }
         } else {
+            bool gotFrame1 = VideoEngine::instance().getFrame(mediaId1, localTime1, frame1);
+            bool gotFrame2 = VideoEngine::instance().getFrame(mediaId2, localTime2, frame2);
+
+            if (gotFrame1 && gotFrame2 && !frame1.rgbData.empty() && !frame2.rgbData.empty()) {
+                glWidget->updateTransitionFrames(frame1, frame2, progress, activeTrans->pluginId, transitionUniformValues(*activeTrans));
+            } else if (gotFrame1 && !frame1.rgbData.empty()) {
+                glWidget->updateFrame(frame1);
+            } else if (gotFrame2 && !frame2.rgbData.empty()) {
+                glWidget->updateFrame(frame2);
+            }
         }
     } else if (topClip) {
         activeClipId = QString::fromStdString(topClip->id);
@@ -2401,25 +3153,73 @@ void MainWindow::onTimelineScrubbed(double time) {
 
         double localTime = topClip->sourceStart + std::max(0.0, time - topClip->timelineStart);
         if (localTime < 0.0) localTime = 0.0;
-        if (!isPlaying) {
-            AudioEngine::instance().setPlayheadTime(time);
-        }
 
         DecodedVideoFrame frame;
         applyEffectsToRenderer(time, topTrack, topClip);
         const std::string clipKey = topClip->mediaId.empty() ? topClip->id : topClip->mediaId;
         bool gotFrame = false;
         const bool asyncPlayback = isPlaying && VideoEngine::instance().isAsyncDecodeEnabled();
+        // Export: the async worker decodes ahead; only exact frames are used.
+        const bool exportPrefetch = !isPlaying && VideoEngine::instance().isExportPrefetchEnabled() &&
+            VideoEngine::instance().isAsyncDecodeEnabled();
         const bool clipCacheable = VideoEngine::instance().isClipCacheable(clipKey);
         std::shared_ptr<const DecodedVideoFrame> cachedFrame;
-        if (asyncPlayback && clipCacheable) {
+        QElapsedTimer syncDecodeTimer;
+        auto decodeSynchronously = [&] {
+            syncDecodeTimer.start();
+            gotFrame = VideoEngine::instance().getFrame(clipKey, localTime, frame);
+            const double ms = syncDecodeTimer.nsecsElapsed() / 1.0e6;
+            ++previewFrameStats.synchronous;
+            previewFrameStats.synchronousMsTotal += ms;
+            previewFrameStats.synchronousMsMax = std::max(previewFrameStats.synchronousMsMax, ms);
+        };
+        // Paused preview (not export): a seek that needs a keyframe search
+        // goes to the async worker instead of freezing the UI thread.
+        const bool pausedPreview = !isPlaying && !exportPrefetch && VideoEngine::instance().isAsyncDecodeEnabled();
+        bool deferred = false;
+        if (pausedPreview && clipCacheable) {
             cachedFrame = VideoEngine::instance().tryGetCachedFramePtr(clipKey, localTime);
-            if (!cachedFrame) cachedFrame = VideoEngine::instance().tryGetNearestCachedFramePtr(clipKey, localTime, 0.08);
-            if (!cachedFrame) gotFrame = VideoEngine::instance().getFrame(clipKey, localTime, frame);
+            if (cachedFrame) {
+                ++previewFrameStats.exact;
+            } else if (VideoEngine::instance().canDecodeWithoutSeek(clipKey, localTime)) {
+                decodeSynchronously();
+            } else {
+                setPreviewPending(true, clipKey, localTime);
+                // The worker may have cached the frame between the miss above
+                // and the pending flag; its notification would have been lost.
+                cachedFrame = VideoEngine::instance().tryGetCachedFramePtr(clipKey, localTime);
+                if (cachedFrame) {
+                    ++previewFrameStats.exact;
+                } else {
+                    deferred = true;
+                    ++previewFrameStats.deferred;
+                }
+            }
+            if (deferred) {
+                // Must be delivered: restart the worker at this frame.
+                VideoEngine::instance().requestFrameDecode(clipKey, localTime);
+            } else {
+                // Primes decode-ahead for stepping or pressing play.
+                VideoEngine::instance().requestFrameAsync(clipKey, localTime);
+            }
+        } else if ((asyncPlayback || exportPrefetch) && clipCacheable) {
+            cachedFrame = VideoEngine::instance().tryGetCachedFramePtr(clipKey, localTime);
+            if (cachedFrame) ++previewFrameStats.exact;
+            if (!cachedFrame && asyncPlayback) {
+                // The exact frame is still decoding. Hold the latest earlier
+                // frame (up to ~3 frames old) rather than block the UI thread;
+                // never show a frame before its time. Counted as a late frame.
+                const double fps = std::max(1.0, VideoEngine::instance().getFps(clipKey));
+                cachedFrame = VideoEngine::instance().tryGetCachedFrameAtOrBefore(clipKey, localTime, 3.0 / fps);
+                if (cachedFrame) ++previewFrameStats.nearest;
+            }
+            if (!cachedFrame) decodeSynchronously();
             VideoEngine::instance().requestFrameAsync(clipKey, localTime);
         } else {
-            gotFrame = VideoEngine::instance().getFrame(clipKey, localTime, frame);
+            decodeSynchronously();
         }
+        if (!cachedFrame && !gotFrame && !deferred) ++previewFrameStats.missing;
+        if (cachedFrame || gotFrame) setPreviewPending(false);
 
         std::shared_ptr<const DecodedVideoFrame> sharedFrame;
         if (cachedFrame) {
@@ -2445,14 +3245,56 @@ void MainWindow::onTimelineScrubbed(double time) {
             // Keep the last valid frame while async decoding catches up.
         }
     } else {
+        setPreviewPending(false);
         glWidget->clearFrame();
-        if (!isPlaying) {
-            AudioEngine::instance().setPlayheadTime(time);
-        }
         activeClipId.clear();
         activeFilePath.clear();
         glWidget->setActiveEffects({});
     }
+}
+
+void MainWindow::setPreviewPending(bool pending, const std::string& clipKey, double sourceTime) {
+    if (pending) {
+        pendingPreviewClipKey = clipKey;
+        pendingPreviewSourceTime = sourceTime;
+        // Safety net: if the background decode has not delivered the frame
+        // within 1.5 s (e.g. it was evicted or skipped), decode it here so the
+        // preview never stays on a stale frame.
+        if (!pendingPreviewWatchdog) {
+            pendingPreviewWatchdog = new QTimer(this);
+            pendingPreviewWatchdog->setSingleShot(true);
+            pendingPreviewWatchdog->setInterval(1500);
+            connect(pendingPreviewWatchdog, &QTimer::timeout, this, [this] {
+                if (!previewPending.load(std::memory_order_acquire) || isPlaying) return;
+                qWarning() << "[Preview] Background decode did not deliver the frame for"
+                           << pendingPreviewSourceTime << "s; decoding it on the UI thread.";
+                ++previewFrameStats.watchdogDecodes;
+                DecodedVideoFrame frame;
+                if (VideoEngine::instance().getFrame(pendingPreviewClipKey, pendingPreviewSourceTime, frame)) {
+                    onTimelineScrubbed(currentPlayhead);
+                }
+            });
+        }
+        pendingPreviewWatchdog->start();
+    } else if (pendingPreviewWatchdog) {
+        pendingPreviewWatchdog->stop();
+    }
+    previewPending.store(pending, std::memory_order_release);
+    if (glWidget) glWidget->setFrameLoading(pending);
+}
+
+void MainWindow::onPreviewFrameReady(const std::string& clipKey, double timestamp) {
+    if (!previewPending.load(std::memory_order_acquire) || isPlaying) return;
+    if (clipKey != pendingPreviewClipKey) return;
+    const double fps = std::max(1.0, VideoEngine::instance().getFps(clipKey));
+    const bool covers = pendingPreviewSourceTime >= timestamp - 0.0005 &&
+        pendingPreviewSourceTime < timestamp + 1.0 / fps - 0.0005;
+    // Any later frame also means the target has been handled (or skipped):
+    // re-check the cache either way.
+    if (!covers && timestamp < pendingPreviewSourceTime) return;
+    if (!covers && !VideoEngine::instance().tryGetCachedFramePtr(clipKey, pendingPreviewSourceTime)) return;
+    // The exact frame is cached now; re-render the current playhead.
+    onTimelineScrubbed(currentPlayhead);
 }
 
 void MainWindow::onPlaybackQualityChanged(int index) {
@@ -2559,8 +3401,7 @@ void MainWindow::refreshDetectionMaskTargets() {
     if (clip) {
         for (const auto& effect : clip->effects) {
             const std::string& id = effect.pluginId;
-            if (id == "datamosh" || id == "optical_smear" || id == "cpu_xor" || id == "cpu_or" ||
-                id == "cpu_and" || id == "cpu_xnor" || id == "cpu_nand" || id == "object_mask") {
+            if (BuiltinEffects::isDecoderEffect(id) || id == "object_mask") {
                 continue;
             }
             if (const auto* plugin = PluginManager::instance().findPlugin(id)) {
@@ -2613,6 +3454,106 @@ void MainWindow::updateDetectionMaskTargets() {
     if (glWidget) glWidget->setDetectionMaskEffectIds(detectionMaskTargetEffectIds);
 }
 
+ProjectClip* MainWindow::detectionClip(const QString& id) {
+    if (id.isEmpty()) return nullptr;
+    const auto key = id.toStdString();
+    for (auto& track : Project::instance().getTracks()) {
+        if (track.type != TimelineTrackType::Video) continue;
+        for (auto& clip : track.clips) if (clip.id == key) return &clip;
+    }
+    return nullptr;
+}
+
+// Store each sample independently. Undo snapshots share unchanged values;
+// playback only needs to read the two samples bracketing the playhead.
+QJsonArray MainWindow::encodeSample(const DetectionWorkerResult& result) {
+    const auto points = [](const auto& path) {
+        QJsonArray data;
+        for (const auto& point : path) {
+            data.append(point.x);
+            data.append(point.y);
+        }
+        return data;
+    };
+    QJsonArray boxes;
+    for (const auto& box : result.detections) {
+        boxes.append(QJsonArray{box.trackId, QString::fromStdString(box.label), box.confidence,
+            box.x, box.y, box.w, box.h, points(box.trail), points(box.outline), box.outlineIsSemantic});
+    }
+    return {result.sourceTime, result.width, result.height, boxes};
+}
+
+MainWindow::CachedDetectionSample MainWindow::decodeSample(const QJsonValue& value) {
+    const auto row = value.toArray();
+    if (row.size() != 4) return {};
+    CachedDetectionSample sample{row.at(0).toDouble(), row.at(1).toInt(), row.at(2).toInt(), {}};
+    const auto readPoints = [](const QJsonArray& coords, auto& path) {
+        for (qsizetype i = 1; i < coords.size(); i += 2) {
+            path.push_back({float(coords.at(i-1).toDouble()), float(coords.at(i).toDouble())});
+        }
+    };
+    for (const auto& entry : row.at(3).toArray()) {
+        const auto fields = entry.toArray();
+        if (fields.size() != 10) continue;
+        DetectionBox box;
+        box.trackId = fields.at(0).toInt();
+        box.label = fields.at(1).toString().toStdString();
+        box.confidence = fields.at(2).toDouble();
+        box.x = fields.at(3).toDouble();
+        box.y = fields.at(4).toDouble();
+        box.w = fields.at(5).toDouble();
+        box.h = fields.at(6).toDouble();
+        readPoints(fields.at(7).toArray(), box.trail);
+        readPoints(fields.at(8).toArray(), box.outline);
+        box.outlineIsSemantic = fields.at(9).toBool();
+        sample.detections.push_back(std::move(box));
+    }
+    return sample;
+}
+
+void MainWindow::saveTrackVisibility() {
+    auto* clip = detectionClip(detectionSourceClipId);
+    if (!displayingScan || !clip) return;
+    QJsonArray hidden;
+    for (int id : rejectedDetectionTracks[clip->id]) hidden.append(id);
+    if (hidden == clip->detectionScan.value("hidden").toArray()) return;
+    AppState::instance().pushUndoState();
+    clip->detectionScan["hidden"] = hidden;
+}
+
+void MainWindow::renameDetectionTrack() {
+    const QString clipId = detectionSourceClipId;
+    auto* clip = detectionClip(clipId);
+    auto* item = detectionList->currentItem();
+    if (!displayingScan || !clip || !item || clip->detectionScan.isEmpty()) {
+        scanStatus->setText("Select a tracked object from a completed scan to rename it.");
+        return;
+    }
+    const QString id = item->data(Qt::UserRole).toString();
+    const auto revision = clip->detectionScan.value("revision");
+    auto names = clip->detectionScan.value("names").toObject();
+    bool ok = false;
+    const auto name = QInputDialog::getText(this, "Rename Track", "Name tag (blank restores the model label):",
+        QLineEdit::Normal, names.value(id).toString(), &ok).trimmed().left(96);
+    clip = detectionClip(clipId);
+    if (!ok || !clip || clip->detectionScan.value("revision") != revision || name == names.value(id).toString()) return;
+    AppState::instance().pushUndoState();
+    if (name.isEmpty()) names.remove(id);
+    else names.insert(id, name);
+    clip->detectionScan["names"] = names;
+    applyCurrentDetectionFilters();
+}
+
+void MainWindow::clearSelectedScan() {
+    if (detectionScanInProgress) cancelDetectionScan();
+    if (auto* clip = detectionClip(detectionSourceClipId); clip && !clip->detectionScan.isEmpty()) {
+        AppState::instance().pushUndoState();
+        clip->detectionScan = {};
+    }
+    clearDetections();
+    scanStatus->setText("Cleared current detections.");
+}
+
 void MainWindow::clearDetections() {
     ++detectionGeneration;
     ++maskGeneration;
@@ -2630,7 +3571,11 @@ void MainWindow::clearDetections() {
     detectionWorkerTrackClipId.clear();
     detectionWorkerTrackSourceTime = -1.0;
     rejectedDetectionTracks.clear();
-    clipDetectionCaches.clear();
+    displayingScan = false;
+    pendingScan = {};
+    pendingSamples = {};
+    pendingClipId.clear();
+    if (scanProgress) { scanProgress->setRange(0, 1); scanProgress->setValue(0); }
     if (detectionList) detectionList->clear();
     if (glWidget) {
         glWidget->setDetections({});
@@ -2662,6 +3607,9 @@ void MainWindow::updateClassFilterFromUi() {
 void MainWindow::refreshDetectionList() {
     if (!detectionList) return;
     const QSignalBlocker blocker(detectionList);
+    const int selectedId = detectionList->currentItem() ? detectionList->currentItem()->data(Qt::UserRole).toInt() : -1;
+    const auto* clip = displayingScan ? detectionClip(detectionSourceClipId) : nullptr;
+    const auto names = clip ? clip->detectionScan.value("names").toObject() : QJsonObject{};
     detectionList->clear();
 
     const auto rejectedIt = rejectedDetectionTracks.find(detectionSourceClipId.toStdString());
@@ -2670,12 +3618,13 @@ void MainWindow::refreshDetectionList() {
         const QString track = box.trackId > 0 ? QString("#%1  ").arg(box.trackId) : QString();
         auto* item = new QListWidgetItem(QString("%1%2  (%3%)  [%4x%5]")
             .arg(track)
-            .arg(QString::fromStdString(box.label.empty() ? "object" : box.label))
+            .arg(names.value(QString::number(box.trackId)).toString(QString::fromStdString(box.label.empty() ? "object" : box.label)))
             .arg(box.confidence * 100.0f, 0, 'f', 0)
             .arg(box.w * currentDetectionFrameWidth, 0, 'f', 0)
             .arg(box.h * currentDetectionFrameHeight, 0, 'f', 0), detectionList);
         if (box.trackId > 0) {
             item->setData(Qt::UserRole, box.trackId);
+            if (selectedId == box.trackId) detectionList->setCurrentItem(item);
             item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
             const bool rejected = rejectedIt != rejectedDetectionTracks.end() &&
                 rejectedIt->second.contains(box.trackId);
@@ -2686,6 +3635,8 @@ void MainWindow::refreshDetectionList() {
 
 void MainWindow::applyCurrentDetectionFilters() {
     currentDetections.clear();
+    const auto* clip = displayingScan ? detectionClip(detectionSourceClipId) : nullptr;
+    const auto names = clip ? clip->detectionScan.value("names").toObject() : QJsonObject{};
     const auto rejectedIt = rejectedDetectionTracks.find(detectionSourceClipId.toStdString());
     for (const auto& box : rawCurrentDetections) {
         if (detectionClassFilterEnabled && !allowedDetectionClasses.contains(box.label)) continue;
@@ -2694,6 +3645,8 @@ void MainWindow::applyCurrentDetectionFilters() {
             continue;
         }
         currentDetections.push_back(box);
+        const auto alias = names.value(QString::number(box.trackId)).toString();
+        if (!alias.isEmpty()) currentDetections.back().label = alias.toStdString();
     }
     refreshDetectionList();
     if (glWidget) {
@@ -2710,7 +3663,7 @@ void MainWindow::applyDetectionResults(
     int width,
     int height,
     bool fromPrecomputedScan) {
-    Q_UNUSED(fromPrecomputedScan);
+    displayingScan = fromPrecomputedScan;
     rawCurrentDetections = std::move(detections);
     detectionSourceClipId = sourceClipId;
     lastDetectionPlayhead = sourceTime;
@@ -2720,22 +3673,24 @@ void MainWindow::applyDetectionResults(
 }
 
 bool MainWindow::applyPrecomputedDetectionsForClip(const ProjectClip& clip, double sourceTime) {
-    const auto cacheIt = clipDetectionCaches.find(clip.id);
-    if (cacheIt == clipDetectionCaches.end() || cacheIt->second.samples.empty()) return false;
-
-    const auto& samples = cacheIt->second.samples;
-    const auto after = std::lower_bound(samples.begin(), samples.end(), sourceTime,
-        [](const CachedDetectionSample& sample, double time) { return sample.sourceTime < time; });
-    const auto before = after == samples.begin() ? after : std::prev(after);
-    if (before == samples.end()) return false;
-
-    const CachedDetectionSample* first = &*before;
-    const CachedDetectionSample* second = nullptr;
-    if (after != samples.end() && after != before && after->sourceTime > before->sourceTime) {
-        second = &*after;
+    const auto& scan = clip.detectionScan;
+    const auto samples = scan.value("samples").toArray();
+    if (samples.isEmpty() || scan.value("path").toString() != QString::fromStdString(clip.filePath) ||
+        sourceTime < scan.value("start").toDouble() - 0.0001 || sourceTime >= scan.value("end").toDouble()) {
+        if (displayingScan) applyDetectionResults({}, {}, -1, 0, 0);
+        return false;
     }
-
-    std::vector<DetectionBox> trackedDetections = first->detections;
+    auto& hidden = rejectedDetectionTracks[clip.id];
+    hidden.clear();
+    for (const auto& id : scan.value("hidden").toArray()) hidden.insert(id.toInt());
+    const auto after = std::upper_bound(samples.constBegin(), samples.constEnd(), sourceTime,
+        [](double time, const QJsonValue& value) { return time < value.toArray().at(0).toDouble(); });
+    const auto before = after == samples.constBegin() ? after : std::prev(after);
+    const auto previous = decodeSample(*before);
+    const auto next = after != samples.constEnd() ? decodeSample(*after) : CachedDetectionSample{};
+    const CachedDetectionSample* first = &previous;
+    const CachedDetectionSample* second = next.sourceTime > first->sourceTime ? &next : nullptr;
+    auto trackedDetections = first->detections;
     const auto motion = detectionTrackMotionCombo
         ? static_cast<DetectionTrackMotion>(detectionTrackMotionCombo->currentData().toInt())
         : DetectionTrackMotion::Stepped;
@@ -2752,18 +3707,18 @@ bool MainWindow::applyPrecomputedDetectionsForClip(const ProjectClip& clip, doub
             const auto match = std::find_if(second->detections.begin(), second->detections.end(),
                 [&box](const DetectionBox& candidate) { return candidate.trackId == box.trackId; });
             if (match == second->detections.end()) continue;
+            const auto original = box;
             box.x += (match->x - box.x) * progress;
             box.y += (match->y - box.y) * progress;
             box.w += (match->w - box.w) * progress;
             box.h += (match->h - box.h) * progress;
             box.confidence += (match->confidence - box.confidence) * progress;
+            // Keep the semantic outline attached to the interpolated bounds.
+            for (auto& point : box.outline) {
+                point.x = box.x + (point.x - original.x) * box.w / std::max(original.w, 0.00001f);
+                point.y = box.y + (point.y - original.y) * box.h / std::max(original.h, 0.00001f);
+            }
         }
-    }
-
-    if (detectionSourceClipId == QString::fromStdString(clip.id) &&
-        std::abs(lastDetectionPlayhead - sourceTime) < 0.0001 &&
-        currentDetectionFrameWidth == first->width && currentDetectionFrameHeight == first->height) {
-        return true;
     }
 
     applyDetectionResults(std::move(trackedDetections), QString::fromStdString(clip.id), sourceTime,
@@ -2784,13 +3739,41 @@ void MainWindow::handleDetectionWorkerResult(const std::shared_ptr<DetectionWork
     if (!result) return;
 
     switch (result->type) {
-    case DetectionWorkerResultType::ModelLoaded:
+    case DetectionWorkerResultType::ModelLoaded: {
         if (result->generation != modelLoadGeneration) return;
         yoloModelReady = result->modelReady;
+        const QString path = QString::fromStdString(result->modelPath);
+        loadingYoloModelPath.clear();
+        // Only a successful load is shown as loaded; the previous model is
+        // unloaded by the worker either way.
+        for (auto& entry : yoloModels) {
+            if (entry.state == YoloModelEntry::State::Loaded || entry.state == YoloModelEntry::State::Loading) {
+                entry.state = YoloModelEntry::State::Available;
+            }
+        }
+        if (YoloModelEntry* entry = yoloModelEntry(path)) {
+            entry->state = result->success ? YoloModelEntry::State::Loaded : YoloModelEntry::State::Failed;
+            entry->detail = QString::fromStdString(result->status);
+            if (result->success) {
+                entry->classNames = result->classNames;
+                entry->classSource = QString::fromStdString(result->classSource);
+            }
+        }
+        loadedYoloModelPath = result->success ? path : QString();
+        if (result->success) {
+            rememberYoloModel(path);
+            setDetectionClasses(result->classNames, QString::fromStdString(result->classSource), QString());
+        } else {
+            const auto* entry = yoloModelEntry(path);
+            if (entry) setDetectionClasses(entry->classNames, entry->classSource, "Load failed. Filtering is unavailable.");
+            else setDetectionClasses({}, QString(), "Load failed. Choose another model.");
+        }
+        populateYoloModelCombo(path);
         if (detectionStatusLabel) detectionStatusLabel->setText(QString::fromStdString(result->status));
         if (statusBar()) statusBar()->showMessage(QString::fromStdString(result->status), result->success ? 5000 : 10000);
         if (result->success) queueDetectionForCurrentFrame(true);
         return;
+    }
 
     case DetectionWorkerResultType::FrameDetected:
         if (result->generation != detectionGeneration) return;
@@ -2813,45 +3796,65 @@ void MainWindow::handleDetectionWorkerResult(const std::shared_ptr<DetectionWork
 
     case DetectionWorkerResultType::ScanStarted:
         if (result->generation != detectionScanGeneration) return;
-        detectionScanInProgress = true;
-        if (detectEntireClipButton) detectEntireClipButton->setEnabled(false);
-        if (cancelDetectionScanButton) cancelDetectionScanButton->setEnabled(true);
-        if (detectionStatusLabel) detectionStatusLabel->setText(QString::fromStdString(result->status));
+        scanClock.restart();
+        scanProgress->setRange(0, result->sampleCount);
+        scanProgress->setValue(0);
+        scanStatus->setText("Scanning first sample…");
         return;
-
     case DetectionWorkerResultType::ScanSample: {
         if (result->generation != detectionScanGeneration) return;
-        auto& cache = clipDetectionCaches[result->sourceClipId];
-        cache.samples.push_back({result->sourceTime, result->width, result->height, std::move(result->detections)});
-        if (detectionStatusLabel) {
-            detectionStatusLabel->setText(QString("Scanning clip: %1 / %2 samples — %3")
-                .arg(result->sampleIndex).arg(result->sampleCount)
-                .arg(QString::fromStdString(result->status)));
+        pendingSamples.append(encodeSample(*result));
+        scanProgress->setValue(result->sampleIndex);
+        const double seconds = scanClock.elapsed() / 1000.0;
+        QString eta;
+        if (result->sampleIndex >= 3 && seconds > 1.0) {
+            const auto remaining = qRound(seconds * (result->sampleCount - result->sampleIndex) / result->sampleIndex);
+            eta = QString(" · about %1 s left").arg(remaining);
         }
-        if (latestDetectionFrameClipId == QString::fromStdString(result->sourceClipId)) {
-            if (const ProjectClip* clip = currentClip()) {
-                applyPrecomputedDetectionsForClip(*clip, latestDetectionFrameSourceTime);
-            }
-        }
+        scanStatus->setText(QString("%1 s into clip · %2%3")
+            .arg(result->sourceTime - pendingScan.value("start").toDouble(), 0, 'f', 2)
+            .arg(QString::fromStdString(result->status), eta));
         return;
     }
-
-    case DetectionWorkerResultType::ScanFinished:
+    case DetectionWorkerResultType::ScanFinished: {
         if (result->generation != detectionScanGeneration) return;
+        if (scanProgress->maximum() == 0) scanProgress->setRange(0, 1);
         detectionScanInProgress = false;
-        if (detectEntireClipButton) detectEntireClipButton->setEnabled(true);
-        if (cancelDetectionScanButton) cancelDetectionScanButton->setEnabled(false);
-        if (auto cacheIt = clipDetectionCaches.find(result->sourceClipId); cacheIt != clipDetectionCaches.end()) {
-            cacheIt->second.complete = result->success && !result->cancelled;
+        detectEntireClipButton->setEnabled(true);
+        cancelDetectionScanButton->setEnabled(false);
+        auto* clip = detectionClip(pendingClipId);
+        QString message = QString::fromStdString(result->status);
+        if (result->success && !result->cancelled) {
+            if (!clip || QString::fromStdString(clip->filePath) != pendingScan.value("path").toString() ||
+                clip->sourceStart != pendingScan.value("start").toDouble() ||
+                clip->sourceStart + clip->sourceDuration != pendingScan.value("end").toDouble() ||
+                pendingSamples.size() != result->sampleCount || pendingSamples.isEmpty()) {
+                message = "Scan not applied. Clip changed or samples were incomplete. Scan again.";
+            } else {
+                pendingScan["samples"] = pendingSamples;
+                AppState::instance().pushUndoState();
+                clip->detectionScan = pendingScan;
+                rejectedDetectionTracks.erase(clip->id);
+                if (latestDetectionFrameClipId == pendingClipId) {
+                    applyPrecomputedDetectionsForClip(*clip, latestDetectionFrameSourceTime);
+                }
+                message = QString("Scan complete · %1 samples in %2 s. Save the project to keep it.")
+                    .arg(result->sampleCount).arg(scanClock.elapsed() / 1000.0, 0, 'f', 1);
+            }
         }
-        if (detectionStatusLabel) detectionStatusLabel->setText(QString::fromStdString(result->status));
-        if (statusBar()) statusBar()->showMessage(QString::fromStdString(result->status), 4000);
+        pendingSamples = {};
+        pendingClipId.clear();
+        pendingScan = {};
+        scanStatus->setText(message);
+        detectionStatusLabel->setText(message);
+        statusBar()->showMessage(message, 6000);
         return;
+    }
     }
 }
 
 void MainWindow::queueDetectionForCurrentFrame(bool forceTrackingReset) {
-    if (!detectionWorker) return;
+    if (!detectionWorker || detectionScanInProgress) return;
     if (latestDetectionFrame && !latestDetectionFrameClipId.isEmpty()) {
         const QString sourceClipId = latestDetectionFrameClipId;
         const double sourceTime = latestDetectionFrameSourceTime;
@@ -2909,32 +3912,30 @@ void MainWindow::runDetectionOnCurrentFrame() {
 void MainWindow::detectEntireActiveClip() {
     if (!detectionWorker) return;
 
-    const ProjectClip* targetClip = nullptr;
-    const auto& tracks = Project::instance().getTracks();
-    for (const auto& track : tracks) {
-        if (track.type == TimelineTrackType::Audio) continue;
-        for (const auto& clip : track.clips) {
-            if (QString::fromStdString(clip.id) == activeClipId) {
-                targetClip = &clip;
-                break;
-            }
-        }
-        if (targetClip) break;
+    if (detectionScanInProgress || !loadingYoloModelPath.isEmpty()) {
+        scanStatus->setText("Wait for the current operation to finish before scanning.");
+        return;
     }
-    if (!targetClip) targetClip = currentClip();
+    const ProjectClip* targetClip = detectionClip(selectedClipId);
+    if (!targetClip) targetClip = detectionClip(activeClipId);
     if (!targetClip || targetClip->filePath.empty() || targetClip->sourceDuration <= 0.0) {
-        if (statusBar()) statusBar()->showMessage("Select an active video clip before scanning.", 3500);
+        scanStatus->setText("Select a video clip before scanning.");
+        if (statusBar()) statusBar()->showMessage(scanStatus->text(), 3500);
         return;
     }
 
     detectionWorker->cancelScan();
     const uint64_t generation = ++detectionScanGeneration;
     const std::string clipId = targetClip->id;
-    auto& cache = clipDetectionCaches[clipId];
-    cache = {};
-    cache.sampleInterval = (detectionScanIntervalSlider
-        ? detectionScanIntervalSlider->value() : 1000) / 1000.0;
-    rejectedDetectionTracks.erase(clipId);
+    const double interval = std::max(10, detectionScanIntervalSlider->value()) / 1000.0;
+    pendingClipId = QString::fromStdString(clipId);
+    pendingSamples = {};
+    pendingScan = {{"start", targetClip->sourceStart}, {"end", targetClip->sourceStart + targetClip->sourceDuration},
+                   {"interval", interval}, {"path", QString::fromStdString(targetClip->filePath)},
+                   {"model", QFileInfo(loadedYoloModelPath).fileName()}, {"revision", QUuid::createUuid().toString()}};
+    ++detectionGeneration;
+    scanProgress->setRange(0, 0);
+    scanStatus->setText("Queued · opening video…");
     detectionScanInProgress = true;
     if (detectEntireClipButton) detectEntireClipButton->setEnabled(false);
     if (cancelDetectionScanButton) cancelDetectionScanButton->setEnabled(true);
@@ -2942,7 +3943,7 @@ void MainWindow::detectEntireActiveClip() {
 
     const QPointer<MainWindow> window(this);
     detectionWorker->requestClipScan(targetClip->filePath, clipId, targetClip->sourceStart,
-        targetClip->sourceDuration, cache.sampleInterval, currentDetectionSettings(), generation,
+        targetClip->sourceDuration, interval, currentDetectionSettings(), generation,
         [window](DetectionWorkerResult&& result) {
             if (window) window->postDetectionWorkerResult(std::move(result));
         });
@@ -2954,13 +3955,48 @@ void MainWindow::cancelDetectionScan() {
     detectionScanInProgress = false;
     if (detectEntireClipButton) detectEntireClipButton->setEnabled(true);
     if (cancelDetectionScanButton) cancelDetectionScanButton->setEnabled(false);
-    if (detectionStatusLabel) detectionStatusLabel->setText("Whole-clip detection cancelled.");
+    pendingScan = {};
+    pendingSamples = {};
+    pendingClipId.clear();
+    if (scanProgress->maximum() == 0) scanProgress->setRange(0, 1);
+    scanStatus->setText("Cancelled. Previous completed scan kept.");
+    detectionStatusLabel->setText(scanStatus->text());
 }
 
 void MainWindow::beginYoloModelLoad(const QString& path) {
     if (!detectionWorker || path.isEmpty()) return;
+    // Results and track IDs belong to one network. Invalidate old work
+    // before a new set of class IDs can become active.
+    if (!rawCurrentDetections.empty() || detectionScanInProgress) {
+        clearDetections();
+    } else {
+        ++detectionGeneration;
+        ++maskGeneration;
+    }
     const uint64_t generation = ++modelLoadGeneration;
     yoloModelReady = false;
+    loadingYoloModelPath = path;
+    loadedYoloModelPath.clear();
+    if (!yoloModelEntry(path)) {
+        YoloModelEntry entry;
+        entry.path = path;
+        entry.name = QFileInfo(path).completeBaseName();
+        yoloModels.push_back(entry);
+    }
+    for (auto& entry : yoloModels) {
+        if (entry.state == YoloModelEntry::State::Loaded || entry.state == YoloModelEntry::State::Loading) {
+            entry.state = YoloModelEntry::State::Available;
+            entry.detail = entry.classNames.empty() ? QString() : QString("%1 classes.").arg(entry.classNames.size());
+        }
+    }
+    if (YoloModelEntry* entry = yoloModelEntry(path)) entry->state = YoloModelEntry::State::Loading;
+    populateYoloModelCombo(path);
+    // Preview the selected file's metadata, but only enable filtering once
+    // the detection worker confirms this exact generation loaded.
+    if (const auto* entry = yoloModelEntry(path)) {
+        setDetectionClasses(entry->classNames, entry->classSource,
+            QString("Loading %1…").arg(QFileInfo(path).fileName()));
+    }
     if (detectionStatusLabel) detectionStatusLabel->setText(
         QString("Loading %1 on the background worker…").arg(QFileInfo(path).fileName()));
     const QPointer<MainWindow> window(this);
@@ -2985,10 +4021,255 @@ void MainWindow::drainModelDownload(QNetworkReply* reply) {
 }
 
 void MainWindow::chooseYoloModel() {
-    const QString path = QFileDialog::getOpenFileName(this, "Load YOLO ONNX model", QString(), "ONNX model (*.onnx)");
+    const QString start = loadedYoloModelPath.isEmpty() ? QString() : QFileInfo(loadedYoloModelPath).absolutePath();
+    const QString path = QFileDialog::getOpenFileName(this, "Load YOLO ONNX model", start, "ONNX model (*.onnx)");
     if (path.isEmpty()) return;
-    if (yoloModelPathEdit) yoloModelPathEdit->setText(path);
+    QSettings settings;
+    QStringList known = settings.value("Detection/KnownModels").toStringList();
+    if (!known.contains(path)) known << path;
+    settings.setValue("Detection/KnownModels", known);
     beginYoloModelLoad(path);
+}
+
+QStringList MainWindow::yoloModelSearchFolders() const {
+    QStringList folders;
+    folders << QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/models"  // downloads
+            << QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/models"
+            << QCoreApplication::applicationDirPath() + "/models";
+    folders << QSettings().value("Detection/ModelFolders").toStringList();
+    folders.removeDuplicates();
+    return folders;
+}
+
+MainWindow::YoloModelEntry* MainWindow::yoloModelEntry(const QString& path) {
+    const QString wanted = QFileInfo(path).absoluteFilePath();
+    for (auto& entry : yoloModels) {
+        if (QFileInfo(entry.path).absoluteFilePath().compare(wanted, Qt::CaseInsensitive) == 0) return &entry;
+    }
+    return nullptr;
+}
+
+void MainWindow::rememberYoloModel(const QString& path) {
+    QSettings settings;
+    settings.setValue("Detection/LastModel", path);
+}
+
+void MainWindow::refreshYoloModels() {
+    if (yoloDiscoveryRunning) return;
+    yoloDiscoveryRunning = true;
+    if (yoloModelInfoLabel && yoloModels.empty()) yoloModelInfoLabel->setText("Looking for installed models...");
+    QSettings settings;
+    const QStringList folders = yoloModelSearchFolders();
+    QStringList remembered = settings.value("Detection/KnownModels").toStringList();
+    const QString last = settings.value("Detection/LastModel").toString();
+    if (!last.isEmpty() && !remembered.contains(last)) remembered << last;
+    const QPointer<MainWindow> window(this);
+    // Listing folders and reading model headers touches the disk: keep it
+    // off the UI thread. Folders are not searched recursively.
+    QThreadPool::globalInstance()->start([window, folders, remembered] {
+        std::vector<YoloModelEntry> found;
+        QStringList seen;
+        const auto add = [&](const QString& file, bool rememberedFile) {
+            const QString absolute = QFileInfo(file).absoluteFilePath();
+            if (seen.contains(absolute, Qt::CaseInsensitive)) return;
+            seen << absolute;
+            YoloModelEntry entry;
+            entry.path = absolute;
+            entry.name = QFileInfo(file).completeBaseName();
+            // Same file names in different folders (best.onnx): show the folder too.
+            if (entry.name.compare("best", Qt::CaseInsensitive) == 0 || entry.name.compare("last", Qt::CaseInsensitive) == 0) {
+                entry.name = QFileInfo(file).dir().dirName() + "/" + entry.name;
+            }
+            if (!QFileInfo::exists(file)) {
+                if (!rememberedFile) return;
+                entry.state = YoloModelEntry::State::Missing;
+                entry.detail = "This model was moved or deleted: " + absolute;
+                found.push_back(entry);
+                return;
+            }
+            const YoloModelInfo info = YoloModel::inspect(absolute.toStdString());
+            if (!info.validOnnx) {
+                entry.state = YoloModelEntry::State::Unsupported;
+                entry.detail = "Not a readable ONNX model (" + QString::fromStdString(info.error) + ").";
+            } else {
+                entry.classNames = info.classNames;
+                entry.classSource = QString::fromStdString(info.classSource);
+                entry.detail = !entry.classNames.empty()
+                    ? QString("%1 classes listed in %2.").arg(entry.classNames.size()).arg(entry.classSource)
+                    : QString("No class names stored in this model; classes will be numbered after loading.");
+                if (!info.task.empty()) entry.detail += QString(" Task: %1.").arg(QString::fromStdString(info.task));
+            }
+            found.push_back(entry);
+        };
+        for (const QString& folder : folders) {
+            const QDir dir(folder);
+            if (!dir.exists()) continue;
+            for (const QFileInfo& file : dir.entryInfoList({"*.onnx"}, QDir::Files | QDir::Readable, QDir::Name)) add(file.absoluteFilePath(), false);
+            // One level of sub-folders (e.g. models/<name>/best.onnx), never deeper.
+            for (const QFileInfo& sub : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable, QDir::Name)) {
+                for (const QFileInfo& file : QDir(sub.absoluteFilePath()).entryInfoList({"*.onnx"}, QDir::Files | QDir::Readable, QDir::Name)) {
+                    add(file.absoluteFilePath(), false);
+                }
+            }
+        }
+        for (const QString& file : remembered) add(file, true);
+        QMetaObject::invokeMethod(qApp, [window, found = std::move(found)]() mutable {
+            if (!window) return;
+            window->yoloDiscoveryRunning = false;
+            // Keep the live loading/loaded/failed state of models we already know.
+            for (auto& entry : found) {
+                if (const YoloModelEntry* old = window->yoloModelEntry(entry.path)) {
+                    if (old->state == YoloModelEntry::State::Loaded || old->state == YoloModelEntry::State::Loading ||
+                        old->state == YoloModelEntry::State::Failed) {
+                        if (entry.state != YoloModelEntry::State::Missing) {
+                            entry.state = old->state;
+                            entry.detail = old->detail;
+                            if (old->state == YoloModelEntry::State::Loaded) {
+                                entry.classNames = old->classNames;
+                                entry.classSource = old->classSource;
+                            }
+                        }
+                    }
+                }
+            }
+            // Browse may have started a load after this scan took its snapshot.
+            for (const auto& old : window->yoloModels) {
+                if ((old.state == YoloModelEntry::State::Loaded || old.state == YoloModelEntry::State::Loading) &&
+                    std::none_of(found.begin(), found.end(), [&](const auto& entry) {
+                        return entry.path.compare(old.path, Qt::CaseInsensitive) == 0;
+                    })) found.push_back(old);
+            }
+            window->yoloModels = std::move(found);
+            const QString last = QSettings().value("Detection/LastModel").toString();
+            const QString select = !window->loadedYoloModelPath.isEmpty() ? window->loadedYoloModelPath
+                : (!window->loadingYoloModelPath.isEmpty() ? window->loadingYoloModelPath : last);
+            window->populateYoloModelCombo(select);
+            if (window->detectionClassSourceLabel && window->loadedYoloModelPath.isEmpty() && window->loadingYoloModelPath.isEmpty()) {
+                const auto* entry = window->yoloModelEntry(window->yoloModelCombo->currentData().toString());
+                if (entry) window->setDetectionClasses(entry->classNames, entry->classSource, "Model not loaded.");
+                else window->setDetectionClasses({}, QString(), "Download a model or use Browse.");
+                window->autoLoadSelectedYoloModel();
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::populateYoloModelCombo(const QString& select) {
+    if (!yoloModelCombo) return;
+    const QSignalBlocker blocker(yoloModelCombo);
+    yoloModelCombo->clear();
+    int selectIndex = -1;
+    for (const auto& entry : yoloModels) {
+        QString suffix;
+        switch (entry.state) {
+        case YoloModelEntry::State::Loaded: suffix = "  · loaded"; break;
+        case YoloModelEntry::State::Loading: suffix = "  · loading…"; break;
+        case YoloModelEntry::State::Missing: suffix = "  · missing"; break;
+        case YoloModelEntry::State::Unsupported: suffix = "  · unsupported"; break;
+        case YoloModelEntry::State::Failed: suffix = "  · failed to load"; break;
+        case YoloModelEntry::State::Available: break;
+        }
+        if (!entry.classNames.empty()) suffix += QString(" · %1 classes").arg(entry.classNames.size());
+        yoloModelCombo->addItem(entry.name + suffix, entry.path);
+        if (entry.state == YoloModelEntry::State::Unsupported || entry.state == YoloModelEntry::State::Missing) {
+            if (auto* items = qobject_cast<QStandardItemModel*>(yoloModelCombo->model())) {
+                items->item(yoloModelCombo->count() - 1)->setEnabled(false);
+            }
+        }
+        yoloModelCombo->setItemData(yoloModelCombo->count() - 1, entry.path + "\n" + entry.detail, Qt::ToolTipRole);
+        if (!select.isEmpty() && QFileInfo(entry.path).absoluteFilePath().compare(QFileInfo(select).absoluteFilePath(), Qt::CaseInsensitive) == 0) {
+            selectIndex = yoloModelCombo->count() - 1;
+        }
+    }
+    if (yoloModels.empty()) yoloModelCombo->addItem("No models found", QString());
+    if (selectIndex < 0) {
+        for (int i = 0; i < static_cast<int>(yoloModels.size()); ++i) {
+            if (yoloModels[i].state == YoloModelEntry::State::Available) {
+                selectIndex = i;
+                break;
+            }
+        }
+    }
+    yoloModelCombo->setCurrentIndex(std::max(0, selectIndex));
+    updateYoloModelInfo();
+}
+
+void MainWindow::updateYoloModelInfo() {
+    if (!yoloModelCombo || !yoloModelInfoLabel) return;
+    const QString path = yoloModelCombo->currentData().toString();
+    const YoloModelEntry* entry = path.isEmpty() ? nullptr : yoloModelEntry(path);
+    if (yoloLoadModelButton) {
+        const bool loadable = entry && (entry->state == YoloModelEntry::State::Available || entry->state == YoloModelEntry::State::Failed);
+        yoloLoadModelButton->setEnabled(loadable);
+        yoloLoadModelButton->setText(entry && entry->state == YoloModelEntry::State::Failed ? "Retry" : "Load");
+    }
+    if (!entry) {
+        yoloModelInfoLabel->setText(yoloModels.empty()
+            ? QString("No YOLO models found in:\n%1").arg(yoloModelSearchFolders().join("\n"))
+            : QString());
+        return;
+    }
+    QString state;
+    switch (entry->state) {
+    case YoloModelEntry::State::Loaded: state = "Loaded."; break;
+    case YoloModelEntry::State::Loading: state = "Loading on the background worker…"; break;
+    case YoloModelEntry::State::Missing: state = "Missing: choose another model or Browse to its new location."; break;
+    case YoloModelEntry::State::Unsupported: state = "Unsupported."; break;
+    case YoloModelEntry::State::Failed: state = "Failed to load."; break;
+    case YoloModelEntry::State::Available: state = "Installed, not loaded."; break;
+    }
+    yoloModelInfoLabel->setText(state + " " + entry->detail);
+}
+
+void MainWindow::loadSelectedYoloModel() {
+    if (!yoloModelCombo) return;
+    const QString path = yoloModelCombo->currentData().toString();
+    const YoloModelEntry* entry = path.isEmpty() ? nullptr : yoloModelEntry(path);
+    if (!entry || (entry->state != YoloModelEntry::State::Available && entry->state != YoloModelEntry::State::Failed)) return;
+    beginYoloModelLoad(path);
+}
+
+void MainWindow::autoLoadSelectedYoloModel() {
+    if (!detectPanelVisible || yoloModelReady || !loadingYoloModelPath.isEmpty() || !yoloModelCombo) return;
+    const auto* entry = yoloModelEntry(yoloModelCombo->currentData().toString());
+    if (entry && entry->state == YoloModelEntry::State::Available) loadSelectedYoloModel();
+}
+
+void MainWindow::setDetectionClasses(const std::vector<std::string>& names, const QString& source, const QString& state) {
+    if (!detectionClassList) return;
+    {
+        const QSignalBlocker blocker(detectionClassList);
+        detectionClassList->clear();
+        for (size_t id = 0; id < names.size(); ++id) {
+            const QString name = QString::fromStdString(names[id]);
+            auto* item = new QListWidgetItem(name, detectionClassList);
+            item->setData(Qt::UserRole, name);
+            item->setToolTip(QString("Class id %1").arg(id));
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+            item->setCheckState(Qt::Checked);
+        }
+    }
+    const bool canFilter = state.isEmpty() && !names.empty() && yoloModelReady;
+    detectionClassList->setEnabled(canFilter);
+    detectionClassAll->setEnabled(canFilter);
+    detectionClassNone->setEnabled(canFilter);
+    if (detectionClassFilterEdit) {
+        detectionClassFilterEdit->clear();
+        detectionClassFilterEdit->setEnabled(!names.empty());
+    }
+    if (detectionClassSourceLabel) {
+        if (!state.isEmpty()) {
+            detectionClassSourceLabel->setText(names.empty() ? state
+                : QString("%1 classes (preview). %2").arg(names.size()).arg(state));
+        } else if (names.empty()) {
+            detectionClassSourceLabel->setText("This model's class count could not be determined; detections are labelled by class number.");
+        } else if (source.isEmpty()) {
+            detectionClassSourceLabel->setText(QString("%1 classes. This model has no class-name metadata, so they are numbered by class id.").arg(names.size()));
+        } else {
+            detectionClassSourceLabel->setText(QString("%1 classes, read from %2.").arg(names.size()).arg(source));
+        }
+    }
+    updateClassFilterFromUi();
 }
 
 void MainWindow::downloadRecommendedYoloModel() {
@@ -3066,7 +4347,6 @@ void MainWindow::downloadRecommendedYoloModel() {
             return;
         }
 
-        if (yoloModelPathEdit) yoloModelPathEdit->setText(modelPath);
         if (detectionStatusLabel) detectionStatusLabel->setText(
                 QString("%1 downloaded; loading on the background worker…")
                     .arg(QString::fromLatin1(kRecommendedYoloModelName)));
@@ -3179,7 +4459,11 @@ void MainWindow::applyEffectsToRenderer(double time, const TimelineTrack* active
     // Layer masks are keyed in timeline time.
     glWidget->setLayerMasks(activeTrack->layerMasks, time);
 
-    bool datamoshEnabled = false;
+    // "Datamoshing" and "Datamosh Bloom" drive the same per-clip packet
+    // engine; when both are present their settings combine (the stronger
+    // value of each wins).
+    bool datamoshRequested = false;
+    bool datamoshBloomRequested = false;
     double iDrop = 0.0, pDup = 0.0, pDrop = 0.0;
     int pDupCount = 1;
     bool smearEnabled = false;
@@ -3213,12 +4497,16 @@ void MainWindow::applyEffectsToRenderer(double time, const TimelineTrack* active
             return index < evaluatedEffect.parameters.size() ? evaluatedEffect.parameters[index].currentVal : fallback;
         };
         if (eff.pluginId == "datamosh") {
-            iDrop = std::clamp(readParam(0, 0.0), 0.0, 1.0);
-            pDup = std::clamp(readParam(1, 0.0), 0.0, 1.0);
-            pDupCount = std::max(1, static_cast<int>(readParam(2, 1.0)));
-            pDrop = std::clamp(readParam(3, 0.0), 0.0, 1.0);
-            datamoshEnabled = VideoDecoder::hasEffectiveDatamoshSettings(
-                true, iDrop, pDup, pDupCount, pDrop);
+            iDrop = std::max(iDrop, std::clamp(readParam(0, 0.0), 0.0, 1.0));
+            pDup = std::max(pDup, std::clamp(readParam(1, 0.0), 0.0, 1.0));
+            pDupCount = std::max(pDupCount, std::max(1, static_cast<int>(readParam(2, 1.0))));
+            pDrop = std::max(pDrop, std::clamp(readParam(3, 0.0), 0.0, 1.0));
+            datamoshRequested = true;
+        } else if (eff.pluginId == "datamosh_bloom") {
+            pDup = std::max(pDup, std::clamp(readParam(0, 0.25), 0.0, 1.0));
+            pDupCount = std::max(pDupCount, std::max(1, static_cast<int>(readParam(1, 8.0))));
+            iDrop = std::max(iDrop, std::clamp(readParam(2, 1.0), 0.0, 1.0));
+            datamoshBloomRequested = true;
         } else if (eff.pluginId == "optical_smear") {
             frameMerge = readParam(0, 0.25);
             frameSmear = readParam(1, 0.1);
@@ -3253,6 +4541,8 @@ void MainWindow::applyEffectsToRenderer(double time, const TimelineTrack* active
     const size_t layerEffectStart = shaderEffects.size();
     for (const auto& eff : activeTrack->layerEffects) processEffect(eff, true);
 
+    const bool datamoshEnabled = (datamoshRequested || datamoshBloomRequested) &&
+        VideoDecoder::hasEffectiveDatamoshSettings(true, iDrop, pDup, pDupCount, pDrop);
     VideoEngine::instance().setDatamoshing(mediaId, datamoshEnabled, iDrop, pDup, pDupCount, pDrop);
     if (datamoshEnabled && VideoEngine::instance().isAsyncDecodeEnabled()) {
         // Begin a rolling look-ahead decode immediately, not just after Play
@@ -3274,7 +4564,8 @@ void MainWindow::applyEffectsToRenderer(double time, const TimelineTrack* active
     // Decoder-side effects are baked into the frame, so the renderer needs the
     // untouched frame to let clip masks restrict them.
     std::vector<std::string> decoderEffectIds;
-    if (datamoshEnabled) decoderEffectIds.push_back("datamosh");
+    if (datamoshEnabled && datamoshRequested) decoderEffectIds.push_back("datamosh");
+    if (datamoshEnabled && datamoshBloomRequested) decoderEffectIds.push_back("datamosh_bloom");
     if (smearEnabled) decoderEffectIds.push_back("optical_smear");
     if (xorEnabled) decoderEffectIds.push_back("cpu_xor");
     if (orEnabled) decoderEffectIds.push_back("cpu_or");
@@ -3616,13 +4907,9 @@ QString MainWindow::effectDisplayNameForId(const QString& effectId) const {
     if (effectId == "bent") return "Circuit Bent Camera";
     if (effectId == "feedback") return "Feedback Loop";
     if (effectId == "xor") return "XOR Blend";
-    if (effectId == "datamosh") return "Datamoshing";
-    if (effectId == "optical_smear") return "Optical Smear";
-    if (effectId == "cpu_xor") return "Legacy CPU XOR";
-    if (effectId == "cpu_or") return "Legacy CPU OR";
-    if (effectId == "cpu_and") return "Legacy CPU AND";
-    if (effectId == "cpu_xnor") return "Legacy CPU XNOR";
-    if (effectId == "cpu_nand") return "Legacy CPU NAND";
+    if (const auto* builtin = BuiltinEffects::find(effectId.toStdString())) {
+        return QString::fromUtf8(builtin->name);
+    }
     if (effectId == "milkdrop") return "Milkdrop Visualizer";
 
     if (auto* plugin = PluginManager::instance().findPlugin(effectId.toStdString())) {
@@ -3637,13 +4924,16 @@ QString MainWindow::effectIdForDisplayName(const QString& displayName) const {
     if (displayName == "Circuit Bent Camera") return "bent";
     if (displayName == "Feedback Loop") return "feedback";
     if (displayName == "XOR Blend") return "xor";
-    if (displayName == "Datamoshing") return "datamosh";
-    if (displayName == "Optical Smear") return "optical_smear";
+    for (const auto& builtin : BuiltinEffects::all()) {
+        if (displayName == QString::fromUtf8(builtin.name)) return QString::fromUtf8(builtin.id);
+    }
+    // Names used by earlier versions.
     if (displayName == "Legacy CPU XOR") return "cpu_xor";
     if (displayName == "Legacy CPU OR") return "cpu_or";
     if (displayName == "Legacy CPU AND") return "cpu_and";
     if (displayName == "Legacy CPU XNOR") return "cpu_xnor";
     if (displayName == "Legacy CPU NAND") return "cpu_nand";
+    if (displayName == "Datamosh (CPU)") return "datamosh";
     if (displayName == "Milkdrop Visualizer") return "milkdrop";
 
     const auto& plugins = PluginManager::instance().getPlugins();
@@ -3677,6 +4967,16 @@ AppliedEffect MainWindow::createEffectTemplate(const QString& effectId) const {
             make("pDup", "P-Frame Repeat Chance", 0.0, 1.0, 0.0),
             make("pDupCount", "P-Frame Repeat Count", 1.0, 20.0, 1.0),
             make("pDrop", "P-Frame Drop Chance", 0.0, 1.0, 0.0)
+        };
+    } else if (effectId == "datamosh_bloom") {
+        auto make = [](const std::string& name, const std::string& label, double minV, double maxV, double defV, bool isBool = false) {
+            return ShaderParameter{name, label, minV, maxV, defV, defV, isBool, AnimationCurve(defV)};
+        };
+        // Order matters: applyEffectsToRenderer reads these by index.
+        effect.parameters = {
+            make("bloomChance", "Bloom Chance", 0.0, 1.0, 0.25),
+            make("bloomLength", "Bloom Length (frames)", 2.0, 60.0, 8.0),
+            make("meltThroughKeyframes", "Melt Through Keyframes", 0.0, 1.0, 1.0, true)
         };
     } else if (effectId == "optical_smear") {
         auto make = [](const std::string& name, const std::string& label, double minV, double maxV, double defV, bool isBool = false) {
@@ -3791,11 +5091,14 @@ bool MainWindow::addTransitionAtCut(int trackIndex, double dropTime, const QStri
 
     AppState::instance().pushUndoState();
     ProjectTransition trans;
-    trans.id = "trans_" + std::to_string(rand());
+    trans.id = "trans_" + std::to_string(QDateTime::currentMSecsSinceEpoch()) + "_" + std::to_string(rand());
     trans.pluginId = pluginId.toStdString();
     trans.leftClipId = leftClip->id;
     trans.rightClipId = rightClip->id;
-    trans.duration = 1.0;
+    const auto* codecInfo = BuiltinTransitions::find(trans.pluginId);
+    trans.duration = codecInfo ? codecInfo->defaultDuration : 1.0;
+    // Never longer than the clips allow on either side of the cut.
+    trans.duration = std::max(0.1, std::min({trans.duration, leftClip->sourceDuration * 2.0, rightClip->sourceDuration * 2.0}));
     trans.cutTime = cutPoint;
     trans.alignment = "center";
 
@@ -3808,9 +5111,362 @@ bool MainWindow::addTransitionAtCut(int trackIndex, double dropTime, const QStri
         [&](const ProjectTransition& t) { return std::abs(t.cutTime - cutPoint) < 0.3; }), track.transitions.end());
 
     track.transitions.push_back(trans);
+    updateTransitionStatusLabels();
     timelinePanel->update();
     onTimelineScrubbed(currentPlayhead);
     return true;
+}
+
+std::vector<std::pair<std::string, float>> MainWindow::transitionUniformValues(const ProjectTransition& transition) const {
+    // The plugin's current parameter list is authoritative (shaders may have
+    // gained or renamed parameters since the project was saved); stored
+    // values are used where the names match, defaults otherwise.
+    std::vector<std::pair<std::string, float>> values;
+    const ShaderPlugin* plugin = PluginManager::instance().findPlugin(transition.pluginId);
+    if (!plugin) return values;
+    for (const auto& param : plugin->parameters) {
+        double value = param.defaultVal;
+        for (const auto& stored : transition.parameters) {
+            if (stored.name == param.name) {
+                value = std::clamp(stored.currentVal, std::min(param.minVal, param.maxVal), std::max(param.minVal, param.maxVal));
+                break;
+            }
+        }
+        values.emplace_back(param.name, static_cast<float>(value));
+    }
+    return values;
+}
+
+bool MainWindow::codecTransitionRequest(const ProjectTransition& transition, const ProjectClip& left, const ProjectClip& right,
+                                        DatamoshTransition::Request& request, double& windowStart) const {
+    const auto* info = BuiltinTransitions::find(transition.pluginId);
+    if (!info || transition.duration <= 0.05) return false;
+    windowStart = transition.cutTime - transition.duration / 2.0;
+    const double windowEnd = transition.cutTime + transition.duration / 2.0;
+    const std::string leftMedia = left.mediaId.empty() ? left.id : left.mediaId;
+    request.style = transition.pluginId == "datamosh_bloom_transition" ? DatamoshTransition::Style::Bloom : DatamoshTransition::Style::Melt;
+    request.leftPath = QString::fromStdString(left.filePath);
+    request.rightPath = QString::fromStdString(right.filePath);
+    request.leftSourceStart = std::max(0.0, left.sourceStart + (windowStart - left.timelineStart));
+    request.leftDuration = transition.cutTime - windowStart;
+    request.rightSourceStart = std::max(0.0, right.sourceStart + (transition.cutTime - right.timelineStart));
+    request.rightDuration = windowEnd - transition.cutTime;
+    const double fps = VideoEngine::instance().getFps(leftMedia);
+    request.fps = fps > 1.0 ? fps : 30.0;
+    int width = 0;
+    int height = 0;
+    if (!VideoEngine::instance().getVideoSize(leftMedia, width, height) || width <= 0 || height <= 0) {
+        width = 1280;
+        height = 720;
+    }
+    request.width = width;
+    request.height = height;
+    for (const auto& [name, value] : transitionUniformValues(transition)) {
+        if (name == "moshLength") request.moshLength = value;
+        else if (name == "bloomLength") request.bloomLength = value;
+        else if (name == "holdOutgoing") request.holdOutgoing = static_cast<int>(std::lround(value));
+    }
+    return !request.leftPath.isEmpty() && !request.rightPath.isEmpty();
+}
+
+MainWindow::CodecTransitionState* MainWindow::ensureCodecTransition(const DatamoshTransition::Request& request) {
+    const QString key = DatamoshTransition::cacheKey(request);
+    const auto found = codecTransitions.find(key);
+    if (found != codecTransitions.end()) return &found->second;
+
+    CodecTransitionState& state = codecTransitions[key];
+    state.key = key;
+    state.path = DatamoshTransition::cachePath(request);
+    state.mediaId = "datamosh_transition_" + key.toStdString();
+    state.cancel = std::make_shared<std::atomic_bool>(false);
+    state.stageText = "Queued";
+    updateTransitionStatusLabels();
+
+    codecTransitionPool.setMaxThreadCount(1); // one FFmpeg render at a time
+    const QPointer<MainWindow> window(this);
+    const auto cancel = state.cancel;
+    const std::string mediaId = state.mediaId;
+    codecTransitionPool.start([window, request, key, cancel, mediaId] {
+        auto lastReport = std::make_shared<qint64>(0);
+        const auto progress = [window, key, lastReport](double value, const QString& stage) {
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (now - *lastReport < 150 && value < 1.0) return;
+            *lastReport = now;
+            QMetaObject::invokeMethod(qApp, [window, key, value, stage] {
+                if (!window) return;
+                const auto it = window->codecTransitions.find(key);
+                if (it == window->codecTransitions.end() || it->second.stage != CodecTransitionState::Stage::Rendering) return;
+                it->second.progress = value;
+                it->second.stageText = stage;
+                window->updateTransitionStatusLabels();
+            }, Qt::QueuedConnection);
+        };
+        DatamoshTransition::Result result = DatamoshTransition::render(request, progress, cancel.get());
+        if (result.ok && !VideoEngine::instance().loadVideo(mediaId, result.path.toStdString())) {
+            result.ok = false;
+            result.error = "The rendered transition could not be opened.";
+        }
+        if (result.ok) {
+            qInfo().noquote() << "[Transitions] Datamosh rendered:" << result.path << result.frames << "frames,"
+                              << result.droppedPackets << "dropped," << result.repeatedPackets << "repeated packets";
+        } else if (!result.cancelled) {
+            qWarning().noquote() << "[Transitions] Datamosh render failed:" << result.error;
+        }
+        QMetaObject::invokeMethod(qApp, [window, key, result] {
+            if (!window) return;
+            const auto it = window->codecTransitions.find(key);
+            if (it == window->codecTransitions.end()) return;
+            if (result.cancelled) {
+                window->codecTransitions.erase(it);
+            } else {
+                it->second.stage = result.ok ? CodecTransitionState::Stage::Ready : CodecTransitionState::Stage::Failed;
+                it->second.progress = result.ok ? 1.0 : it->second.progress;
+                it->second.error = result.error;
+            }
+            window->updateTransitionStatusLabels();
+            if (!window->isPlaying) window->onTimelineScrubbed(window->currentPlayhead);
+        }, Qt::QueuedConnection);
+    });
+    return &state;
+}
+
+void MainWindow::editTransition(int trackIndex, int transIndex) {
+    auto& tracks = Project::instance().getTracks();
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) ||
+        transIndex < 0 || transIndex >= static_cast<int>(tracks[trackIndex].transitions.size())) return;
+    if (rejectIfTrackLocked(trackIndex)) return;
+    const ProjectTransition original = tracks[trackIndex].transitions[transIndex];
+    const std::string transitionId = original.id;
+    const auto current = [&]() -> ProjectTransition* {
+        for (auto& t : Project::instance().getTracks()[trackIndex].transitions) {
+            if (t.id == transitionId) return &t;
+        }
+        return nullptr;
+    };
+    // Preview inside the transition while editing.
+    if (currentPlayhead < original.cutTime - original.duration / 2.0 || currentPlayhead >= original.cutTime + original.duration / 2.0) {
+        onTimelineScrubbed(original.cutTime);
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle("Transition Properties");
+    dialog.setMinimumWidth(420);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout();
+    layout->addLayout(form);
+    auto* typeCombo = new QComboBox(&dialog);
+    for (const auto& plugin : PluginManager::instance().getPlugins()) {
+        const QString category = QString::fromStdString(plugin.category);
+        if (!category.startsWith("Transitions", Qt::CaseInsensitive)) continue;
+        typeCombo->addItem(category.section('/', 1) + " / " + QString::fromStdString(plugin.name), QString::fromStdString(plugin.id));
+    }
+    typeCombo->model()->sort(0);
+    typeCombo->setCurrentIndex(std::max(0, typeCombo->findData(QString::fromStdString(original.pluginId))));
+    form->addRow("Type:", typeCombo);
+    auto* durationSpin = new QDoubleSpinBox(&dialog);
+    durationSpin->setRange(0.1, 10.0);
+    durationSpin->setDecimals(2);
+    durationSpin->setSingleStep(0.1);
+    durationSpin->setSuffix(" s");
+    durationSpin->setValue(original.duration);
+    form->addRow("Duration:", durationSpin);
+    auto* description = new QLabel(&dialog);
+    description->setWordWrap(true);
+    description->setStyleSheet("color: #918B92; font-size: 10px;");
+    layout->addWidget(description);
+    auto* paramsHost = new QWidget(&dialog);
+    auto* paramsForm = new QFormLayout(paramsHost);
+    paramsForm->setContentsMargins(0, 6, 0, 0);
+    layout->addWidget(paramsHost);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    const auto refreshPreview = [this] {
+        updateTransitionStatusLabels();
+        if (timelinePanel) timelinePanel->update();
+        onTimelineScrubbed(currentPlayhead);
+    };
+    // Builds one control per parameter of the selected transition type.
+    std::function<void()> rebuildParams;
+    rebuildParams = [&, refreshPreview]() {
+        while (QLayoutItem* item = paramsForm->takeAt(0)) {
+            if (QWidget* widget = item->widget()) widget->deleteLater();
+            delete item;
+        }
+        ProjectTransition* transition = current();
+        const ShaderPlugin* plugin = transition ? PluginManager::instance().findPlugin(transition->pluginId) : nullptr;
+        description->setText(plugin ? QString::fromStdString(plugin->description) : QString("This transition type is not installed."));
+        if (!plugin) return;
+        // Stored values by name; parameters the type doesn't have are dropped.
+        std::vector<ShaderParameter> merged = plugin->parameters;
+        for (auto& param : merged) {
+            for (const auto& stored : transition->parameters) {
+                if (stored.name == param.name) param.currentVal = std::clamp(stored.currentVal, param.minVal, param.maxVal);
+            }
+        }
+        transition->parameters = merged;
+        if (merged.empty()) {
+            paramsForm->addRow(new QLabel("This transition has no adjustable parameters.", paramsHost));
+            return;
+        }
+        for (const auto& param : merged) {
+            const std::string name = param.name;
+            const QString label = QString::fromStdString(param.label.empty() ? param.name : param.label);
+            if (param.isBool) {
+                auto* check = new QCheckBox(paramsHost);
+                check->setChecked(param.currentVal >= 0.5);
+                connect(check, &QCheckBox::toggled, paramsHost, [current, name, refreshPreview](bool on) {
+                    if (ProjectTransition* t = current()) {
+                        for (auto& p : t->parameters) if (p.name == name) p.currentVal = on ? 1.0 : 0.0;
+                    }
+                    refreshPreview();
+                });
+                paramsForm->addRow(label + ":", check);
+            } else {
+                auto* spin = new QDoubleSpinBox(paramsHost);
+                const double span = std::abs(param.maxVal - param.minVal);
+                spin->setDecimals(span >= 50.0 ? 0 : (span >= 5.0 ? 1 : 3));
+                spin->setRange(param.minVal, param.maxVal);
+                spin->setSingleStep(span / 100.0);
+                spin->setValue(param.currentVal);
+                connect(spin, &QDoubleSpinBox::valueChanged, paramsHost, [current, name, refreshPreview](double value) {
+                    if (ProjectTransition* t = current()) {
+                        for (auto& p : t->parameters) if (p.name == name) p.currentVal = value;
+                    }
+                    refreshPreview();
+                });
+                paramsForm->addRow(label + ":", spin);
+            }
+        }
+    };
+    rebuildParams();
+    connect(typeCombo, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, [&, refreshPreview](int) {
+        if (ProjectTransition* transition = current()) {
+            transition->pluginId = typeCombo->currentData().toString().toStdString();
+            if (const auto* info = BuiltinTransitions::find(transition->pluginId)) {
+                durationSpin->setValue(std::max(durationSpin->value(), info->defaultDuration));
+            }
+        }
+        rebuildParams();
+        refreshPreview();
+    });
+    connect(durationSpin, &QDoubleSpinBox::valueChanged, &dialog, [&, refreshPreview](double value) {
+        if (ProjectTransition* transition = current()) transition->duration = value;
+        refreshPreview();
+    });
+
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    ProjectTransition* transition = current();
+    if (!transition) return;
+    const ProjectTransition edited = *transition;
+    // One undo step holding the state from before the dialog.
+    *transition = original;
+    if (accepted) {
+        AppState::instance().pushUndoState();
+        if (ProjectTransition* again = current()) *again = edited;
+    }
+    refreshPreview();
+}
+
+void MainWindow::updateTransitionStatusLabels() {
+    if (!timelinePanel || updatingTransitionLabels) return;
+    std::map<std::string, QString> labels;
+    for (const auto& track : Project::instance().getTracks()) {
+        for (const auto& transition : track.transitions) {
+            if (!BuiltinTransitions::isCodecTransition(transition.pluginId)) continue;
+            const ProjectClip* left = TimelineEdit::clipById(Project::instance().getTracks(), transition.leftClipId);
+            const ProjectClip* right = TimelineEdit::clipById(Project::instance().getTracks(), transition.rightClipId);
+            DatamoshTransition::Request request;
+            double windowStart = 0.0;
+            if (!left || !right || !codecTransitionRequest(transition, *left, *right, request, windowStart)) {
+                labels[transition.id] = "needs both clips";
+                continue;
+            }
+            auto it = codecTransitions.find(DatamoshTransition::cacheKey(request));
+            if (it == codecTransitions.end()) {
+                // Render as soon as the transition exists (or changes), not
+                // only when the playhead reaches it.
+                if (!updatingTransitionLabels) {
+                    updatingTransitionLabels = true;
+                    ensureCodecTransition(request);
+                    updatingTransitionLabels = false;
+                }
+                it = codecTransitions.find(DatamoshTransition::cacheKey(request));
+            }
+            if (it == codecTransitions.end()) {
+                labels[transition.id] = "not rendered";
+            } else if (it->second.stage == CodecTransitionState::Stage::Rendering) {
+                labels[transition.id] = QString("rendering %1%").arg(qRound(it->second.progress * 100));
+            } else if (it->second.stage == CodecTransitionState::Stage::Failed) {
+                labels[transition.id] = "failed";
+            }
+        }
+    }
+    timelinePanel->setTransitionStatus(labels);
+}
+
+bool MainWindow::prepareCodecTransitionsForExport() {
+    // Every datamosh transition must be rendered before export starts, so
+    // the export shows exactly what the preview shows.
+    std::vector<QString> keys;
+    for (const auto& track : Project::instance().getTracks()) {
+        if (track.type == TimelineTrackType::Audio || track.hidden) continue;
+        for (const auto& transition : track.transitions) {
+            if (!BuiltinTransitions::isCodecTransition(transition.pluginId)) continue;
+            const ProjectClip* left = TimelineEdit::clipById(Project::instance().getTracks(), transition.leftClipId);
+            const ProjectClip* right = TimelineEdit::clipById(Project::instance().getTracks(), transition.rightClipId);
+            DatamoshTransition::Request request;
+            double windowStart = 0.0;
+            if (!left || !right || !codecTransitionRequest(transition, *left, *right, request, windowStart)) continue;
+            if (CodecTransitionState* state = ensureCodecTransition(request)) {
+                if (state->stage == CodecTransitionState::Stage::Failed) {
+                    // Retry once for the export (the source may be back).
+                    const QString key = state->key;
+                    codecTransitions.erase(key);
+                    ensureCodecTransition(request);
+                }
+                keys.push_back(DatamoshTransition::cacheKey(request));
+            }
+        }
+    }
+    if (keys.empty()) return true;
+    const auto pending = [&] {
+        int count = 0;
+        for (const QString& key : keys) {
+            const auto it = codecTransitions.find(key);
+            if (it != codecTransitions.end() && it->second.stage == CodecTransitionState::Stage::Rendering) ++count;
+        }
+        return count;
+    };
+    if (pending() > 0) {
+        QProgressDialog dialog("Rendering datamosh transitions for export…", "Cancel Export", 0, static_cast<int>(keys.size()) * 100, this);
+        dialog.setWindowModality(Qt::WindowModal);
+        dialog.setMinimumDuration(0);
+        while (pending() > 0) {
+            int value = 0;
+            for (const QString& key : keys) {
+                const auto it = codecTransitions.find(key);
+                value += it == codecTransitions.end() ? 0 : qRound(it->second.progress * 100);
+            }
+            dialog.setValue(value);
+            QApplication::processEvents(QEventLoop::AllEvents, 50);
+            if (dialog.wasCanceled()) return false; // renders continue for the preview
+            QThread::msleep(20);
+        }
+    }
+    QStringList failures;
+    for (const QString& key : keys) {
+        const auto it = codecTransitions.find(key);
+        if (it != codecTransitions.end() && it->second.stage == CodecTransitionState::Stage::Failed) failures << it->second.error;
+    }
+    if (failures.isEmpty()) return true;
+    const auto choice = QMessageBox::warning(this, "Datamosh Transitions",
+        QString("%1 datamosh transition(s) could not be rendered:\n\n%2\n\nExport them as plain cuts (as the preview shows), or cancel?")
+            .arg(failures.size()).arg(failures.join("\n")),
+        QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel);
+    return choice == QMessageBox::Ok;
 }
 
 void MainWindow::refreshActiveEffectsList() {
@@ -3879,10 +5535,7 @@ void MainWindow::syncEffectStackToRenderer() {
             }
         }
 
-        if (eff.pluginId != "datamosh" && eff.pluginId != "optical_smear" && 
-            eff.pluginId != "cpu_xor" && eff.pluginId != "cpu_or" && 
-            eff.pluginId != "cpu_and" && eff.pluginId != "cpu_xnor" &&
-            eff.pluginId != "cpu_nand") {
+        if (!BuiltinEffects::isDecoderEffect(eff.pluginId)) {
             customPlugins.push_back(eff);
         }
     }
@@ -3897,6 +5550,17 @@ void MainWindow::onParameterChanged(const QString& effectId, const QString& para
         if (QString::fromStdString(eff.pluginId) == effectId) {
             for (auto& param : eff.parameters) {
                 if (QString::fromStdString(param.name) == paramName) {
+                    // Parameter edits were not recorded, so Undo skipped back
+                    // past them (and past anything else since the last step).
+                    // A slider drag sends many changes: one undo step per
+                    // parameter until it rests for 1.5 s.
+                    const QString undoKey = effectId + QLatin1Char('/') + paramName;
+                    if (undoKey != lastParameterUndoKey || !lastParameterUndoClock.isValid() ||
+                        lastParameterUndoClock.elapsed() > 1500) {
+                        AppState::instance().pushUndoState();
+                    }
+                    lastParameterUndoKey = undoKey;
+                    lastParameterUndoClock.restart();
                     param.currentVal = value;
                     param.curve.setDefaultValue(value);
                     if (!param.curve.getKeyframes().empty()) {
@@ -3917,9 +5581,28 @@ void MainWindow::onParameterChanged(const QString& effectId, const QString& para
 }
 
 void MainWindow::exportVideo() {
+    if (detectionScanInProgress && liveDetectEnabled) {
+        statusBar()->showMessage("Finish or cancel the scan before exporting with live detection.", 5000);
+        return;
+    }
+    if (!prepareCodecTransitionsForExport()) return;
+    // Exports run the GPU and encoder hard; snapshot unsaved work first.
+    runAutosave(QStringLiteral("export"));
+    // The exporter looks the clip up in the decoder (fps, native size): pass
+    // its media id. Clip ids differ from media ids after a split or in
+    // projects with several clips of one file, and the lookup used to fail
+    // (falling back to 30 fps and the preview's last frame size).
+    QString exportMediaId = activeClipId;
+    for (const auto& track : Project::instance().getTracks()) {
+        for (const auto& clip : track.clips) {
+            if (QString::fromStdString(clip.id) == activeClipId && !clip.mediaId.empty()) {
+                exportMediaId = QString::fromStdString(clip.mediaId);
+            }
+        }
+    }
     MediaExporter::exportVideo(
         this,
-        activeClipId,
+        exportMediaId,
         activeFilePath,
         glWidget,
         [this](double time) { this->prepareExportFrame(time); },
@@ -3962,9 +5645,7 @@ void MainWindow::prepareExportFrame(double time) {
     // Live detection is throttled and asynchronous for preview. An export must
     // instead detect every rendered frame and wait for the answer, otherwise the
     // mask lags behind or skips frames.
-    const bool hasPrecomputed = !latestDetectionFrameClipId.isEmpty() &&
-        clipDetectionCaches.contains(latestDetectionFrameClipId.toStdString()) &&
-        !clipDetectionCaches[latestDetectionFrameClipId.toStdString()].samples.empty();
+    const bool hasPrecomputed = displayingScan && detectionSourceClipId == latestDetectionFrameClipId;
     if (detectionWorker && liveDetectEnabled && !hasPrecomputed &&
         latestDetectionFrame && !latestDetectionFrameClipId.isEmpty()) {
         // Adaptive stride: when detection is slower than ~40 ms, run it every Nth

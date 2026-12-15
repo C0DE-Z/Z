@@ -61,18 +61,11 @@ struct ClipMask {
     AnimationCurve featherCurve;
     AnimationCurve opacityCurve;
     AnimationCurve expansionCurve;
-
-    // Control vertices. When pathKeyframes is non-empty the animated path
-    // replaces these base vertices (see MaskPath::evaluate).
     std::vector<MaskPoint> points;
     std::vector<MaskPathKeyframe> pathKeyframes;
 
-    // Targeting: empty = all effects on clip
     std::vector<std::string> targetEffectIds;
     bool maskSourceClip = false; // if true, masks the source video clip itself
-    // Inverts what the mask does to its target: for effects, effects are
-    // blocked inside the mask instead of limited to it; for the clip, the
-    // mask area is removed instead of kept (the opposite of a cut-out).
     bool excludeRegion = false;
 
     double evalProp(const AnimationCurve& curve, double defaultVal, double localTime) const {
@@ -94,17 +87,11 @@ struct ClipMask {
     }
 };
 
-// Shifts every mask animation key so that clip-local time `newStart` becomes 0.
-// Used when a clip is cut so the right half continues the same animation.
 void retimeMask(ClipMask& mask, double newStart);
 
 struct ProjectClip {
     std::string id;
-    // The decoder/cache key. Audio and video clips can share one media source
-    // while remaining independently movable on their own timeline lanes.
     std::string mediaId;
-    // Non-empty when this clip is paired with clips on other tracks (e.g. the
-    // audio and video components of one import). Edits like cut act on the pair.
     std::string linkId;
     std::string name;
     std::string filePath;
@@ -114,9 +101,16 @@ struct ProjectClip {
     double sourceStart; 
     double sourceDuration;
     double timelineStart; 
+    // Linear audio gain applied in preview playback and export (1 = unity).
+    double volume = 1.0;
+    // Audio fade in/out lengths in seconds (0 = none), applied in playback and export.
+    double fadeIn = 0.0;
+    double fadeOut = 0.0;
     bool useClipEffects = false;
     std::vector<AppliedEffect> effects; 
     std::vector<ClipMask> masks;
+    // Immutable completed scan, shared by Qt's copy-on-write undo snapshots.
+    QJsonObject detectionScan;
 };
 
 enum class TimelineTrackType {
@@ -130,7 +124,7 @@ struct ProjectTransition {
     std::string leftClipId;
     std::string rightClipId;
     double duration = 1.0;
-    double cutTime = 0.0;    // exact timeline position of the cut point
+    double cutTime = 0.0;    
     std::string alignment = "center"; // "center", "start", "end"
     std::vector<ShaderParameter> parameters;
 };
@@ -143,14 +137,13 @@ struct TimelineTrack {
     // tracks reject clip moves, trims, cuts, deletes and drops.
     bool hidden = false;
     bool locked = false;
+    // Muted tracks contribute no audio to preview playback or export.
+    bool muted = false;
+    // Linear audio gain for the whole track (1 = unity).
+    double volume = 1.0;
     std::vector<ProjectClip> clips;
-    // Legacy template list: copied into a clip's effects when the clip first
-    // gets an effect. It is never rendered directly.
     std::vector<AppliedEffect> effects;
     std::vector<ProjectTransition> transitions;
-    // Layer (track) effects run after each clip's own effects, on every clip
-    // of the track. Layer masks limit those effects or cut the whole layer;
-    // their keyframes use timeline time, so they stay put when clips move.
     std::vector<AppliedEffect> layerEffects;
     std::vector<ClipMask> layerMasks;
 };
@@ -191,7 +184,9 @@ public:
     }
 
     bool load(const std::string& filePath);
-    bool save(const std::string& filePath);
+    // Atomic (temporary file + rename). On failure the previous file is
+    // untouched and `error` (if given) says why.
+    bool save(const std::string& filePath, QString* error = nullptr);
     QJsonObject toJson() const;
     void fromJson(const QJsonObject& root);
     void clear();

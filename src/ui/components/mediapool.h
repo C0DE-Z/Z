@@ -18,6 +18,7 @@ public:
     void addMedia(const QString& name);
     void clearMedia();
     void clearSelection();
+    void setImportShortcutHint(const QString& key);
 
 signals:
     void mediaSelected(const QString& name);
@@ -32,6 +33,7 @@ protected:
 private:
     QListWidget* mediaList = nullptr;
     QLabel* emptyLabel = nullptr;
+    class QPushButton* importButton = nullptr;
 
     void updateEmptyState();
 };

@@ -47,7 +47,14 @@ public:
 
     Detector() = default;
 
-    static const std::vector<std::string>& cocoClassLabels();
+    // Class names of the loaded model, index = class id, from the model's own
+    // metadata (see YoloModel::inspect) or numbered ("class 3") when the model
+    // carries none. Empty when no model is loaded.
+    std::vector<std::string> classNames() const;
+    // Where the names came from ("ONNX metadata (names)", "<model>.names"),
+    // or empty when they are numbered placeholders.
+    std::string classSource() const;
+    std::string modelPath() const;
 
     void setSensitivity(float sensitivity); // 0-1
     float sensitivity() const;
@@ -101,6 +108,9 @@ private:
     int prevH = 0;
     std::vector<uint8_t> prevGray;
     std::string m_modelPath;
+    std::vector<std::string> m_classNames;
+    std::string m_classSource;
+    bool m_classCountKnown = false;
     std::string m_status = "Motion region fallback";
     bool m_preferOpenCL = true;
     bool m_openClFallbackActive = false;
@@ -133,5 +143,6 @@ private:
 #ifdef Z_HAS_OPENCV_DNN
     std::vector<DetectionBox> detectYolo(const DecodedVideoFrame& frame);
     cv::dnn::Net m_yoloNet;
+    std::string m_preSelectionLayer;
 #endif
 };

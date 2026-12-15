@@ -55,6 +55,10 @@ struct DetectionWorkerResult {
     bool cancelled = false;
     bool modelReady = false;
     std::string status;
+    // ModelLoaded: the loaded model and its classes (index = class id).
+    std::string modelPath;
+    std::vector<std::string> classNames;
+    std::string classSource; // empty when names are numbered placeholders
     std::vector<DetectionBox> detections;
     std::vector<uint8_t> mask;
 };
@@ -172,12 +176,12 @@ private:
     std::shared_ptr<std::atomic_bool> m_activeFrameCancellation;
     std::shared_ptr<std::atomic_bool> m_activeMaskCancellation;
     std::shared_ptr<std::atomic_bool> m_activeScanCancellation;
-    bool m_scanInterruptedForInteractiveWork = false;
+    bool m_resetAfterScan = false;
 
     void workerLoop();
     std::optional<Job> takeNextJobLocked();
     bool isStoppingOrCancelled(const Job& job) const;
-    bool hasPendingInteractiveWork() const;
+    void servicePendingMask();
     void applySettings(const DetectionWorkerSettings& settings);
     void deliver(const Job& job, DetectionWorkerResult&& result) const;
     void processModelLoad(const Job& job);

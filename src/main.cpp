@@ -72,7 +72,12 @@ int main(int argc, char *argv[]) {
     // Loading window for normal launches; smoke tests stay headless.
     std::unique_ptr<LaunchScreen> launchScreen;
     if (!smokeTest && !packageSmokeTest) {
-        launchScreen = std::make_unique<LaunchScreen>(app.applicationVersion(), developerBuild);
+#ifdef Z_BUILD_LABEL
+        const QString displayVersion = app.applicationVersion() + QStringLiteral(" (" Z_BUILD_LABEL ")");
+#else
+        const QString displayVersion = app.applicationVersion();
+#endif
+        launchScreen = std::make_unique<LaunchScreen>(displayVersion, developerBuild);
         launchScreen->show();
         StartupProgress::setReporter([screen = launchScreen.get()](const QString& status, int percent) {
             screen->setStatus(status, percent);
