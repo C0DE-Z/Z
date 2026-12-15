@@ -26,16 +26,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build site folder (web files only)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Test and build React site
         run: |
-          mkdir -p _site
-          cp index.html _site/
-          cp CNAME _site/
-          cp .nojekyll _site/
-          cp -r css _site/css
-          cp -r js _site/js
-          cp -r docs _site/docs
-          cp -r media _site/media
+          npm ci
+          npm test
+          npm run build
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v4
