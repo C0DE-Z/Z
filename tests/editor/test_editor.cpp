@@ -19,6 +19,7 @@
 #include "engine/pluginmanager.h"
 #include "engine/videodecoder.h"
 #include "engine/videoengine.h"
+#include "engine/yolomodel.h"
 #include "media/exportencoder.h"
 #include "ui/components/timeline.h"
 #include "ui/thememanager.h"
@@ -30,9 +31,13 @@
 #include <QCryptographicHash>
 #include <QDialog>
 #include <QDir>
+#include <QDockWidget>
 #include <QFile>
 #include <QFileDialog>
 #include <QJsonArray>
+#include <QInputDialog>
+#include <QLabel>
+#include <QProgressBar>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLineEdit>
@@ -41,6 +46,7 @@
 #include <QMouseEvent>
 #include <QProcess>
 #include <QProgressDialog>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <cmath>
@@ -972,6 +978,111 @@ void testAudioPlaybackInEditor(EditorHarness& h, const QString& dir, const Media
     pass("Audio plays inside the editor (mixed timeline clips)");
 }
 
+static void testClipScan(EditorHarness& h, const QString& dir) {
+    auto* start = h.window().findChild<QPushButton*>("scanEntireClip");
+    auto* cancel = h.window().findChild<QPushButton*>("cancelScan");
+    auto* bar = h.window().findChild<QProgressBar*>("scanProgress");
+    auto* objects = h.window().findChild<QListWidget*>("scanObjects");
+    auto* rename = h.window().findChild<QPushButton*>("renameDetection");
+    CHECK(start && cancel && bar && objects && rename, "scan controls exist");
+    if (!start || !cancel || !bar || !objects || !rename) return;
+    const auto reference = qEnvironmentVariable("Z_SCAN_REFERENCE");
+    const QString testVideo = dir + "/scan.mp4";
+    // Known high-contrast target on the first frame for the region detector;
+    // real named-image fixtures are also supported with Z_TEST_YOLO_MODELS.
+    const auto input = reference.isEmpty()
+        ? QStringList{"-f", "lavfi", "-i", "nullsrc=s=640x360:r=30,geq=lum='if(between(X,100,280)*between(Y,80,260),255*mod(floor(X/3)+floor(Y/3),2),0)':cb=128:cr=128"}
+        : QStringList{"-loop", "1", "-i", reference};
+    CHECK(ffmpeg(input + QStringList{"-t", "3", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", testVideo}), "create scan fixture");
+    auto video = track(1);
+    video.clips.push_back(clip(testVideo, "scan", 0.0, 3.0, 0.0));
+    CHECK(h.openProject(writeProjectFile(dir + "/scan.json", {video})), "open scan project");
+    h.scrub(0.25);
+    h.pump(250);
+    start->click();
+    CHECK(!start->isEnabled() && cancel->isEnabled(), "scan queued");
+    h.scrub(1.25);
+    CHECK(h.waitUntil([&] { return start->isEnabled(); }, 90000), "scan finishes while scrubbing");
+    const auto* status = h.window().findChild<QLabel*>("scanStatus");
+    if (status) std::printf("[INFO] %s\n", qPrintable(status->text()));
+    CHECK(bar->maximum() == 3 && bar->value() == 3, "progress covers all three seconds, not the exclusive out point");
+    auto scan = [] { return Project::instance().getTracks().front().clips.front().detectionScan; };
+    CHECK(scan().value("samples").toArray().size() == 3, "scan committed to clip");
+    h.scrub(0.25);
+    h.pump(250);
+    for (const auto& value : scan().value("samples").toArray()) {
+        const auto row = value.toArray();
+        std::printf("[INFO] sample %.2f: %d objects\n", row.at(0).toDouble(), int(row.at(3).toArray().size()));
+    }
+    CHECK(objects->count() > 0, "completed scan populates tracks");
+    if (objects->count() > 0) {
+        objects->setCurrentRow(0);
+        QTimer::singleShot(0, [] {
+            if (auto* input = qobject_cast<QInputDialog*>(QApplication::activeModalWidget())) {
+                input->setTextValue("Lead");
+                input->accept();
+            }
+        });
+        rename->click();
+        CHECK(objects->item(0)->text().contains("Lead"), "renamed track shown in review");
+        objects->item(0)->setCheckState(Qt::Unchecked);
+    }
+    const auto saved = scan();
+    const auto path = dir + "/scanned.json";
+    CHECK(Project::instance().save(path.toStdString()), "save scan");
+    CHECK(h.openProject(path), "reopen scan project");
+    CHECK(scan() == saved, "all saved scan data round trips");
+    h.scrub(0.25);
+    h.pump(250);
+    CHECK(objects->count() > 0 && objects->item(0)->text().contains("Lead") &&
+        objects->item(0)->checkState() == Qt::Unchecked, "name and visibility restored on playback");
+    start->click();
+    cancel->click();
+    h.pump(350);
+    CHECK(start->isEnabled() && !cancel->isEnabled() && scan() == saved, "cancel keeps previous scan");
+    pass("testClipScan");
+}
+
+// Optional integration test: pass named ONNX files via Z_TEST_YOLO_MODELS.
+static void testModelClasses(EditorHarness& h, const QStringList& paths) {
+    auto* dock = h.window().findChild<QDockWidget*>("panelDetect");
+    auto* combo = h.window().findChild<QComboBox*>("yoloModelCombo");
+    auto* classes = h.window().findChild<QListWidget*>("detectionClassList");
+    auto* search = h.window().findChild<QLineEdit*>("detectionClassFilterEdit");
+    CHECK(dock && combo && classes && search, "Detect controls exist");
+    if (!dock || !combo || !classes || !search) return;
+    dock->show();
+    dock->raise();
+    for (const auto& path : paths) {
+        const auto expected = YoloModel::inspect(path.toStdString()).classNames;
+        const int index = combo->findData(path);
+        CHECK(index >= 0 && !expected.empty(), "discovered model with names");
+        if (index < 0 || expected.empty()) continue;
+        combo->setCurrentIndex(index);
+        const bool ready = h.waitUntil([&] {
+            return classes->isEnabled() && combo->currentData().toString() == path &&
+                combo->currentText().contains("loaded") && classes->count() == int(expected.size());
+        }, 20000);
+        CHECK(ready, "opening Detect or switching model activates the named class list without clicking Load");
+        if (!ready) continue;
+        CHECK(classes->isVisible() && classes->height() >= 150, "class checklist has room to display rows");
+        for (int i = 0; i < classes->count(); ++i) {
+            CHECK(classes->item(i)->text() == QString::fromStdString(expected[i]), "class name matches model ID");
+            CHECK(classes->item(i)->checkState() == Qt::Checked, "new model starts with all classes selected");
+        }
+        classes->item(0)->setCheckState(Qt::Unchecked);
+        search->setText(classes->item(0)->text().toUpper());
+        for (int i = 0; i < classes->count(); ++i) {
+            auto* item = classes->item(i);
+            CHECK(item->isHidden() == !item->text().contains(search->text(), Qt::CaseInsensitive), "class search filters rows");
+        }
+        search->clear();
+        CHECK(classes->item(0)->checkState() == Qt::Unchecked, "search does not change class selections");
+        std::printf("[INFO] %s: %d named classes\n", qPrintable(combo->currentText()), classes->count());
+    }
+    pass("testModelClasses");
+}
+
 int main(int argc, char** argv) {
     QApplication::setOrganizationName("Z-Creative");
     QApplication::setApplicationName("Z-EditorTest"); // own settings, logs and recovery folder
@@ -1001,6 +1112,18 @@ int main(int argc, char** argv) {
     const QStringList only = qEnvironmentVariable("Z_EDITOR_TESTS").split(',', Qt::SkipEmptyParts);
     auto wants = [&](const char* name) { return only.isEmpty() || only.contains(QString::fromLatin1(name)); };
 
+    QStringList modelPaths;
+    if (wants("models")) {
+        for (const auto& path : qEnvironmentVariable("Z_TEST_YOLO_MODELS").split(';', Qt::SkipEmptyParts)) {
+            modelPaths << QFileInfo(path).absoluteFilePath();
+        }
+        if (!modelPaths.isEmpty()) {
+            QSettings settings;
+            settings.remove("Detection");
+            settings.setValue("Detection/KnownModels", modelPaths);
+        }
+    }
+
     // Crash a child editor first, so this process's window starts with a
     // session to recover.
     const QString crashDir = dir + "/crash";
@@ -1025,6 +1148,8 @@ int main(int argc, char** argv) {
         h.pump(800);
         if (crashed) testRecoveryAfterCrash(h, self, crashDir, crashProject, originalHash);
         h.setDialogPolicy(EditorHarness::DialogPolicy::Discard);
+        if (!modelPaths.isEmpty()) testModelClasses(h, modelPaths);
+        if (wants("scan")) testClipScan(h, dir);
         if (wants("autosave")) testAutosave(h, dir, media);
         if (wants("save")) testSaveFailureAndBackup(h, dir, media);
         if (wants("media")) testMissingAndCorruptMedia(h, dir, media);
@@ -1039,6 +1164,7 @@ int main(int argc, char** argv) {
         if (wants("stress")) testStressAndMemory(h, dir, media);
         if (wants("shutdown")) testShutdownDuringWork(h, dir, media);
     }
+    if (!modelPaths.isEmpty()) QSettings().remove("Detection");
     std::printf(failures == 0 ? "[PASS] Editor tests\n" : "[FAIL] Editor tests: %d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

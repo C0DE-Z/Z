@@ -219,6 +219,10 @@ YoloModelInfo inspect(const std::string& path) {
         if (!info.classNames.empty()) info.classSource = "ONNX metadata (names)";
     }
     if (const auto it = metadata.find("task"); it != metadata.end()) info.task = it->second;
+    if (const auto it = metadata.find("end2end"); it != metadata.end()) {
+        const auto value = trim(it->second);
+        info.endToEnd = value == "True" || value == "true" || value == "1";
+    }
     if (const auto it = metadata.find("description"); it != metadata.end()) info.description = it->second;
     if (const auto it = metadata.find("imgsz"); it != metadata.end()) {
         const std::string& v = it->second;

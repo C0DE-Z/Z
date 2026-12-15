@@ -179,6 +179,7 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
     resetTracksLocked();
 #ifdef Z_HAS_OPENCV_DNN
     m_yoloNet = cv::dnn::Net();
+    m_preSelectionLayer.clear();
     if (modelPath.empty()) {
         m_status = "YOLO ONNX model path is empty.";
         if (error) *error = m_status;
@@ -219,6 +220,26 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
         m_classNames = info.classNames;
         m_classSource = info.classSource;
         m_classCountKnown = !m_classNames.empty();
+        // OpenCV DNN can silently mis-gather YOLO26's TopK indices, returning
+        // mixed coordinates, identical scores and class zero for every row.
+        // Only bypass this exact Ultralytics end-to-end segmentation head.
+        if (info.endToEnd && info.task == "segment" && m_classCountKnown) {
+            const auto outputs = m_yoloNet.getUnconnectedOutLayersNames();
+            if (outputs.size() == 2 && std::find(outputs.begin(), outputs.end(), "output0") != outputs.end() &&
+                std::find(outputs.begin(), outputs.end(), "output1") != outputs.end()) {
+                for (const auto& layer : m_yoloNet.getLayerNames()) {
+                    if (!layer.ends_with("/TopK")) continue;
+                    const auto head = layer.substr(0, layer.rfind('/') + 1);
+                    if (m_yoloNet.getLayerId(head + "Transpose") > 0 &&
+                        m_yoloNet.getLayerId(head + "Split") > 0 &&
+                        m_yoloNet.getLayerId(head + "TopK_1") > 0 &&
+                        m_yoloNet.getLayerId(head + "GatherElements_2") > 0) {
+                        m_preSelectionLayer = head + "Transpose";
+                        break;
+                    }
+                }
+            }
+        }
         if (!m_classCountKnown) {
             // No metadata: learn the class count from one probe inference on
             // a blank frame and number the classes. Names are not invented.
@@ -605,6 +626,36 @@ void Detector::updateTracksLocked(std::vector<DetectionBox>& detections) {
 
 #ifdef Z_HAS_OPENCV_DNN
 namespace {
+// The one-to-one head already predicts corners, not center/size boxes. Rank
+// anchor/class pairs, not individual columns. Taking the top K pairs directly
+// is equivalent to first shortlisting K anchors by their best score. Keep the
+// coefficients from the very same anchor; this head does not require NMS.
+cv::Mat selectSegmentationRows(const cv::Mat& predictions, int classes, int masks, float threshold) {
+    struct Hit { float score; int row; int id; };
+    std::vector<Hit> hits;
+    for (int row = 0; row < predictions.rows; ++row) {
+        const float* scores = predictions.ptr<float>(row) + 4;
+        for (int id = 0; id < classes; ++id) {
+            if (scores[id] >= threshold && scores[id] <= 1.0f) hits.push_back({scores[id], row, id});
+        }
+    }
+    const size_t count = std::min<size_t>(300, hits.size()); // YOLO26 default max_det
+    std::partial_sort(hits.begin(), hits.begin() + count, hits.end(), [](const Hit& a, const Hit& b) {
+        return a.score > b.score;
+    });
+    cv::Mat rows(static_cast<int>(count), 6 + masks, CV_32F);
+    for (int i = 0; i < rows.rows; ++i) {
+        const auto& hit = hits[i];
+        const float* anchor = predictions.ptr<float>(hit.row);
+        float* target = rows.ptr<float>(i);
+        std::copy_n(anchor, 4, target);
+        target[4] = hit.score;
+        target[5] = static_cast<float>(hit.id);
+        std::copy_n(anchor + 4 + classes, masks, target + 6);
+    }
+    return rows;
+}
+
 // Decodes one instance mask (coefficients x prototypes) inside its letterbox
 // box and returns the outer contour in normalized frame coordinates.
 std::vector<DetectionBox::TrailPoint> segmentationContour(
@@ -692,7 +743,11 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
         cv::Mat protos; // [1, nm, ph, pw] mask prototypes of a -seg model
         const auto runNet = [&]() {
             std::vector<cv::Mat> outputs;
-            net.forward(outputs, net.getUnconnectedOutLayersNames());
+            if (m_preSelectionLayer.empty()) {
+                net.forward(outputs, net.getUnconnectedOutLayersNames());
+            } else {
+                net.forward(outputs, std::vector<cv::String>{m_preSelectionLayer, "output1"});
+            }
             for (cv::Mat& output : outputs) {
                 if (output.dims == 4) protos = output;
                 else if (out.empty()) out = output;
@@ -722,7 +777,15 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame) {
         if (!protos.empty() && !protos.isContinuous()) protos = protos.clone();
 
         cv::Mat rows;
-        if (out.dims == 3) {
+        if (!m_preSelectionLayer.empty()) {
+            const int classes = static_cast<int>(m_classNames.size());
+            if (protos.dims != 4 || protos.type() != CV_32F || protos.size[0] != 1 ||
+                out.dims != 3 || out.size[0] != 1 || out.size[2] != 4 + classes + protos.size[1]) {
+                m_status = "YOLO inference failed: unexpected segmentation prediction or mask dimensions.";
+                return {};
+            }
+            rows = selectSegmentationRows(out.reshape(1, out.size[1]), classes, protos.size[1], m_yoloConfidence);
+        } else if (out.dims == 3) {
             const int first = out.size[1];
             const int second = out.size[2];
             if (first < 5 || second < 1) { m_status = "YOLO output has no classes"; return {}; }

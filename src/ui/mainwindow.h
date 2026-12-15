@@ -33,6 +33,7 @@
 #include <QLineEdit>
 #include <QComboBox>
 #include <QElapsedTimer>
+#include <QProgressBar>
 #include <QNetworkAccessManager>
 #include <QPointer>
 #include <atomic>
@@ -228,7 +229,7 @@ private:
         QString name;
         State state = State::Available;
         QString detail;          // error, or "80 classes (ONNX metadata)"
-        int classCount = 0;      // from metadata; 0 = unknown until loaded
+        std::vector<std::string> classNames; // metadata preview until the worker loads it
         QString classSource;
     };
     std::vector<YoloModelEntry> yoloModels;
@@ -238,19 +239,21 @@ private:
     QLabel* detectionClassSourceLabel = nullptr;
     QString loadedYoloModelPath;
     QString loadingYoloModelPath;
-    bool yoloAutoLoadAttempted = false;
+    bool detectPanelVisible = false;
     bool yoloDiscoveryRunning = false;
     QStringList yoloModelSearchFolders() const;
     void refreshYoloModels();
     void populateYoloModelCombo(const QString& select);
     void updateYoloModelInfo();
     void loadSelectedYoloModel();
-    void autoLoadRememberedYoloModel();
+    void autoLoadSelectedYoloModel();
     void rememberYoloModel(const QString& path);
     void setDetectionClasses(const std::vector<std::string>& names, const QString& source, const QString& state);
     YoloModelEntry* yoloModelEntry(const QString& path);
     QLineEdit* detectionClassFilterEdit = nullptr;
     QListWidget* detectionClassList = nullptr;
+    QPushButton* detectionClassAll = nullptr;
+    QPushButton* detectionClassNone = nullptr;
     QPushButton* detectEntireClipButton = nullptr;
     QPushButton* cancelDetectionScanButton = nullptr;
     QLabel* detectionStatusLabel = nullptr;
@@ -267,6 +270,17 @@ private:
     uint64_t maskGeneration = 0;
     uint64_t detectionScanGeneration = 0;
     bool detectionScanInProgress = false;
+    QElapsedTimer scanClock;
+    QLabel* scanStatus = nullptr;
+    QProgressBar* scanProgress = nullptr;
+    QJsonObject pendingScan;
+    QJsonArray pendingSamples;
+    QString pendingClipId;
+    bool displayingScan = false;
+    ProjectClip* detectionClip(const QString& id);
+    void renameDetectionTrack();
+    void saveTrackVisibility();
+    void clearSelectedScan();
     QString detectionWorkerTrackClipId;
     double detectionWorkerTrackSourceTime = -1.0;
     std::vector<DetectionBox> currentDetections;
@@ -288,12 +302,8 @@ private:
         int height = 0;
         std::vector<DetectionBox> detections;
     };
-    struct ClipDetectionCache {
-        double sampleInterval = 1.0;
-        bool complete = false;
-        std::vector<CachedDetectionSample> samples;
-    };
-    std::map<std::string, ClipDetectionCache> clipDetectionCaches;
+    static QJsonArray encodeSample(const DetectionWorkerResult& result);
+    static CachedDetectionSample decodeSample(const QJsonValue& value);
 
     QPointer<QNetworkReply> modelDownloadReply;
     QPointer<QProgressDialog> modelDownloadProgress;

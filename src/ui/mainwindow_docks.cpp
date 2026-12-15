@@ -24,21 +24,6 @@
 #include <QTimer>
 #include <functional>
 
-namespace {
-// Runs a callback whenever the watched widget is shown.
-class ShowWatcher : public QObject {
-public:
-    ShowWatcher(QObject* parent, std::function<void()> callback) : QObject(parent), onShow(std::move(callback)) {}
-protected:
-    bool eventFilter(QObject* watched, QEvent* event) override {
-        if (event->type() == QEvent::Show && onShow) onShow();
-        return QObject::eventFilter(watched, event);
-    }
-private:
-    std::function<void()> onShow;
-};
-} // namespace
-
 void MainWindow::createDocks() {
     setDockNestingEnabled(true);
     setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowTabbedDocks | QMainWindow::AllowNestedDocks | QMainWindow::GroupedDragging);
@@ -427,7 +412,11 @@ void MainWindow::createDocks() {
     connect(yoloLoadModelButton, &QPushButton::clicked, this, &MainWindow::loadSelectedYoloModel);
     modelLayout->addWidget(yoloLoadModelButton);
     detectLayout->addLayout(modelLayout);
-    connect(yoloModelCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { updateYoloModelInfo(); });
+    yoloModelCombo->setObjectName("yoloModelCombo");
+    connect(yoloModelCombo, &QComboBox::currentIndexChanged, this, [this] {
+        updateYoloModelInfo();
+        loadSelectedYoloModel();
+    });
 
     QHBoxLayout* modelActions = new QHBoxLayout();
     QPushButton* browseModelButton = new QPushButton("Browse...", detectTab);
@@ -438,7 +427,7 @@ void MainWindow::createDocks() {
     connect(addModelFolderButton, &QPushButton::clicked, this, [this] {
         const QString folder = QFileDialog::getExistingDirectory(this, "Add YOLO model folder");
         if (folder.isEmpty()) return;
-        QSettings settings("Z-Creative", "Z");
+        QSettings settings;
         QStringList folders = settings.value("Detection/ModelFolders").toStringList();
         if (!folders.contains(folder)) folders << folder;
         settings.setValue("Detection/ModelFolders", folders);
@@ -461,9 +450,60 @@ void MainWindow::createDocks() {
     downloadModelButton->setToolTip("Downloads the YOLO26x instance-segmentation COCO ONNX model (community ONNX export, 640 px), which outlines objects instead of boxing them. Loading and inference stay on the background detection worker.");
     connect(downloadModelButton, &QPushButton::clicked, this, &MainWindow::downloadRecommendedYoloModel);
     detectLayout->addWidget(downloadModelButton);
-    // Opening the Detect panel loads the remembered model (once) if it is installed.
-    detectTab->installEventFilter(new ShowWatcher(detectTab, [this] { autoLoadRememberedYoloModel(); }));
-    QTimer::singleShot(0, this, &MainWindow::refreshYoloModels);
+    addSection("CLASS FILTER");
+    detectionClassSourceLabel = new QLabel("Load a model to see the classes it can detect.", detectTab);
+    detectionClassSourceLabel->setWordWrap(true);
+    detectionClassSourceLabel->setStyleSheet("color: #C3BEC3; font-size: 10px;");
+    detectLayout->addWidget(detectionClassSourceLabel);
+    QLabel* classHint = new QLabel("Uncheck a class to hide it from results and masks. Search only narrows the list.", detectTab);
+    classHint->setWordWrap(true);
+    classHint->setStyleSheet("color: #918B92; font-size: 10px;");
+    detectLayout->addWidget(classHint);
+    detectionClassFilterEdit = new QLineEdit(detectTab);
+    detectionClassFilterEdit->setObjectName("detectionClassFilterEdit");
+    detectionClassFilterEdit->setPlaceholderText("Search classes…");
+    detectLayout->addWidget(detectionClassFilterEdit);
+    detectionClassList = new QListWidget(detectTab);
+    detectionClassList->setObjectName("detectionClassList");
+    detectionClassList->setMinimumHeight(150);
+    detectionClassList->setMaximumHeight(200);
+    detectionClassList->setUniformItemSizes(true);
+    detectionClassList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 2px 4px; }");
+    connect(detectionClassFilterEdit, &QLineEdit::textChanged, this, [this](const QString& filter) {
+        if (!detectionClassList) return;
+        for (int row = 0; row < detectionClassList->count(); ++row) {
+            auto* item = detectionClassList->item(row);
+            item->setHidden(!item->text().contains(filter, Qt::CaseInsensitive));
+        }
+    });
+    connect(detectionClassList, &QListWidget::itemChanged, this, [this](QListWidgetItem*) {
+        updateClassFilterFromUi();
+    });
+    detectLayout->addWidget(detectionClassList);
+    auto* classButtons = new QHBoxLayout();
+    auto* allClassesButton = new QPushButton("Select All", detectTab);
+    auto* noClassesButton = new QPushButton("Select None", detectTab);
+    classButtons->addWidget(allClassesButton);
+    classButtons->addWidget(noClassesButton);
+    connect(allClassesButton, &QPushButton::clicked, this, [this] {
+        if (!detectionClassList) return;
+        const QSignalBlocker blocker(detectionClassList);
+        for (int row = 0; row < detectionClassList->count(); ++row) {
+            detectionClassList->item(row)->setCheckState(Qt::Checked);
+        }
+        updateClassFilterFromUi();
+    });
+    connect(noClassesButton, &QPushButton::clicked, this, [this] {
+        if (!detectionClassList) return;
+        const QSignalBlocker blocker(detectionClassList);
+        for (int row = 0; row < detectionClassList->count(); ++row) {
+            detectionClassList->item(row)->setCheckState(Qt::Unchecked);
+        }
+        updateClassFilterFromUi();
+    });
+    detectionClassAll = allClassesButton;
+    detectionClassNone = noClassesButton;
+    detectLayout->addLayout(classButtons);
 
     addSection("INFERENCE");
     openClCheck = new QCheckBox("Prefer OpenCL acceleration", detectTab);
@@ -508,67 +548,31 @@ void MainWindow::createDocks() {
     connect(runDetectBtn, &QPushButton::clicked, this, &MainWindow::runDetectionOnCurrentFrame);
     detectLayout->addWidget(runDetectBtn);
 
-    addSection("CLASS FILTER");
-    detectionClassSourceLabel = new QLabel("Load a model to see the classes it can detect.", detectTab);
-    detectionClassSourceLabel->setWordWrap(true);
-    detectionClassSourceLabel->setStyleSheet("color: #C3BEC3; font-size: 10px;");
-    detectLayout->addWidget(detectionClassSourceLabel);
-    QLabel* classHint = new QLabel("The list comes from the loaded model. Uncheck classes you do not want; this re-filters completed results immediately without rerunning the model.", detectTab);
-    classHint->setWordWrap(true);
-    classHint->setStyleSheet("color: #918B92; font-size: 10px;");
-    detectLayout->addWidget(classHint);
-    detectionClassFilterEdit = new QLineEdit(detectTab);
-    detectionClassFilterEdit->setPlaceholderText("Filter classes…");
-    detectLayout->addWidget(detectionClassFilterEdit);
-    detectionClassList = new QListWidget(detectTab);
-    detectionClassList->setMaximumHeight(200);
-    detectionClassList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 2px 4px; }");
-    connect(detectionClassFilterEdit, &QLineEdit::textChanged, this, [this](const QString& filter) {
-        if (!detectionClassList) return;
-        for (int row = 0; row < detectionClassList->count(); ++row) {
-            auto* item = detectionClassList->item(row);
-            item->setHidden(!item->text().contains(filter, Qt::CaseInsensitive));
-        }
-    });
-    connect(detectionClassList, &QListWidget::itemChanged, this, [this](QListWidgetItem*) {
-        updateClassFilterFromUi();
-    });
-    detectLayout->addWidget(detectionClassList);
-    auto* classButtons = new QHBoxLayout();
-    auto* allClassesButton = new QPushButton("Select All", detectTab);
-    auto* noClassesButton = new QPushButton("Select None", detectTab);
-    classButtons->addWidget(allClassesButton);
-    classButtons->addWidget(noClassesButton);
-    connect(allClassesButton, &QPushButton::clicked, this, [this] {
-        if (!detectionClassList) return;
-        const QSignalBlocker blocker(detectionClassList);
-        for (int row = 0; row < detectionClassList->count(); ++row) {
-            detectionClassList->item(row)->setCheckState(Qt::Checked);
-        }
-        updateClassFilterFromUi();
-    });
-    connect(noClassesButton, &QPushButton::clicked, this, [this] {
-        if (!detectionClassList) return;
-        const QSignalBlocker blocker(detectionClassList);
-        for (int row = 0; row < detectionClassList->count(); ++row) {
-            detectionClassList->item(row)->setCheckState(Qt::Unchecked);
-        }
-        updateClassFilterFromUi();
-    });
-    detectLayout->addLayout(classButtons);
-
     detectLayout = reviewLayout;
     addSection("CLIP SCAN");
     QLabel* scanHint = new QLabel("Pre-detect a clip on the background worker, then uncheck a stable track below to remove it from the preview and effect mask.", detectTab);
     scanHint->setWordWrap(true);
     scanHint->setStyleSheet("color: #918B92; font-size: 10px;");
     detectLayout->addWidget(scanHint);
-    detectionScanIntervalSlider = addSlider("Scan sample interval", 1, 10000, 1000, " ms");
+    detectionScanIntervalSlider = addSlider("Scan sample interval", 10, 10000, 1000, " ms");
     detectEntireClipButton = new QPushButton("Detect Entire Active Clip", detectTab);
     detectEntireClipButton->setStyleSheet("QPushButton { background: #32101F; color: #FFB8D2; border: 1px solid #80324F; padding: 6px; font-weight: bold; border-radius: 3px; } QPushButton:hover { background: #5C1E38; border-color: #FF4F91; }");
     connect(detectEntireClipButton, &QPushButton::clicked, this, &MainWindow::detectEntireActiveClip);
+    detectEntireClipButton->setObjectName("scanEntireClip");
     detectLayout->addWidget(detectEntireClipButton);
+    scanProgress = new QProgressBar(detectTab);
+    scanProgress->setObjectName("scanProgress");
+    scanProgress->setRange(0, 1);
+    scanProgress->setValue(0);
+    scanProgress->setFormat("%p%  ·  %v / %m samples");
+    detectLayout->addWidget(scanProgress);
+    scanStatus = new QLabel("Completed scans and track names are included when you save the project.", detectTab);
+    scanStatus->setTextFormat(Qt::PlainText);
+    scanStatus->setObjectName("scanStatus");
+    scanStatus->setWordWrap(true);
+    detectLayout->addWidget(scanStatus);
     cancelDetectionScanButton = new QPushButton("Cancel Whole-Clip Detection", detectTab);
+    cancelDetectionScanButton->setObjectName("cancelScan");
     cancelDetectionScanButton->setEnabled(false);
     connect(cancelDetectionScanButton, &QPushButton::clicked, this, &MainWindow::cancelDetectionScan);
     detectLayout->addWidget(cancelDetectionScanButton);
@@ -736,7 +740,10 @@ void MainWindow::createDocks() {
     detectLayout = reviewLayout;
     addSection("CURRENT OBJECTS");
     detectionList = new QListWidget(detectTab);
+    detectionList->setObjectName("scanObjects");
     detectionList->setMinimumHeight(150);
+    detectionList->setToolTip("Double-click an object in a completed scan to edit its name tag.");
+    connect(detectionList, &QListWidget::itemDoubleClicked, this, [this] { renameDetectionTrack(); });
     detectionList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; }");
     connect(detectionList, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
         if (!item || detectionSourceClipId.isEmpty()) return;
@@ -749,9 +756,17 @@ void MainWindow::createDocks() {
         } else {
             rejected.insert(trackId);
         }
+        saveTrackVisibility();
         applyCurrentDetectionFilters();
     });
     detectLayout->addWidget(detectionList, 1);
+    auto* renameButton = new QPushButton("Rename Track…", detectTab);
+    renameButton->setObjectName("renameDetection");
+    connect(renameButton, &QPushButton::clicked, this, &MainWindow::renameDetectionTrack);
+    detectLayout->addWidget(renameButton);
+    auto* saveScan = new QPushButton("Save Project with Scans", detectTab);
+    connect(saveScan, &QPushButton::clicked, this, &MainWindow::saveProject);
+    detectLayout->addWidget(saveScan);
 
     auto* reviewButtons = new QHBoxLayout();
     auto* keepAllButton = new QPushButton("Keep All", detectTab);
@@ -761,6 +776,7 @@ void MainWindow::createDocks() {
     connect(keepAllButton, &QPushButton::clicked, this, [this] {
         if (detectionSourceClipId.isEmpty()) return;
         rejectedDetectionTracks[detectionSourceClipId.toStdString()].clear();
+        saveTrackVisibility();
         applyCurrentDetectionFilters();
     });
     connect(rejectAllButton, &QPushButton::clicked, this, [this] {
@@ -769,19 +785,28 @@ void MainWindow::createDocks() {
         for (const auto& box : rawCurrentDetections) {
             if (box.trackId > 0) rejected.insert(box.trackId);
         }
+        saveTrackVisibility();
         applyCurrentDetectionFilters();
     });
     detectLayout->addLayout(reviewButtons);
 
-    QPushButton* clearDetectBtn = new QPushButton("Clear Detections", detectTab);
-    connect(clearDetectBtn, &QPushButton::clicked, this, &MainWindow::clearDetections);
+    QPushButton* clearDetectBtn = new QPushButton("Clear Clip Scan", detectTab);
+    connect(clearDetectBtn, &QPushButton::clicked, this, &MainWindow::clearSelectedScan);
     detectLayout->addWidget(clearDetectBtn);
 
     modelPageLayout->addStretch();
     reviewLayout->addStretch();
     overlayLayout->addStretch();
     effectMaskLayout->addStretch();
-    leftPanels << makePanel("Detect", "panelDetect", detectTab, Qt::LeftDockWidgetArea);
+    auto* detectDock = makePanel("Detect", "panelDetect", detectTab, Qt::LeftDockWidgetArea);
+    leftPanels << detectDock;
+    // A tabified dock can be shown but behind another tab. Only load weights
+    // once Detect is actually raised, regardless of when discovery finishes.
+    connect(detectDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+        detectPanelVisible = visible;
+        if (visible) autoLoadSelectedYoloModel();
+    });
+    QTimer::singleShot(0, this, &MainWindow::refreshYoloModels);
     applyDetectionOverlayOptions();
     refreshCustomMaskList();
     refreshDetectionMaskTargets();

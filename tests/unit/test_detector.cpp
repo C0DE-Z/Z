@@ -225,6 +225,26 @@ bool testOptionalYoloModel(
         const DecodedVideoFrame referenceFrame = loadRgbImage(imagePath);
         if (!expect(!referenceFrame.rgbData.empty(), "reference image should decode: " + std::string(imagePath))) return false;
 
+        const auto info = YoloModel::inspect(modelPath);
+        if (info.task == "segment" && expectedLabel) {
+            // A successful forward pass can still return scrambled labels and
+            // coefficients. Check the expected object on both backend paths.
+            for (const bool accelerate : {true, false}) {
+                detector.setPreferOpenCL(accelerate);
+                const auto boxes = detector.detectFrame(referenceFrame);
+                std::cout << "[INFO] " << detector.status() << " semantic outlines:";
+                for (const auto& box : boxes) {
+                    if (box.outlineIsSemantic) std::cout << ' ' << box.label << '(' << box.outline.size() << ')';
+                }
+                std::cout << '\n';
+                const bool foundMask = std::any_of(boxes.begin(), boxes.end(), [&](const DetectionBox& box) {
+                    return box.label == expectedLabel && box.outlineIsSemantic && box.outline.size() >= 3 &&
+                        box.w > 0 && box.h > 0 && box.confidence >= 0.25f && box.confidence <= 1.0f;
+                });
+                if (!expect(foundMask, "expected a semantic outline for " + std::string(expectedLabel))) return false;
+            }
+        }
+
         const auto detections = detector.detectFrame(referenceFrame);
         if (!expect(!detections.empty(), "reference image should produce named YOLO detections")) return false;
         const bool hasNamedDetection = std::any_of(detections.begin(), detections.end(), [](const DetectionBox& box) {

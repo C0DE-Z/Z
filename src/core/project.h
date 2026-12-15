@@ -109,6 +109,8 @@ struct ProjectClip {
     bool useClipEffects = false;
     std::vector<AppliedEffect> effects; 
     std::vector<ClipMask> masks;
+    // Immutable completed scan, shared by Qt's copy-on-write undo snapshots.
+    QJsonObject detectionScan;
 };
 
 enum class TimelineTrackType {

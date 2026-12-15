@@ -691,7 +691,7 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
     // the *next* frame - an off-by-one that showed and cached the wrong frame.
     bool needSeek = (lastDecodedTime < 0.0) ||
         (timestamp < lastDecodedTime + frameDur - 0.0005) ||
-        (timestamp >= lastDecodedTime + 0.5);
+        (timestamp >= lastDecodedTime + (sequentialScan ? 1.25 : 0.5));
 
     if (needSeek) {
         // A normal seek begins at the closest keyframe. For an I-frame mosh

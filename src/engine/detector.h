@@ -143,5 +143,6 @@ private:
 #ifdef Z_HAS_OPENCV_DNN
     std::vector<DetectionBox> detectYolo(const DecodedVideoFrame& frame);
     cv::dnn::Net m_yoloNet;
+    std::string m_preSelectionLayer;
 #endif
 };
