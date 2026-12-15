@@ -19,6 +19,7 @@ struct YoloModelInfo {
     std::vector<std::string> classNames; // index = class id
     std::string classSource;             // "ONNX metadata (names)", "<file>.names", or empty
     std::string task;                    // metadata "task" (detect, segment, ...) when present
+    bool endToEnd = false;               // Ultralytics one-to-one predictions with in-graph selection
     std::string description;             // metadata "description" when present
     std::string producer;                // ModelProto.producer_name
     int imageSize = 0;                   // metadata "imgsz" (first value) when present

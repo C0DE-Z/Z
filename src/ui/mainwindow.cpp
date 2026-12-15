@@ -48,6 +48,8 @@
 #include <QJsonObject>
 #include <QDesktopServices>
 #include <QSettings>
+#include <QStandardItemModel>
+#include <QInputDialog>
 #include <QUuid>
 #include <QUrl>
 #include "ui/preferencesdialog.h"
@@ -1172,9 +1174,10 @@ void MainWindow::createCustomMaskFromDetection() {
     mask.scaleY = std::max(0.01, selectedBox.h * 2.0);
 
     size_t trackKeyCount = 0;
-    const auto cacheIt = clipDetectionCaches.find(clip->id);
-    if (cacheIt != clipDetectionCaches.end()) {
-        for (const auto& sample : cacheIt->second.samples) {
+    const auto scanSamples = clip->detectionScan.value("samples").toArray();
+    if (!scanSamples.isEmpty()) {
+        for (const auto& value : scanSamples) {
+            const auto sample = decodeSample(value);
             const auto boxIt = std::find_if(sample.detections.begin(), sample.detections.end(), [trackId](const DetectionBox& box) {
                 return box.trackId == trackId;
             });
@@ -1230,8 +1233,8 @@ void MainWindow::trackSelectedCustomMaskFromDetection() {
         if (statusBar()) statusBar()->showMessage("The selected detection has no track ID. Scan the clip first.", 3500);
         return;
     }
-    const auto cacheIt = clipDetectionCaches.find(clip->id);
-    if (cacheIt == clipDetectionCaches.end() || cacheIt->second.samples.empty()) {
+    const auto scanSamples = clip->detectionScan.value("samples").toArray();
+    if (scanSamples.isEmpty()) {
         if (statusBar()) statusBar()->showMessage("No clip-scan track is cached. Use Detect → Scan Entire Clip first.", 4500);
         return;
     }
@@ -1244,7 +1247,8 @@ void MainWindow::trackSelectedCustomMaskFromDetection() {
 
     struct TransformSample { double time; double x; double y; double sx; double sy; };
     std::vector<TransformSample> keys;
-    for (const auto& sample : cacheIt->second.samples) {
+    for (const auto& value : scanSamples) {
+        const auto sample = decodeSample(value);
         const auto boxIt = std::find_if(sample.detections.begin(), sample.detections.end(), [trackId](const DetectionBox& box) {
             return box.trackId == trackId;
         });
@@ -2487,6 +2491,8 @@ bool MainWindow::openProjectFile(const QString& path) {
         }
 
         if (Project::instance().load(path.toStdString())) {
+            clearDetections();
+            if (scanStatus) scanStatus->setText("Saved scans load with their clips.");
             if (mediaPool) mediaPool->clearMedia();
             std::set<std::string> mediaIds;
             std::vector<std::pair<std::string, ProjectClip>> mediaToLoad;
@@ -3448,6 +3454,106 @@ void MainWindow::updateDetectionMaskTargets() {
     if (glWidget) glWidget->setDetectionMaskEffectIds(detectionMaskTargetEffectIds);
 }
 
+ProjectClip* MainWindow::detectionClip(const QString& id) {
+    if (id.isEmpty()) return nullptr;
+    const auto key = id.toStdString();
+    for (auto& track : Project::instance().getTracks()) {
+        if (track.type != TimelineTrackType::Video) continue;
+        for (auto& clip : track.clips) if (clip.id == key) return &clip;
+    }
+    return nullptr;
+}
+
+// Store each sample independently. Undo snapshots share unchanged values;
+// playback only needs to read the two samples bracketing the playhead.
+QJsonArray MainWindow::encodeSample(const DetectionWorkerResult& result) {
+    const auto points = [](const auto& path) {
+        QJsonArray data;
+        for (const auto& point : path) {
+            data.append(point.x);
+            data.append(point.y);
+        }
+        return data;
+    };
+    QJsonArray boxes;
+    for (const auto& box : result.detections) {
+        boxes.append(QJsonArray{box.trackId, QString::fromStdString(box.label), box.confidence,
+            box.x, box.y, box.w, box.h, points(box.trail), points(box.outline), box.outlineIsSemantic});
+    }
+    return {result.sourceTime, result.width, result.height, boxes};
+}
+
+MainWindow::CachedDetectionSample MainWindow::decodeSample(const QJsonValue& value) {
+    const auto row = value.toArray();
+    if (row.size() != 4) return {};
+    CachedDetectionSample sample{row.at(0).toDouble(), row.at(1).toInt(), row.at(2).toInt(), {}};
+    const auto readPoints = [](const QJsonArray& coords, auto& path) {
+        for (qsizetype i = 1; i < coords.size(); i += 2) {
+            path.push_back({float(coords.at(i-1).toDouble()), float(coords.at(i).toDouble())});
+        }
+    };
+    for (const auto& entry : row.at(3).toArray()) {
+        const auto fields = entry.toArray();
+        if (fields.size() != 10) continue;
+        DetectionBox box;
+        box.trackId = fields.at(0).toInt();
+        box.label = fields.at(1).toString().toStdString();
+        box.confidence = fields.at(2).toDouble();
+        box.x = fields.at(3).toDouble();
+        box.y = fields.at(4).toDouble();
+        box.w = fields.at(5).toDouble();
+        box.h = fields.at(6).toDouble();
+        readPoints(fields.at(7).toArray(), box.trail);
+        readPoints(fields.at(8).toArray(), box.outline);
+        box.outlineIsSemantic = fields.at(9).toBool();
+        sample.detections.push_back(std::move(box));
+    }
+    return sample;
+}
+
+void MainWindow::saveTrackVisibility() {
+    auto* clip = detectionClip(detectionSourceClipId);
+    if (!displayingScan || !clip) return;
+    QJsonArray hidden;
+    for (int id : rejectedDetectionTracks[clip->id]) hidden.append(id);
+    if (hidden == clip->detectionScan.value("hidden").toArray()) return;
+    AppState::instance().pushUndoState();
+    clip->detectionScan["hidden"] = hidden;
+}
+
+void MainWindow::renameDetectionTrack() {
+    const QString clipId = detectionSourceClipId;
+    auto* clip = detectionClip(clipId);
+    auto* item = detectionList->currentItem();
+    if (!displayingScan || !clip || !item || clip->detectionScan.isEmpty()) {
+        scanStatus->setText("Select a tracked object from a completed scan to rename it.");
+        return;
+    }
+    const QString id = item->data(Qt::UserRole).toString();
+    const auto revision = clip->detectionScan.value("revision");
+    auto names = clip->detectionScan.value("names").toObject();
+    bool ok = false;
+    const auto name = QInputDialog::getText(this, "Rename Track", "Name tag (blank restores the model label):",
+        QLineEdit::Normal, names.value(id).toString(), &ok).trimmed().left(96);
+    clip = detectionClip(clipId);
+    if (!ok || !clip || clip->detectionScan.value("revision") != revision || name == names.value(id).toString()) return;
+    AppState::instance().pushUndoState();
+    if (name.isEmpty()) names.remove(id);
+    else names.insert(id, name);
+    clip->detectionScan["names"] = names;
+    applyCurrentDetectionFilters();
+}
+
+void MainWindow::clearSelectedScan() {
+    if (detectionScanInProgress) cancelDetectionScan();
+    if (auto* clip = detectionClip(detectionSourceClipId); clip && !clip->detectionScan.isEmpty()) {
+        AppState::instance().pushUndoState();
+        clip->detectionScan = {};
+    }
+    clearDetections();
+    scanStatus->setText("Cleared current detections.");
+}
+
 void MainWindow::clearDetections() {
     ++detectionGeneration;
     ++maskGeneration;
@@ -3465,7 +3571,11 @@ void MainWindow::clearDetections() {
     detectionWorkerTrackClipId.clear();
     detectionWorkerTrackSourceTime = -1.0;
     rejectedDetectionTracks.clear();
-    clipDetectionCaches.clear();
+    displayingScan = false;
+    pendingScan = {};
+    pendingSamples = {};
+    pendingClipId.clear();
+    if (scanProgress) { scanProgress->setRange(0, 1); scanProgress->setValue(0); }
     if (detectionList) detectionList->clear();
     if (glWidget) {
         glWidget->setDetections({});
@@ -3497,6 +3607,9 @@ void MainWindow::updateClassFilterFromUi() {
 void MainWindow::refreshDetectionList() {
     if (!detectionList) return;
     const QSignalBlocker blocker(detectionList);
+    const int selectedId = detectionList->currentItem() ? detectionList->currentItem()->data(Qt::UserRole).toInt() : -1;
+    const auto* clip = displayingScan ? detectionClip(detectionSourceClipId) : nullptr;
+    const auto names = clip ? clip->detectionScan.value("names").toObject() : QJsonObject{};
     detectionList->clear();
 
     const auto rejectedIt = rejectedDetectionTracks.find(detectionSourceClipId.toStdString());
@@ -3505,12 +3618,13 @@ void MainWindow::refreshDetectionList() {
         const QString track = box.trackId > 0 ? QString("#%1  ").arg(box.trackId) : QString();
         auto* item = new QListWidgetItem(QString("%1%2  (%3%)  [%4x%5]")
             .arg(track)
-            .arg(QString::fromStdString(box.label.empty() ? "object" : box.label))
+            .arg(names.value(QString::number(box.trackId)).toString(QString::fromStdString(box.label.empty() ? "object" : box.label)))
             .arg(box.confidence * 100.0f, 0, 'f', 0)
             .arg(box.w * currentDetectionFrameWidth, 0, 'f', 0)
             .arg(box.h * currentDetectionFrameHeight, 0, 'f', 0), detectionList);
         if (box.trackId > 0) {
             item->setData(Qt::UserRole, box.trackId);
+            if (selectedId == box.trackId) detectionList->setCurrentItem(item);
             item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
             const bool rejected = rejectedIt != rejectedDetectionTracks.end() &&
                 rejectedIt->second.contains(box.trackId);
@@ -3521,6 +3635,8 @@ void MainWindow::refreshDetectionList() {
 
 void MainWindow::applyCurrentDetectionFilters() {
     currentDetections.clear();
+    const auto* clip = displayingScan ? detectionClip(detectionSourceClipId) : nullptr;
+    const auto names = clip ? clip->detectionScan.value("names").toObject() : QJsonObject{};
     const auto rejectedIt = rejectedDetectionTracks.find(detectionSourceClipId.toStdString());
     for (const auto& box : rawCurrentDetections) {
         if (detectionClassFilterEnabled && !allowedDetectionClasses.contains(box.label)) continue;
@@ -3529,6 +3645,8 @@ void MainWindow::applyCurrentDetectionFilters() {
             continue;
         }
         currentDetections.push_back(box);
+        const auto alias = names.value(QString::number(box.trackId)).toString();
+        if (!alias.isEmpty()) currentDetections.back().label = alias.toStdString();
     }
     refreshDetectionList();
     if (glWidget) {
@@ -3545,7 +3663,7 @@ void MainWindow::applyDetectionResults(
     int width,
     int height,
     bool fromPrecomputedScan) {
-    Q_UNUSED(fromPrecomputedScan);
+    displayingScan = fromPrecomputedScan;
     rawCurrentDetections = std::move(detections);
     detectionSourceClipId = sourceClipId;
     lastDetectionPlayhead = sourceTime;
@@ -3555,22 +3673,24 @@ void MainWindow::applyDetectionResults(
 }
 
 bool MainWindow::applyPrecomputedDetectionsForClip(const ProjectClip& clip, double sourceTime) {
-    const auto cacheIt = clipDetectionCaches.find(clip.id);
-    if (cacheIt == clipDetectionCaches.end() || cacheIt->second.samples.empty()) return false;
-
-    const auto& samples = cacheIt->second.samples;
-    const auto after = std::lower_bound(samples.begin(), samples.end(), sourceTime,
-        [](const CachedDetectionSample& sample, double time) { return sample.sourceTime < time; });
-    const auto before = after == samples.begin() ? after : std::prev(after);
-    if (before == samples.end()) return false;
-
-    const CachedDetectionSample* first = &*before;
-    const CachedDetectionSample* second = nullptr;
-    if (after != samples.end() && after != before && after->sourceTime > before->sourceTime) {
-        second = &*after;
+    const auto& scan = clip.detectionScan;
+    const auto samples = scan.value("samples").toArray();
+    if (samples.isEmpty() || scan.value("path").toString() != QString::fromStdString(clip.filePath) ||
+        sourceTime < scan.value("start").toDouble() - 0.0001 || sourceTime >= scan.value("end").toDouble()) {
+        if (displayingScan) applyDetectionResults({}, {}, -1, 0, 0);
+        return false;
     }
-
-    std::vector<DetectionBox> trackedDetections = first->detections;
+    auto& hidden = rejectedDetectionTracks[clip.id];
+    hidden.clear();
+    for (const auto& id : scan.value("hidden").toArray()) hidden.insert(id.toInt());
+    const auto after = std::upper_bound(samples.constBegin(), samples.constEnd(), sourceTime,
+        [](double time, const QJsonValue& value) { return time < value.toArray().at(0).toDouble(); });
+    const auto before = after == samples.constBegin() ? after : std::prev(after);
+    const auto previous = decodeSample(*before);
+    const auto next = after != samples.constEnd() ? decodeSample(*after) : CachedDetectionSample{};
+    const CachedDetectionSample* first = &previous;
+    const CachedDetectionSample* second = next.sourceTime > first->sourceTime ? &next : nullptr;
+    auto trackedDetections = first->detections;
     const auto motion = detectionTrackMotionCombo
         ? static_cast<DetectionTrackMotion>(detectionTrackMotionCombo->currentData().toInt())
         : DetectionTrackMotion::Stepped;
@@ -3587,18 +3707,18 @@ bool MainWindow::applyPrecomputedDetectionsForClip(const ProjectClip& clip, doub
             const auto match = std::find_if(second->detections.begin(), second->detections.end(),
                 [&box](const DetectionBox& candidate) { return candidate.trackId == box.trackId; });
             if (match == second->detections.end()) continue;
+            const auto original = box;
             box.x += (match->x - box.x) * progress;
             box.y += (match->y - box.y) * progress;
             box.w += (match->w - box.w) * progress;
             box.h += (match->h - box.h) * progress;
             box.confidence += (match->confidence - box.confidence) * progress;
+            // Keep the semantic outline attached to the interpolated bounds.
+            for (auto& point : box.outline) {
+                point.x = box.x + (point.x - original.x) * box.w / std::max(original.w, 0.00001f);
+                point.y = box.y + (point.y - original.y) * box.h / std::max(original.h, 0.00001f);
+            }
         }
-    }
-
-    if (detectionSourceClipId == QString::fromStdString(clip.id) &&
-        std::abs(lastDetectionPlayhead - sourceTime) < 0.0001 &&
-        currentDetectionFrameWidth == first->width && currentDetectionFrameHeight == first->height) {
-        return true;
     }
 
     applyDetectionResults(std::move(trackedDetections), QString::fromStdString(clip.id), sourceTime,
@@ -3635,7 +3755,7 @@ void MainWindow::handleDetectionWorkerResult(const std::shared_ptr<DetectionWork
             entry->state = result->success ? YoloModelEntry::State::Loaded : YoloModelEntry::State::Failed;
             entry->detail = QString::fromStdString(result->status);
             if (result->success) {
-                entry->classCount = static_cast<int>(result->classNames.size());
+                entry->classNames = result->classNames;
                 entry->classSource = QString::fromStdString(result->classSource);
             }
         }
@@ -3644,7 +3764,9 @@ void MainWindow::handleDetectionWorkerResult(const std::shared_ptr<DetectionWork
             rememberYoloModel(path);
             setDetectionClasses(result->classNames, QString::fromStdString(result->classSource), QString());
         } else {
-            setDetectionClasses({}, QString(), "The model failed to load, so no class list is available.");
+            const auto* entry = yoloModelEntry(path);
+            if (entry) setDetectionClasses(entry->classNames, entry->classSource, "Load failed. Filtering is unavailable.");
+            else setDetectionClasses({}, QString(), "Load failed. Choose another model.");
         }
         populateYoloModelCombo(path);
         if (detectionStatusLabel) detectionStatusLabel->setText(QString::fromStdString(result->status));
@@ -3674,45 +3796,65 @@ void MainWindow::handleDetectionWorkerResult(const std::shared_ptr<DetectionWork
 
     case DetectionWorkerResultType::ScanStarted:
         if (result->generation != detectionScanGeneration) return;
-        detectionScanInProgress = true;
-        if (detectEntireClipButton) detectEntireClipButton->setEnabled(false);
-        if (cancelDetectionScanButton) cancelDetectionScanButton->setEnabled(true);
-        if (detectionStatusLabel) detectionStatusLabel->setText(QString::fromStdString(result->status));
+        scanClock.restart();
+        scanProgress->setRange(0, result->sampleCount);
+        scanProgress->setValue(0);
+        scanStatus->setText("Scanning first sample…");
         return;
-
     case DetectionWorkerResultType::ScanSample: {
         if (result->generation != detectionScanGeneration) return;
-        auto& cache = clipDetectionCaches[result->sourceClipId];
-        cache.samples.push_back({result->sourceTime, result->width, result->height, std::move(result->detections)});
-        if (detectionStatusLabel) {
-            detectionStatusLabel->setText(QString("Scanning clip: %1 / %2 samples — %3")
-                .arg(result->sampleIndex).arg(result->sampleCount)
-                .arg(QString::fromStdString(result->status)));
+        pendingSamples.append(encodeSample(*result));
+        scanProgress->setValue(result->sampleIndex);
+        const double seconds = scanClock.elapsed() / 1000.0;
+        QString eta;
+        if (result->sampleIndex >= 3 && seconds > 1.0) {
+            const auto remaining = qRound(seconds * (result->sampleCount - result->sampleIndex) / result->sampleIndex);
+            eta = QString(" · about %1 s left").arg(remaining);
         }
-        if (latestDetectionFrameClipId == QString::fromStdString(result->sourceClipId)) {
-            if (const ProjectClip* clip = currentClip()) {
-                applyPrecomputedDetectionsForClip(*clip, latestDetectionFrameSourceTime);
-            }
-        }
+        scanStatus->setText(QString("%1 s into clip · %2%3")
+            .arg(result->sourceTime - pendingScan.value("start").toDouble(), 0, 'f', 2)
+            .arg(QString::fromStdString(result->status), eta));
         return;
     }
-
-    case DetectionWorkerResultType::ScanFinished:
+    case DetectionWorkerResultType::ScanFinished: {
         if (result->generation != detectionScanGeneration) return;
+        if (scanProgress->maximum() == 0) scanProgress->setRange(0, 1);
         detectionScanInProgress = false;
-        if (detectEntireClipButton) detectEntireClipButton->setEnabled(true);
-        if (cancelDetectionScanButton) cancelDetectionScanButton->setEnabled(false);
-        if (auto cacheIt = clipDetectionCaches.find(result->sourceClipId); cacheIt != clipDetectionCaches.end()) {
-            cacheIt->second.complete = result->success && !result->cancelled;
+        detectEntireClipButton->setEnabled(true);
+        cancelDetectionScanButton->setEnabled(false);
+        auto* clip = detectionClip(pendingClipId);
+        QString message = QString::fromStdString(result->status);
+        if (result->success && !result->cancelled) {
+            if (!clip || QString::fromStdString(clip->filePath) != pendingScan.value("path").toString() ||
+                clip->sourceStart != pendingScan.value("start").toDouble() ||
+                clip->sourceStart + clip->sourceDuration != pendingScan.value("end").toDouble() ||
+                pendingSamples.size() != result->sampleCount || pendingSamples.isEmpty()) {
+                message = "Scan not applied. Clip changed or samples were incomplete. Scan again.";
+            } else {
+                pendingScan["samples"] = pendingSamples;
+                AppState::instance().pushUndoState();
+                clip->detectionScan = pendingScan;
+                rejectedDetectionTracks.erase(clip->id);
+                if (latestDetectionFrameClipId == pendingClipId) {
+                    applyPrecomputedDetectionsForClip(*clip, latestDetectionFrameSourceTime);
+                }
+                message = QString("Scan complete · %1 samples in %2 s. Save the project to keep it.")
+                    .arg(result->sampleCount).arg(scanClock.elapsed() / 1000.0, 0, 'f', 1);
+            }
         }
-        if (detectionStatusLabel) detectionStatusLabel->setText(QString::fromStdString(result->status));
-        if (statusBar()) statusBar()->showMessage(QString::fromStdString(result->status), 4000);
+        pendingSamples = {};
+        pendingClipId.clear();
+        pendingScan = {};
+        scanStatus->setText(message);
+        detectionStatusLabel->setText(message);
+        statusBar()->showMessage(message, 6000);
         return;
+    }
     }
 }
 
 void MainWindow::queueDetectionForCurrentFrame(bool forceTrackingReset) {
-    if (!detectionWorker) return;
+    if (!detectionWorker || detectionScanInProgress) return;
     if (latestDetectionFrame && !latestDetectionFrameClipId.isEmpty()) {
         const QString sourceClipId = latestDetectionFrameClipId;
         const double sourceTime = latestDetectionFrameSourceTime;
@@ -3770,32 +3912,30 @@ void MainWindow::runDetectionOnCurrentFrame() {
 void MainWindow::detectEntireActiveClip() {
     if (!detectionWorker) return;
 
-    const ProjectClip* targetClip = nullptr;
-    const auto& tracks = Project::instance().getTracks();
-    for (const auto& track : tracks) {
-        if (track.type == TimelineTrackType::Audio) continue;
-        for (const auto& clip : track.clips) {
-            if (QString::fromStdString(clip.id) == activeClipId) {
-                targetClip = &clip;
-                break;
-            }
-        }
-        if (targetClip) break;
+    if (detectionScanInProgress || !loadingYoloModelPath.isEmpty()) {
+        scanStatus->setText("Wait for the current operation to finish before scanning.");
+        return;
     }
-    if (!targetClip) targetClip = currentClip();
+    const ProjectClip* targetClip = detectionClip(selectedClipId);
+    if (!targetClip) targetClip = detectionClip(activeClipId);
     if (!targetClip || targetClip->filePath.empty() || targetClip->sourceDuration <= 0.0) {
-        if (statusBar()) statusBar()->showMessage("Select an active video clip before scanning.", 3500);
+        scanStatus->setText("Select a video clip before scanning.");
+        if (statusBar()) statusBar()->showMessage(scanStatus->text(), 3500);
         return;
     }
 
     detectionWorker->cancelScan();
     const uint64_t generation = ++detectionScanGeneration;
     const std::string clipId = targetClip->id;
-    auto& cache = clipDetectionCaches[clipId];
-    cache = {};
-    cache.sampleInterval = (detectionScanIntervalSlider
-        ? detectionScanIntervalSlider->value() : 1000) / 1000.0;
-    rejectedDetectionTracks.erase(clipId);
+    const double interval = std::max(10, detectionScanIntervalSlider->value()) / 1000.0;
+    pendingClipId = QString::fromStdString(clipId);
+    pendingSamples = {};
+    pendingScan = {{"start", targetClip->sourceStart}, {"end", targetClip->sourceStart + targetClip->sourceDuration},
+                   {"interval", interval}, {"path", QString::fromStdString(targetClip->filePath)},
+                   {"model", QFileInfo(loadedYoloModelPath).fileName()}, {"revision", QUuid::createUuid().toString()}};
+    ++detectionGeneration;
+    scanProgress->setRange(0, 0);
+    scanStatus->setText("Queued · opening video…");
     detectionScanInProgress = true;
     if (detectEntireClipButton) detectEntireClipButton->setEnabled(false);
     if (cancelDetectionScanButton) cancelDetectionScanButton->setEnabled(true);
@@ -3803,7 +3943,7 @@ void MainWindow::detectEntireActiveClip() {
 
     const QPointer<MainWindow> window(this);
     detectionWorker->requestClipScan(targetClip->filePath, clipId, targetClip->sourceStart,
-        targetClip->sourceDuration, cache.sampleInterval, currentDetectionSettings(), generation,
+        targetClip->sourceDuration, interval, currentDetectionSettings(), generation,
         [window](DetectionWorkerResult&& result) {
             if (window) window->postDetectionWorkerResult(std::move(result));
         });
@@ -3815,11 +3955,24 @@ void MainWindow::cancelDetectionScan() {
     detectionScanInProgress = false;
     if (detectEntireClipButton) detectEntireClipButton->setEnabled(true);
     if (cancelDetectionScanButton) cancelDetectionScanButton->setEnabled(false);
-    if (detectionStatusLabel) detectionStatusLabel->setText("Whole-clip detection cancelled.");
+    pendingScan = {};
+    pendingSamples = {};
+    pendingClipId.clear();
+    if (scanProgress->maximum() == 0) scanProgress->setRange(0, 1);
+    scanStatus->setText("Cancelled. Previous completed scan kept.");
+    detectionStatusLabel->setText(scanStatus->text());
 }
 
 void MainWindow::beginYoloModelLoad(const QString& path) {
     if (!detectionWorker || path.isEmpty()) return;
+    // Results and track IDs belong to one network. Invalidate old work
+    // before a new set of class IDs can become active.
+    if (!rawCurrentDetections.empty() || detectionScanInProgress) {
+        clearDetections();
+    } else {
+        ++detectionGeneration;
+        ++maskGeneration;
+    }
     const uint64_t generation = ++modelLoadGeneration;
     yoloModelReady = false;
     loadingYoloModelPath = path;
@@ -3831,12 +3984,19 @@ void MainWindow::beginYoloModelLoad(const QString& path) {
         yoloModels.push_back(entry);
     }
     for (auto& entry : yoloModels) {
-        if (entry.state == YoloModelEntry::State::Loaded) entry.state = YoloModelEntry::State::Available;
+        if (entry.state == YoloModelEntry::State::Loaded || entry.state == YoloModelEntry::State::Loading) {
+            entry.state = YoloModelEntry::State::Available;
+            entry.detail = entry.classNames.empty() ? QString() : QString("%1 classes.").arg(entry.classNames.size());
+        }
     }
     if (YoloModelEntry* entry = yoloModelEntry(path)) entry->state = YoloModelEntry::State::Loading;
     populateYoloModelCombo(path);
-    // Never show the previous model's classes while another one loads.
-    setDetectionClasses({}, QString(), QString("Loading %1...").arg(QFileInfo(path).fileName()));
+    // Preview the selected file's metadata, but only enable filtering once
+    // the detection worker confirms this exact generation loaded.
+    if (const auto* entry = yoloModelEntry(path)) {
+        setDetectionClasses(entry->classNames, entry->classSource,
+            QString("Loading %1…").arg(QFileInfo(path).fileName()));
+    }
     if (detectionStatusLabel) detectionStatusLabel->setText(
         QString("Loading %1 on the background worker…").arg(QFileInfo(path).fileName()));
     const QPointer<MainWindow> window(this);
@@ -3864,7 +4024,7 @@ void MainWindow::chooseYoloModel() {
     const QString start = loadedYoloModelPath.isEmpty() ? QString() : QFileInfo(loadedYoloModelPath).absolutePath();
     const QString path = QFileDialog::getOpenFileName(this, "Load YOLO ONNX model", start, "ONNX model (*.onnx)");
     if (path.isEmpty()) return;
-    QSettings settings("Z-Creative", "Z");
+    QSettings settings;
     QStringList known = settings.value("Detection/KnownModels").toStringList();
     if (!known.contains(path)) known << path;
     settings.setValue("Detection/KnownModels", known);
@@ -3876,7 +4036,7 @@ QStringList MainWindow::yoloModelSearchFolders() const {
     folders << QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/models"  // downloads
             << QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/models"
             << QCoreApplication::applicationDirPath() + "/models";
-    folders << QSettings("Z-Creative", "Z").value("Detection/ModelFolders").toStringList();
+    folders << QSettings().value("Detection/ModelFolders").toStringList();
     folders.removeDuplicates();
     return folders;
 }
@@ -3890,7 +4050,7 @@ MainWindow::YoloModelEntry* MainWindow::yoloModelEntry(const QString& path) {
 }
 
 void MainWindow::rememberYoloModel(const QString& path) {
-    QSettings settings("Z-Creative", "Z");
+    QSettings settings;
     settings.setValue("Detection/LastModel", path);
 }
 
@@ -3898,7 +4058,7 @@ void MainWindow::refreshYoloModels() {
     if (yoloDiscoveryRunning) return;
     yoloDiscoveryRunning = true;
     if (yoloModelInfoLabel && yoloModels.empty()) yoloModelInfoLabel->setText("Looking for installed models...");
-    QSettings settings("Z-Creative", "Z");
+    QSettings settings;
     const QStringList folders = yoloModelSearchFolders();
     QStringList remembered = settings.value("Detection/KnownModels").toStringList();
     const QString last = settings.value("Detection/LastModel").toString();
@@ -3932,10 +4092,10 @@ void MainWindow::refreshYoloModels() {
                 entry.state = YoloModelEntry::State::Unsupported;
                 entry.detail = "Not a readable ONNX model (" + QString::fromStdString(info.error) + ").";
             } else {
-                entry.classCount = static_cast<int>(info.classNames.size());
+                entry.classNames = info.classNames;
                 entry.classSource = QString::fromStdString(info.classSource);
-                entry.detail = entry.classCount > 0
-                    ? QString("%1 classes listed in %2.").arg(entry.classCount).arg(entry.classSource)
+                entry.detail = !entry.classNames.empty()
+                    ? QString("%1 classes listed in %2.").arg(entry.classNames.size()).arg(entry.classSource)
                     : QString("No class names stored in this model; classes will be numbered after loading.");
                 if (!info.task.empty()) entry.detail += QString(" Task: %1.").arg(QString::fromStdString(info.task));
             }
@@ -3964,20 +4124,31 @@ void MainWindow::refreshYoloModels() {
                         if (entry.state != YoloModelEntry::State::Missing) {
                             entry.state = old->state;
                             entry.detail = old->detail;
-                            if (old->classCount > 0) entry.classCount = old->classCount;
+                            if (old->state == YoloModelEntry::State::Loaded) {
+                                entry.classNames = old->classNames;
+                                entry.classSource = old->classSource;
+                            }
                         }
                     }
                 }
             }
+            // Browse may have started a load after this scan took its snapshot.
+            for (const auto& old : window->yoloModels) {
+                if ((old.state == YoloModelEntry::State::Loaded || old.state == YoloModelEntry::State::Loading) &&
+                    std::none_of(found.begin(), found.end(), [&](const auto& entry) {
+                        return entry.path.compare(old.path, Qt::CaseInsensitive) == 0;
+                    })) found.push_back(old);
+            }
             window->yoloModels = std::move(found);
-            const QString last = QSettings("Z-Creative", "Z").value("Detection/LastModel").toString();
+            const QString last = QSettings().value("Detection/LastModel").toString();
             const QString select = !window->loadedYoloModelPath.isEmpty() ? window->loadedYoloModelPath
                 : (!window->loadingYoloModelPath.isEmpty() ? window->loadingYoloModelPath : last);
             window->populateYoloModelCombo(select);
             if (window->detectionClassSourceLabel && window->loadedYoloModelPath.isEmpty() && window->loadingYoloModelPath.isEmpty()) {
-                window->setDetectionClasses({}, QString(), window->yoloModels.empty()
-                    ? QString("No YOLO models installed. Download the recommended model or use Browse.")
-                    : QString("Load a model to see the classes it can detect."));
+                const auto* entry = window->yoloModelEntry(window->yoloModelCombo->currentData().toString());
+                if (entry) window->setDetectionClasses(entry->classNames, entry->classSource, "Model not loaded.");
+                else window->setDetectionClasses({}, QString(), "Download a model or use Browse.");
+                window->autoLoadSelectedYoloModel();
             }
         }, Qt::QueuedConnection);
     });
@@ -3998,13 +4169,27 @@ void MainWindow::populateYoloModelCombo(const QString& select) {
         case YoloModelEntry::State::Failed: suffix = "  · failed to load"; break;
         case YoloModelEntry::State::Available: break;
         }
+        if (!entry.classNames.empty()) suffix += QString(" · %1 classes").arg(entry.classNames.size());
         yoloModelCombo->addItem(entry.name + suffix, entry.path);
+        if (entry.state == YoloModelEntry::State::Unsupported || entry.state == YoloModelEntry::State::Missing) {
+            if (auto* items = qobject_cast<QStandardItemModel*>(yoloModelCombo->model())) {
+                items->item(yoloModelCombo->count() - 1)->setEnabled(false);
+            }
+        }
         yoloModelCombo->setItemData(yoloModelCombo->count() - 1, entry.path + "\n" + entry.detail, Qt::ToolTipRole);
         if (!select.isEmpty() && QFileInfo(entry.path).absoluteFilePath().compare(QFileInfo(select).absoluteFilePath(), Qt::CaseInsensitive) == 0) {
             selectIndex = yoloModelCombo->count() - 1;
         }
     }
     if (yoloModels.empty()) yoloModelCombo->addItem("No models found", QString());
+    if (selectIndex < 0) {
+        for (int i = 0; i < static_cast<int>(yoloModels.size()); ++i) {
+            if (yoloModels[i].state == YoloModelEntry::State::Available) {
+                selectIndex = i;
+                break;
+            }
+        }
+    }
     yoloModelCombo->setCurrentIndex(std::max(0, selectIndex));
     updateYoloModelInfo();
 }
@@ -4040,20 +4225,14 @@ void MainWindow::loadSelectedYoloModel() {
     if (!yoloModelCombo) return;
     const QString path = yoloModelCombo->currentData().toString();
     const YoloModelEntry* entry = path.isEmpty() ? nullptr : yoloModelEntry(path);
-    if (!entry || entry->state == YoloModelEntry::State::Missing || entry->state == YoloModelEntry::State::Unsupported) return;
+    if (!entry || (entry->state != YoloModelEntry::State::Available && entry->state != YoloModelEntry::State::Failed)) return;
     beginYoloModelLoad(path);
 }
 
-void MainWindow::autoLoadRememberedYoloModel() {
-    if (yoloAutoLoadAttempted || yoloModelReady || !loadingYoloModelPath.isEmpty()) return;
-    const QString last = QSettings("Z-Creative", "Z").value("Detection/LastModel").toString();
-    if (last.isEmpty()) return;
-    yoloAutoLoadAttempted = true;
-    if (!QFileInfo::exists(last)) {
-        if (yoloModelInfoLabel) yoloModelInfoLabel->setText("The last used model is missing: " + last + ". Choose another model.");
-        return;
-    }
-    beginYoloModelLoad(last);
+void MainWindow::autoLoadSelectedYoloModel() {
+    if (!detectPanelVisible || yoloModelReady || !loadingYoloModelPath.isEmpty() || !yoloModelCombo) return;
+    const auto* entry = yoloModelEntry(yoloModelCombo->currentData().toString());
+    if (entry && entry->state == YoloModelEntry::State::Available) loadSelectedYoloModel();
 }
 
 void MainWindow::setDetectionClasses(const std::vector<std::string>& names, const QString& source, const QString& state) {
@@ -4070,13 +4249,18 @@ void MainWindow::setDetectionClasses(const std::vector<std::string>& names, cons
             item->setCheckState(Qt::Checked);
         }
     }
+    const bool canFilter = state.isEmpty() && !names.empty() && yoloModelReady;
+    detectionClassList->setEnabled(canFilter);
+    detectionClassAll->setEnabled(canFilter);
+    detectionClassNone->setEnabled(canFilter);
     if (detectionClassFilterEdit) {
         detectionClassFilterEdit->clear();
         detectionClassFilterEdit->setEnabled(!names.empty());
     }
     if (detectionClassSourceLabel) {
         if (!state.isEmpty()) {
-            detectionClassSourceLabel->setText(state);
+            detectionClassSourceLabel->setText(names.empty() ? state
+                : QString("%1 classes (preview). %2").arg(names.size()).arg(state));
         } else if (names.empty()) {
             detectionClassSourceLabel->setText("This model's class count could not be determined; detections are labelled by class number.");
         } else if (source.isEmpty()) {
@@ -5397,6 +5581,10 @@ void MainWindow::onParameterChanged(const QString& effectId, const QString& para
 }
 
 void MainWindow::exportVideo() {
+    if (detectionScanInProgress && liveDetectEnabled) {
+        statusBar()->showMessage("Finish or cancel the scan before exporting with live detection.", 5000);
+        return;
+    }
     if (!prepareCodecTransitionsForExport()) return;
     // Exports run the GPU and encoder hard; snapshot unsaved work first.
     runAutosave(QStringLiteral("export"));
@@ -5457,9 +5645,7 @@ void MainWindow::prepareExportFrame(double time) {
     // Live detection is throttled and asynchronous for preview. An export must
     // instead detect every rendered frame and wait for the answer, otherwise the
     // mask lags behind or skips frames.
-    const bool hasPrecomputed = !latestDetectionFrameClipId.isEmpty() &&
-        clipDetectionCaches.contains(latestDetectionFrameClipId.toStdString()) &&
-        !clipDetectionCaches[latestDetectionFrameClipId.toStdString()].samples.empty();
+    const bool hasPrecomputed = displayingScan && detectionSourceClipId == latestDetectionFrameClipId;
     if (detectionWorker && liveDetectEnabled && !hasPrecomputed &&
         latestDetectionFrame && !latestDetectionFrameClipId.isEmpty()) {
         // Adaptive stride: when detection is slower than ~40 ms, run it every Nth

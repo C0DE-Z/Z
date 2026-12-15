@@ -366,6 +366,7 @@ void Project::fromJson(const QJsonObject& root) {
             clip.datamoshProxyPath = clipObj.value("datamoshProxyPath").toString().toStdString();
             clip.sourceStart = clipObj.value("sourceStart").toDouble();
             clip.sourceDuration = clipObj.value("sourceDuration").toDouble();
+            clip.detectionScan = clipObj.value("detectionScan").toObject();
             clip.timelineStart = clipObj.value("timelineStart").toDouble();
             clip.volume = std::clamp(clipObj.value("volume").toDouble(1.0), 0.0, 4.0);
             clip.fadeIn = std::max(0.0, clipObj.value("fadeIn").toDouble(0.0));
@@ -605,6 +606,7 @@ QJsonObject Project::toJson() const {
             clipObj["datamoshProxyPath"] = QString::fromStdString(clip.datamoshProxyPath);
             clipObj["sourceStart"] = clip.sourceStart;
             clipObj["sourceDuration"] = clip.sourceDuration;
+            if (!clip.detectionScan.isEmpty()) clipObj["detectionScan"] = clip.detectionScan;
             clipObj["timelineStart"] = clip.timelineStart;
             if (std::abs(clip.volume - 1.0) > 1e-9) clipObj["volume"] = clip.volume;
             if (clip.fadeIn > 0.0) clipObj["fadeIn"] = clip.fadeIn;

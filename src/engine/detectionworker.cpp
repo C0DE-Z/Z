@@ -214,12 +214,13 @@ bool DetectionWorker::isStoppingOrCancelled(const Job& job) const {
     return m_stopping;
 }
 
-bool DetectionWorker::hasPendingInteractiveWork() const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    // Mask rebuilding can safely wait for a scan sample batch; model changes
-    // and frame requests cannot. This avoids interrupting a scan after every
-    // sample merely because its preview mask was refreshed.
-    return m_stopping || m_pendingModel.has_value() || m_pendingFrame.has_value();
+void DetectionWorker::servicePendingMask() {
+    std::optional<Job> mask;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        mask.swap(m_pendingMask);
+    }
+    if (mask) processMaskBuild(*mask);
 }
 
 void DetectionWorker::applySettings(const DetectionWorkerSettings& settings) {
@@ -297,9 +298,9 @@ void DetectionWorker::processFrameDetection(const Job& job, bool decodeSourceFra
         return;
     }
 
-    if (job.resetTracking || m_scanInterruptedForInteractiveWork) {
+    if (job.resetTracking || m_resetAfterScan) {
         m_detector.reset();
-        m_scanInterruptedForInteractiveWork = false;
+        m_resetAfterScan = false;
     }
     applySettings(job.settings);
     auto detections = m_detector.detectFrame(*frame);
@@ -334,98 +335,76 @@ void DetectionWorker::processMaskBuild(const Job& job) {
 }
 
 void DetectionWorker::processClipScan(const Job& job) {
-    m_scanInterruptedForInteractiveWork = false;
-    DetectionWorkerResult started;
-    started.type = DetectionWorkerResultType::ScanStarted;
-    started.generation = job.generation;
-    started.sourceClipId = job.sourceClipId;
-    started.status = "Opening clip for background detection…";
-    deliver(job, std::move(started));
-
+    // The scan owns tracking until completion. Reset before the next live frame.
+    m_resetAfterScan = true;
+    DetectionWorkerResult result;
+    result.generation = job.generation;
+    result.sourceClipId = job.sourceClipId;
+    const auto finish = [&](bool success, std::string message) {
+        result.type = DetectionWorkerResultType::ScanFinished;
+        result.success = success;
+        result.status = std::move(message);
+        deliver(job, std::move(result));
+    };
+    const auto cancelled = [&] { return isStoppingOrCancelled(job); };
     VideoDecoder decoder;
     if (!decoder.openFile(job.sourcePath, false, false)) {
-        if (isStoppingOrCancelled(job)) return;
-        DetectionWorkerResult failed;
-        failed.type = DetectionWorkerResultType::ScanFinished;
-        failed.generation = job.generation;
-        failed.sourceClipId = job.sourceClipId;
-        failed.success = false;
-        failed.status = "Could not open this clip for background detection.";
-        deliver(job, std::move(failed));
+        finish(false, "Could not open the video for scanning.");
         return;
     }
-
-    if (isStoppingOrCancelled(job)) return;
+    decoder.setSequentialScan(true);
+    if (cancelled()) return;
     m_detector.reset();
     applySettings(job.settings);
-
-    const double firstTime = std::clamp(job.sourceTime, 0.0, decoder.getDuration());
-    const double lastTime = std::clamp(
-        job.sourceTime + job.sourceDuration, firstTime, decoder.getDuration());
-    const int sampleCount = std::max(1, static_cast<int>(std::floor(
-        (lastTime - firstTime) / job.sampleInterval + 0.0001)) + 1);
-
-    bool cancelled = false;
-    bool preemptedForInteractiveWork = false;
-    int completedSamples = 0;
-    for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
-        if (isStoppingOrCancelled(job)) {
-            cancelled = true;
-            break;
-        }
-        if (hasPendingInteractiveWork()) {
-            // A single model inference cannot be forcibly interrupted by
-            // OpenCV, but every clip sample is a cancellation boundary.
-            // Stop here and let current-frame work run next rather than
-            // making playback wait for an entire long scan.
-            cancelled = true;
-            preemptedForInteractiveWork = true;
-            m_scanInterruptedForInteractiveWork = true;
-            break;
-        }
-
-        const double time = std::min(lastTime, firstTime + sampleIndex * job.sampleInterval);
-        DecodedVideoFrame frame;
-        if (decoder.decodeFrameAt(time, frame) && !frame.rgbData.empty()) {
-            auto detections = m_detector.detectFrame(frame);
-            if (isStoppingOrCancelled(job)) {
-                cancelled = true;
-                break;
-            }
-            DetectionWorkerResult sample;
-            sample.type = DetectionWorkerResultType::ScanSample;
-            sample.generation = job.generation;
-            sample.sourceClipId = job.sourceClipId;
-            sample.sourceTime = time;
-            sample.width = frame.width;
-            sample.height = frame.height;
-            sample.progress = static_cast<float>(sampleIndex + 1) / static_cast<float>(sampleCount);
-            sample.sampleIndex = sampleIndex + 1;
-            sample.sampleCount = sampleCount;
-            sample.status = m_detector.status();
-            sample.detections = std::move(detections);
-            deliver(job, std::move(sample));
-        }
-        ++completedSamples;
+    const double first = job.sourceTime;
+    const double end = first + job.sourceDuration;
+    const double interval = job.sampleInterval;
+    const double count = std::ceil(job.sourceDuration / interval - 1e-8);
+    if (!std::isfinite(count) || count < 1 || count > 2147483647 || first >= decoder.getDuration()) {
+        finish(false, "Invalid scan range. Check the clip trim and sampling interval.");
+        return;
     }
-
-    if (isStoppingOrCancelled(job) && !cancelled) return;
-    DetectionWorkerResult finished;
-    finished.type = DetectionWorkerResultType::ScanFinished;
-    finished.generation = job.generation;
-    finished.sourceClipId = job.sourceClipId;
-    finished.progress = sampleCount > 0
-        ? static_cast<float>(completedSamples) / static_cast<float>(sampleCount) : 0.0f;
-    finished.sampleIndex = completedSamples;
-    finished.sampleCount = sampleCount;
-    finished.success = !cancelled;
-    finished.cancelled = cancelled;
-    finished.status = !cancelled
-        ? "Background clip detection complete."
-        : (preemptedForInteractiveWork
-            ? "Background clip detection stopped to prioritize current-frame detection."
-            : "Background clip detection cancelled.");
-    deliver(job, std::move(finished));
+    result.type = DetectionWorkerResultType::ScanStarted;
+    result.sampleCount = static_cast<int>(count);
+    result.status = "Scanning video…";
+    deliver(job, DetectionWorkerResult(result));
+    DecodedVideoFrame frame;
+    double previousPts = -1.0;
+    std::vector<DetectionBox> boxes;
+    for (int i = 0; i < result.sampleCount; ++i) {
+        if (cancelled()) return;
+        servicePendingMask();
+        const double time = first + i * interval; // exclusive clip out-point
+        if (time >= end) break;
+        if (!decoder.decodeFrameAt(time, frame, cancelled) || frame.rgbData.empty()) {
+            if (cancelled()) return;
+            finish(false, "Could not decode sample " + std::to_string(i + 1) + " at " + std::to_string(time) + " s.");
+            return;
+        }
+        // At short intervals several requests may hit the exact same PTS.
+        // Reuse that result without advancing the tracker on a duplicate frame.
+        if (i == 0 || frame.timestamp != previousPts) {
+            boxes = m_detector.detectFrame(frame);
+            previousPts = frame.timestamp;
+            const std::string status = m_detector.status();
+            if (m_detector.yoloReady() && !status.starts_with("YOLO CPU") && !status.starts_with("YOLO OpenCL")) {
+                finish(false, status);
+                return;
+            }
+        }
+        if (cancelled()) return;
+        result.sampleIndex = i + 1;
+        result.progress = static_cast<float>(i + 1) / result.sampleCount;
+        result.sourceTime = time;
+        result.width = frame.width;
+        result.height = frame.height;
+        result.type = DetectionWorkerResultType::ScanSample;
+        DetectionWorkerResult sample = result;
+        sample.detections = boxes;
+        sample.status = m_detector.status();
+        deliver(job, std::move(sample));
+    }
+    if (!cancelled()) finish(true, "Scan complete.");
 }
 
 void DetectionWorker::workerLoop() {
