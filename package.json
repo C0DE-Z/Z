@@ -1,0 +1,20 @@
+{
+  "name": "z-video-editor-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "test": "node --test js/releases.test.js",
+    "build": "vite build --outDir _site",
+    "postbuild": "node -e \"const fs = require('node:fs'); for (const path of ['CNAME', '.nojekyll', 'docs']) fs.cpSync(path, '_site/' + path, { recursive: true }); fs.copyFileSync('node_modules/@fontsource-variable/jetbrains-mono/LICENSE', '_site/JetBrains-Mono-LICENSE.txt')\"",
+    "preview": "vite preview --outDir _site"
+  },
+  "dependencies": {
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "vite": "8.4.3"
+  }
+}

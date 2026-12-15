@@ -11,6 +11,8 @@ bin/
 *.lib
 build-*/
 dist/
+node_modules/
+_site/
 
 # CMake
 CMakeCache.txt
