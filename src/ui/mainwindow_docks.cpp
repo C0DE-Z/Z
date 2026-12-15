@@ -18,6 +18,11 @@
 #include <QGridLayout>
 #include <QSignalBlocker>
 #include <QStatusBar>
+#include <QApplication>
+#include <QFileDialog>
+#include <QSettings>
+#include <QTimer>
+#include <functional>
 
 void MainWindow::createDocks() {
     setDockNestingEnabled(true);
@@ -71,6 +76,8 @@ void MainWindow::createDocks() {
     connect(trackControl, &TrackControl::deleteClipRequested, this, [this]() { deleteSelectedClip(); });
     connect(trackControl, &TrackControl::hideToggleRequested, this, [this]() { toggleSelectedTrackHidden(); });
     connect(trackControl, &TrackControl::lockToggleRequested, this, [this]() { toggleSelectedTrackLocked(); });
+    connect(trackControl, &TrackControl::muteToggleRequested, this, [this]() { toggleSelectedTrackMuted(); });
+    connect(trackControl, &TrackControl::volumeRequested, this, [this]() { setSelectedTrackVolume(); });
     connect(trackControl, &TrackControl::renameRequested, this, [this]() { renameSelectedTrack(); });
     connect(trackControl, &TrackControl::duplicateRequested, this, [this]() { duplicateSelectedTrack(); });
     projectLayout->addWidget(trackControl, 1);
@@ -393,19 +400,110 @@ void MainWindow::createDocks() {
         detectLayout->addLayout(row);
     };
 
+
     QHBoxLayout* modelLayout = new QHBoxLayout();
-    yoloModelPathEdit = new QLineEdit(detectTab);
-    yoloModelPathEdit->setPlaceholderText("YOLO .onnx model (optional)");
-    modelLayout->addWidget(yoloModelPathEdit, 1);
-    QPushButton* modelButton = new QPushButton("Load YOLO", detectTab);
-    connect(modelButton, &QPushButton::clicked, this, &MainWindow::chooseYoloModel);
-    modelLayout->addWidget(modelButton);
+    yoloModelCombo = new QComboBox(detectTab);
+    yoloModelCombo->setToolTip("YOLO ONNX models found in Z's model folders and folders you added.");
+    yoloModelCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    yoloModelCombo->setMinimumContentsLength(16);
+    modelLayout->addWidget(yoloModelCombo, 1);
+    yoloLoadModelButton = new QPushButton("Load", detectTab);
+    yoloLoadModelButton->setToolTip("Load the selected model on the background detection worker");
+    connect(yoloLoadModelButton, &QPushButton::clicked, this, &MainWindow::loadSelectedYoloModel);
+    modelLayout->addWidget(yoloLoadModelButton);
     detectLayout->addLayout(modelLayout);
+    yoloModelCombo->setObjectName("yoloModelCombo");
+    connect(yoloModelCombo, &QComboBox::currentIndexChanged, this, [this] {
+        updateYoloModelInfo();
+        loadSelectedYoloModel();
+    });
+
+    QHBoxLayout* modelActions = new QHBoxLayout();
+    QPushButton* browseModelButton = new QPushButton("Browse...", detectTab);
+    browseModelButton->setToolTip("Load an ONNX model from anywhere; Z remembers it");
+    connect(browseModelButton, &QPushButton::clicked, this, &MainWindow::chooseYoloModel);
+    QPushButton* addModelFolderButton = new QPushButton("Add Folder...", detectTab);
+    addModelFolderButton->setToolTip("Also look for .onnx models in a folder of your choice");
+    connect(addModelFolderButton, &QPushButton::clicked, this, [this] {
+        const QString folder = QFileDialog::getExistingDirectory(this, "Add YOLO model folder");
+        if (folder.isEmpty()) return;
+        QSettings settings;
+        QStringList folders = settings.value("Detection/ModelFolders").toStringList();
+        if (!folders.contains(folder)) folders << folder;
+        settings.setValue("Detection/ModelFolders", folders);
+        refreshYoloModels();
+    });
+    QPushButton* rescanModelsButton = new QPushButton("Rescan", detectTab);
+    rescanModelsButton->setToolTip("Look for newly installed or removed models");
+    connect(rescanModelsButton, &QPushButton::clicked, this, &MainWindow::refreshYoloModels);
+    modelActions->addWidget(browseModelButton);
+    modelActions->addWidget(addModelFolderButton);
+    modelActions->addWidget(rescanModelsButton);
+    detectLayout->addLayout(modelActions);
+
+    yoloModelInfoLabel = new QLabel("Looking for installed models...", detectTab);
+    yoloModelInfoLabel->setWordWrap(true);
+    yoloModelInfoLabel->setStyleSheet("color: #918B92; font-size: 10px;");
+    detectLayout->addWidget(yoloModelInfoLabel);
 
     QPushButton* downloadModelButton = new QPushButton("Download Recommended YOLO26x-seg Model (240 MB)", detectTab);
     downloadModelButton->setToolTip("Downloads the YOLO26x instance-segmentation COCO ONNX model (community ONNX export, 640 px), which outlines objects instead of boxing them. Loading and inference stay on the background detection worker.");
     connect(downloadModelButton, &QPushButton::clicked, this, &MainWindow::downloadRecommendedYoloModel);
     detectLayout->addWidget(downloadModelButton);
+    addSection("CLASS FILTER");
+    detectionClassSourceLabel = new QLabel("Load a model to see the classes it can detect.", detectTab);
+    detectionClassSourceLabel->setWordWrap(true);
+    detectionClassSourceLabel->setStyleSheet("color: #C3BEC3; font-size: 10px;");
+    detectLayout->addWidget(detectionClassSourceLabel);
+    QLabel* classHint = new QLabel("Uncheck a class to hide it from results and masks. Search only narrows the list.", detectTab);
+    classHint->setWordWrap(true);
+    classHint->setStyleSheet("color: #918B92; font-size: 10px;");
+    detectLayout->addWidget(classHint);
+    detectionClassFilterEdit = new QLineEdit(detectTab);
+    detectionClassFilterEdit->setObjectName("detectionClassFilterEdit");
+    detectionClassFilterEdit->setPlaceholderText("Search classes…");
+    detectLayout->addWidget(detectionClassFilterEdit);
+    detectionClassList = new QListWidget(detectTab);
+    detectionClassList->setObjectName("detectionClassList");
+    detectionClassList->setMinimumHeight(150);
+    detectionClassList->setMaximumHeight(200);
+    detectionClassList->setUniformItemSizes(true);
+    detectionClassList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 2px 4px; }");
+    connect(detectionClassFilterEdit, &QLineEdit::textChanged, this, [this](const QString& filter) {
+        if (!detectionClassList) return;
+        for (int row = 0; row < detectionClassList->count(); ++row) {
+            auto* item = detectionClassList->item(row);
+            item->setHidden(!item->text().contains(filter, Qt::CaseInsensitive));
+        }
+    });
+    connect(detectionClassList, &QListWidget::itemChanged, this, [this](QListWidgetItem*) {
+        updateClassFilterFromUi();
+    });
+    detectLayout->addWidget(detectionClassList);
+    auto* classButtons = new QHBoxLayout();
+    auto* allClassesButton = new QPushButton("Select All", detectTab);
+    auto* noClassesButton = new QPushButton("Select None", detectTab);
+    classButtons->addWidget(allClassesButton);
+    classButtons->addWidget(noClassesButton);
+    connect(allClassesButton, &QPushButton::clicked, this, [this] {
+        if (!detectionClassList) return;
+        const QSignalBlocker blocker(detectionClassList);
+        for (int row = 0; row < detectionClassList->count(); ++row) {
+            detectionClassList->item(row)->setCheckState(Qt::Checked);
+        }
+        updateClassFilterFromUi();
+    });
+    connect(noClassesButton, &QPushButton::clicked, this, [this] {
+        if (!detectionClassList) return;
+        const QSignalBlocker blocker(detectionClassList);
+        for (int row = 0; row < detectionClassList->count(); ++row) {
+            detectionClassList->item(row)->setCheckState(Qt::Unchecked);
+        }
+        updateClassFilterFromUi();
+    });
+    detectionClassAll = allClassesButton;
+    detectionClassNone = noClassesButton;
+    detectLayout->addLayout(classButtons);
 
     addSection("INFERENCE");
     openClCheck = new QCheckBox("Prefer OpenCL acceleration", detectTab);
@@ -450,69 +548,31 @@ void MainWindow::createDocks() {
     connect(runDetectBtn, &QPushButton::clicked, this, &MainWindow::runDetectionOnCurrentFrame);
     detectLayout->addWidget(runDetectBtn);
 
-    addSection("COCO CLASS FILTER");
-    QLabel* classHint = new QLabel("Search and uncheck any classes you do not want. This re-filters completed results immediately; it does not rerun the model.", detectTab);
-    classHint->setWordWrap(true);
-    classHint->setStyleSheet("color: #918B92; font-size: 10px;");
-    detectLayout->addWidget(classHint);
-    detectionClassFilterEdit = new QLineEdit(detectTab);
-    detectionClassFilterEdit->setPlaceholderText("Filter classes…");
-    detectLayout->addWidget(detectionClassFilterEdit);
-    detectionClassList = new QListWidget(detectTab);
-    detectionClassList->setMaximumHeight(200);
-    detectionClassList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 2px 4px; }");
-    for (const auto& className : Detector::cocoClassLabels()) {
-        auto* item = new QListWidgetItem(QString::fromStdString(className), detectionClassList);
-        item->setData(Qt::UserRole, QString::fromStdString(className));
-        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        item->setCheckState(Qt::Checked);
-    }
-    connect(detectionClassFilterEdit, &QLineEdit::textChanged, this, [this](const QString& filter) {
-        if (!detectionClassList) return;
-        for (int row = 0; row < detectionClassList->count(); ++row) {
-            auto* item = detectionClassList->item(row);
-            item->setHidden(!item->text().contains(filter, Qt::CaseInsensitive));
-        }
-    });
-    connect(detectionClassList, &QListWidget::itemChanged, this, [this](QListWidgetItem*) {
-        updateClassFilterFromUi();
-    });
-    detectLayout->addWidget(detectionClassList);
-    auto* classButtons = new QHBoxLayout();
-    auto* allClassesButton = new QPushButton("Select All", detectTab);
-    auto* noClassesButton = new QPushButton("Select None", detectTab);
-    classButtons->addWidget(allClassesButton);
-    classButtons->addWidget(noClassesButton);
-    connect(allClassesButton, &QPushButton::clicked, this, [this] {
-        if (!detectionClassList) return;
-        const QSignalBlocker blocker(detectionClassList);
-        for (int row = 0; row < detectionClassList->count(); ++row) {
-            detectionClassList->item(row)->setCheckState(Qt::Checked);
-        }
-        updateClassFilterFromUi();
-    });
-    connect(noClassesButton, &QPushButton::clicked, this, [this] {
-        if (!detectionClassList) return;
-        const QSignalBlocker blocker(detectionClassList);
-        for (int row = 0; row < detectionClassList->count(); ++row) {
-            detectionClassList->item(row)->setCheckState(Qt::Unchecked);
-        }
-        updateClassFilterFromUi();
-    });
-    detectLayout->addLayout(classButtons);
-
     detectLayout = reviewLayout;
     addSection("CLIP SCAN");
     QLabel* scanHint = new QLabel("Pre-detect a clip on the background worker, then uncheck a stable track below to remove it from the preview and effect mask.", detectTab);
     scanHint->setWordWrap(true);
     scanHint->setStyleSheet("color: #918B92; font-size: 10px;");
     detectLayout->addWidget(scanHint);
-    detectionScanIntervalSlider = addSlider("Scan sample interval", 1, 10000, 1000, " ms");
+    detectionScanIntervalSlider = addSlider("Scan sample interval", 10, 10000, 1000, " ms");
     detectEntireClipButton = new QPushButton("Detect Entire Active Clip", detectTab);
     detectEntireClipButton->setStyleSheet("QPushButton { background: #32101F; color: #FFB8D2; border: 1px solid #80324F; padding: 6px; font-weight: bold; border-radius: 3px; } QPushButton:hover { background: #5C1E38; border-color: #FF4F91; }");
     connect(detectEntireClipButton, &QPushButton::clicked, this, &MainWindow::detectEntireActiveClip);
+    detectEntireClipButton->setObjectName("scanEntireClip");
     detectLayout->addWidget(detectEntireClipButton);
+    scanProgress = new QProgressBar(detectTab);
+    scanProgress->setObjectName("scanProgress");
+    scanProgress->setRange(0, 1);
+    scanProgress->setValue(0);
+    scanProgress->setFormat("%p%  ·  %v / %m samples");
+    detectLayout->addWidget(scanProgress);
+    scanStatus = new QLabel("Completed scans and track names are included when you save the project.", detectTab);
+    scanStatus->setTextFormat(Qt::PlainText);
+    scanStatus->setObjectName("scanStatus");
+    scanStatus->setWordWrap(true);
+    detectLayout->addWidget(scanStatus);
     cancelDetectionScanButton = new QPushButton("Cancel Whole-Clip Detection", detectTab);
+    cancelDetectionScanButton->setObjectName("cancelScan");
     cancelDetectionScanButton->setEnabled(false);
     connect(cancelDetectionScanButton, &QPushButton::clicked, this, &MainWindow::cancelDetectionScan);
     detectLayout->addWidget(cancelDetectionScanButton);
@@ -680,7 +740,10 @@ void MainWindow::createDocks() {
     detectLayout = reviewLayout;
     addSection("CURRENT OBJECTS");
     detectionList = new QListWidget(detectTab);
+    detectionList->setObjectName("scanObjects");
     detectionList->setMinimumHeight(150);
+    detectionList->setToolTip("Double-click an object in a completed scan to edit its name tag.");
+    connect(detectionList, &QListWidget::itemDoubleClicked, this, [this] { renameDetectionTrack(); });
     detectionList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; }");
     connect(detectionList, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
         if (!item || detectionSourceClipId.isEmpty()) return;
@@ -693,9 +756,17 @@ void MainWindow::createDocks() {
         } else {
             rejected.insert(trackId);
         }
+        saveTrackVisibility();
         applyCurrentDetectionFilters();
     });
     detectLayout->addWidget(detectionList, 1);
+    auto* renameButton = new QPushButton("Rename Track…", detectTab);
+    renameButton->setObjectName("renameDetection");
+    connect(renameButton, &QPushButton::clicked, this, &MainWindow::renameDetectionTrack);
+    detectLayout->addWidget(renameButton);
+    auto* saveScan = new QPushButton("Save Project with Scans", detectTab);
+    connect(saveScan, &QPushButton::clicked, this, &MainWindow::saveProject);
+    detectLayout->addWidget(saveScan);
 
     auto* reviewButtons = new QHBoxLayout();
     auto* keepAllButton = new QPushButton("Keep All", detectTab);
@@ -705,6 +776,7 @@ void MainWindow::createDocks() {
     connect(keepAllButton, &QPushButton::clicked, this, [this] {
         if (detectionSourceClipId.isEmpty()) return;
         rejectedDetectionTracks[detectionSourceClipId.toStdString()].clear();
+        saveTrackVisibility();
         applyCurrentDetectionFilters();
     });
     connect(rejectAllButton, &QPushButton::clicked, this, [this] {
@@ -713,19 +785,28 @@ void MainWindow::createDocks() {
         for (const auto& box : rawCurrentDetections) {
             if (box.trackId > 0) rejected.insert(box.trackId);
         }
+        saveTrackVisibility();
         applyCurrentDetectionFilters();
     });
     detectLayout->addLayout(reviewButtons);
 
-    QPushButton* clearDetectBtn = new QPushButton("Clear Detections", detectTab);
-    connect(clearDetectBtn, &QPushButton::clicked, this, &MainWindow::clearDetections);
+    QPushButton* clearDetectBtn = new QPushButton("Clear Clip Scan", detectTab);
+    connect(clearDetectBtn, &QPushButton::clicked, this, &MainWindow::clearSelectedScan);
     detectLayout->addWidget(clearDetectBtn);
 
     modelPageLayout->addStretch();
     reviewLayout->addStretch();
     overlayLayout->addStretch();
     effectMaskLayout->addStretch();
-    leftPanels << makePanel("Detect", "panelDetect", detectTab, Qt::LeftDockWidgetArea);
+    auto* detectDock = makePanel("Detect", "panelDetect", detectTab, Qt::LeftDockWidgetArea);
+    leftPanels << detectDock;
+    // A tabified dock can be shown but behind another tab. Only load weights
+    // once Detect is actually raised, regardless of when discovery finishes.
+    connect(detectDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+        detectPanelVisible = visible;
+        if (visible) autoLoadSelectedYoloModel();
+    });
+    QTimer::singleShot(0, this, &MainWindow::refreshYoloModels);
     applyDetectionOverlayOptions();
     refreshCustomMaskList();
     refreshDetectionMaskTargets();
@@ -960,96 +1041,94 @@ void MainWindow::createDocks() {
             syncEffectStackToRenderer();
         }
     });
-    // A click that only selects a clip must not create an undo step, so the
-    // snapshot is taken on the first real move.
-    connect(timelinePanel, &Timeline::clipMoveStarted, this, [this]() {
-        clipMoveUndoPending = true;
-    });
-    connect(timelinePanel, &Timeline::clipMoveFinished, this, [this]() {
-        clipMoveUndoPending = false;
-        auto& tracks = Project::instance().getTracks();
-        for (auto& track : tracks) {
-            sortTrackClips(track);
-        }
-        refreshTrackList();
-        timelinePanel->update();
-    });
-    connect(timelinePanel, &Timeline::clipMoveRequested, this, [this](int trackIndex, int clipIndex, double newTimelineStart) {
-        auto& tracks = Project::instance().getTracks();
-        if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size())) return;
-        auto& track = tracks[trackIndex];
-        if (clipIndex < 0 || clipIndex >= static_cast<int>(track.clips.size())) return;
-        if (rejectIfTrackLocked(trackIndex)) return;
-        if (std::abs(track.clips[clipIndex].timelineStart - std::max(0.0, newTimelineStart)) < 1e-9) return;
-        if (clipMoveUndoPending) {
-            AppState::instance().pushUndoState();
-            clipMoveUndoPending = false;
-        }
 
-        auto& clip = track.clips[clipIndex];
-        clip.timelineStart = std::max(0.0, newTimelineStart);
-        activeAudioClipId.clear();
+    connect(timelinePanel, &Timeline::selectionMoveStarted, this, [this]() {
+        dragBaseTracks = Project::instance().getTracks();
+        dragSelection = timelinePanel->selectedClips();
+        selectionDragActive = true;
+        selectionDragUndoPending = true;
+    });
+    connect(timelinePanel, &Timeline::selectionMoveRequested, this, [this](double deltaTime, int trackSteps) {
+        if (!selectionDragActive) return;
+        auto& tracks = Project::instance().getTracks();
+        std::vector<TimelineTrack> moved = dragBaseTracks;
+        bool changed = std::abs(deltaTime) > 1e-9 || trackSteps != 0;
+        if (changed) {
+            const auto result = TimelineEdit::moveClips(moved, dragSelection, deltaTime, trackSteps);
+            if (!result.ok) {
+                statusBar()->showMessage(QString::fromStdString(result.error), 1500);
+                moved = dragBaseTracks;
+            }
+        }
+        if (selectionDragUndoPending && changed) {
+            // The project still holds the pre-drag state here.
+            AppState::instance().pushUndoState();
+            selectionDragUndoPending = false;
+        }
+        const bool trackCountChanged = moved.size() != tracks.size();
+        tracks = std::move(moved);
+        if (trackCountChanged) refreshTrackList();
         timelinePanel->setDuration(std::max(10.0, Project::instance().getDuration() + 5.0));
         timelinePanel->update();
         onTimelineScrubbed(currentPlayhead);
     });
-    connect(timelinePanel, &Timeline::clipTrackChangeRequested, this, [this](int fromTrack, int fromClip, int toTrack, double newTimelineStart) {
-        auto& tracks = Project::instance().getTracks();
-        if (fromTrack < 0 || fromTrack >= static_cast<int>(tracks.size())) return;
-        if (toTrack < 0 || toTrack > static_cast<int>(tracks.size())) return;
-        if (rejectIfTrackLocked(fromTrack) || rejectIfTrackLocked(toTrack)) return;
-        if (clipMoveUndoPending) {
+    connect(timelinePanel, &Timeline::selectionMoveFinished, this, [this]() {
+        selectionDragActive = false;
+        selectionDragUndoPending = false;
+        dragBaseTracks.clear();
+        dragSelection.clear();
+        afterTimelineEdit();
+    });
+    // Edge trims: the clip and its linked partners by one shared delta,
+    // applied to the pre-trim state, limited by the media length.
+    connect(timelinePanel, &Timeline::trimStarted, this, [this](const QString& clipId, bool leftEdge) {
+        dragBaseTracks = Project::instance().getTracks();
+        const bool alone = QApplication::keyboardModifiers() & Qt::AltModifier;
+        dragSelection = alone ? std::set<std::string>{clipId.toStdString()}
+                              : TimelineEdit::expandLinked(dragBaseTracks, {clipId.toStdString()});
+        trimLeftEdge = leftEdge;
+        selectionDragActive = true;
+        selectionDragUndoPending = true;
+    });
+    connect(timelinePanel, &Timeline::trimRequested, this, [this](double delta) {
+        if (!selectionDragActive) return;
+        std::vector<TimelineTrack> trimmed = dragBaseTracks;
+        const auto result = TimelineEdit::trimClips(trimmed, dragSelection,
+            trimLeftEdge ? TimelineEdit::TrimEdge::Left : TimelineEdit::TrimEdge::Right, delta,
+            [](const ProjectClip& clip) { return VideoEngine::instance().getDuration(clip.mediaId.empty() ? clip.id : clip.mediaId); });
+        if (!result.ok) {
+            statusBar()->showMessage(QString::fromStdString(result.error), 1500);
+            return;
+        }
+        if (selectionDragUndoPending && std::abs(result.appliedDelta) > 1e-9) {
             AppState::instance().pushUndoState();
-            clipMoveUndoPending = false;
+            selectionDragUndoPending = false;
         }
-
-        if (toTrack == static_cast<int>(tracks.size())) {
-            TimelineTrack newT;
-            newT.id = tracks.size() + 1;
-            newT.type = tracks[fromTrack].type;
-            newT.name = newT.type == TimelineTrackType::Audio ? "Audio " + std::to_string(newT.id) : "Video " + std::to_string(newT.id);
-            tracks.push_back(newT);
-        }
-        auto& srcTrack = tracks[fromTrack];
-        if (fromClip < 0 || fromClip >= static_cast<int>(srcTrack.clips.size())) return;
-        if (tracks[toTrack].type != srcTrack.type) return;
-        auto clipCopy = srcTrack.clips[fromClip];
-        clipCopy.timelineStart = std::max(0.0, newTimelineStart);
-        srcTrack.clips.erase(srcTrack.clips.begin() + fromClip);
-        auto& dstTrack = tracks[toTrack];
-        dstTrack.clips.push_back(clipCopy);
-        activeAudioClipId.clear();
-        sortTrackClips(srcTrack);
-        sortTrackClips(dstTrack);
-        int newClipIndex = -1;
-        for (int i = 0; i < static_cast<int>(dstTrack.clips.size()); ++i) {
-            if (dstTrack.clips[i].id == clipCopy.id) {
-                newClipIndex = i;
-                break;
-            }
-        }
-        if (newClipIndex != -1) timelinePanel->updateDragIndices(toTrack, newClipIndex);
+        Project::instance().getTracks() = std::move(trimmed);
         timelinePanel->setDuration(std::max(10.0, Project::instance().getDuration() + 5.0));
-        refreshTrackList();
         timelinePanel->update();
         onTimelineScrubbed(currentPlayhead);
     });
-
-    connect(timelinePanel, &Timeline::deleteClipRequested, this, [this](int trackIndex, int clipIndex) {
-        if (rejectIfTrackLocked(trackIndex)) return;
-        AppState::instance().pushUndoState();
-        auto& tracks = Project::instance().getTracks();
-        if (trackIndex >= 0 && trackIndex < static_cast<int>(tracks.size())) {
-            if (clipIndex >= 0 && clipIndex < static_cast<int>(tracks[trackIndex].clips.size())) {
-                const std::string removedId = tracks[trackIndex].clips[clipIndex].id;
-                tracks[trackIndex].clips.erase(tracks[trackIndex].clips.begin() + clipIndex);
-                if (selectedClipId == QString::fromStdString(removedId)) {
-                    selectedClipId.clear();
-                }
-                refreshTrackList();
-                timelinePanel->update();
-            }
+    connect(timelinePanel, &Timeline::trimFinished, this, [this]() {
+        selectionDragActive = false;
+        selectionDragUndoPending = false;
+        dragBaseTracks.clear();
+        dragSelection.clear();
+        afterTimelineEdit();
+    });
+    connect(timelinePanel, &Timeline::selectionChanged, this, [this]() {
+        const auto& selection = timelinePanel->selectedClips();
+        if (selection.empty()) {
+            selectedClipId.clear();
+        } else if (selection.size() > 1) {
+            statusBar()->showMessage(QString("%1 clips selected").arg(selection.size()), 1500);
         }
+    });
+    connect(timelinePanel, &Timeline::transitionEditRequested, this, [this](int trackIndex, int transIndex) {
+        editTransition(trackIndex, transIndex);
+    });
+    connect(timelinePanel, &Timeline::editCommandRequested, this, [this](const QString& command) {
+        runEditCommand(command);
     });
 
     connect(timelinePanel, &Timeline::renameClipRequested, this, [this](int trackIndex, int clipIndex) {

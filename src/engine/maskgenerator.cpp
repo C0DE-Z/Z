@@ -6,7 +6,7 @@
 #include <cmath>
 #include <algorithm>
 #include <latch>
-#include <QThreadPool>
+#include "core/parallel.h"
 #include <cstdlib>
 #ifdef Z_HAS_OPENCV_DNN
 #include <opencv2/core.hpp>
@@ -408,30 +408,13 @@ std::vector<MaskPoint> MaskGenerator::traceObjectOutline(
 }
 
 namespace {
-// Runs body(begin, end) over [0, count) on up to 8 pooled threads. Uses Qt's
-// global pool so workers are reused; creating threads per call cost more than
-// the blur itself on Windows. Small jobs stay on the calling thread.
+// Row/column split for the feather passes (see core/parallel.h).
 template <typename Body>
 void parallelRanges(int count, size_t workPerItem, const Body& body) {
-    const size_t totalWork = static_cast<size_t>(count) * workPerItem;
-    QThreadPool* pool = QThreadPool::globalInstance();
-    const int threads = totalWork < 150000 ? 1 : std::min({pool->maxThreadCount() + 1, 8, count});
-    if (threads <= 1) {
-        body(0, count);
-        return;
-    }
-    const int chunk = (count + threads - 1) / threads;
-    std::latch done(threads - 1);
-    for (int t = 1; t < threads; ++t) {
-        const int begin = std::min(count, t * chunk);
-        const int end = std::min(count, begin + chunk);
-        pool->start([&body, &done, begin, end] {
-            if (begin < end) body(begin, end);
-            done.count_down();
+    Parallel::forRanges(static_cast<size_t>(std::max(count, 0)), workPerItem,
+        [&body](size_t begin, size_t end) {
+            body(static_cast<int>(begin), static_cast<int>(end));
         });
-    }
-    body(0, std::min(count, chunk));
-    done.wait();
 }
 } // namespace
 

@@ -1,4 +1,5 @@
 #include "effectsbrowser.h"
+#include "engine/builtineffects.h"
 #include "engine/pluginmanager.h"
 #include <QHBoxLayout>
 #include <QPushButton>
@@ -6,6 +7,7 @@
 #include <functional>
 #include <QDir>
 #include <algorithm>
+#include <vector>
 
 EffectsBrowser::EffectsBrowser(QWidget* parent) : QWidget(parent) {
     this->setObjectName("effectsContainer");
@@ -46,25 +48,20 @@ EffectsBrowser::EffectsBrowser(QWidget* parent) : QWidget(parent) {
 void EffectsBrowser::populateEffects() {
     effectsTree->clear();
 
-    QTreeWidgetItem* builtinFolder = new QTreeWidgetItem(effectsTree);
-    builtinFolder->setText(0, "Core & Glitch Engines");
-    builtinFolder->setIcon(0, QIcon());
-
+    // Built-in (decoder) effects and shader plugins share one category tree,
+    // so related effects sit together whatever they are implemented with.
     QTreeWidgetItem* effectsFolder = new QTreeWidgetItem(effectsTree);
-    effectsFolder->setText(0, "Shader Plugins");
+    effectsFolder->setText(0, "Effects");
 
     QTreeWidgetItem* transitionsFolder = new QTreeWidgetItem(effectsTree);
     transitionsFolder->setText(0, "Transitions");
 
-    auto addItem = [](QTreeWidgetItem* parent, const QString& label, const QString& id, const QString& tooltip = "") {
+    auto addItem = [](QTreeWidgetItem* parent, const QString& label, const QString& id, const QString& description) {
         auto* item = new QTreeWidgetItem(parent);
         item->setText(0, label);
         item->setData(0, Qt::UserRole, id);
-        if (!tooltip.isEmpty()) {
-            item->setToolTip(0, tooltip);
-        } else {
-            item->setToolTip(0, QString("Double-click or drag onto timeline to apply %1").arg(label));
-        }
+        const QString hint = QString("Double-click or drag onto the timeline to apply %1").arg(label);
+        item->setToolTip(0, description.isEmpty() ? hint : description + "\n\n" + hint);
     };
 
     auto getOrCreateFolder = [](QTreeWidgetItem* root, const QString& categoryPath) -> QTreeWidgetItem* {
@@ -89,39 +86,58 @@ void EffectsBrowser::populateEffects() {
         return current;
     };
 
-    addItem(builtinFolder, "Datamoshing", "datamosh", "Real H.264 packet datamosh: remove I-frames and repeat or drop P-frame packets");
-    addItem(builtinFolder, "Optical Smear", "optical_smear", "Temporal chromatic smearing based on optical velocity vectors");
-    addItem(builtinFolder, "Legacy CPU XOR", "cpu_xor", "Bitwise XOR video blender with vintage binary artifacts");
-    addItem(builtinFolder, "Legacy CPU OR", "cpu_or", "Bitwise OR video channel combiner");
-    addItem(builtinFolder, "Legacy CPU AND", "cpu_and", "Bitwise AND channel masking effect");
-    addItem(builtinFolder, "Legacy CPU XNOR", "cpu_xnor", "Bitwise inverted XOR texture processor");
-    addItem(builtinFolder, "Legacy CPU NAND", "cpu_nand", "Bitwise inverted AND synthesizer");
-
-    const auto& plugins = PluginManager::instance().getPlugins();
-    std::vector<const ShaderPlugin*> transitionPlugins;
-    for (const auto& plugin : plugins) {
+    struct Entry {
+        QString category;
+        QString name;
+        QString id;
+        QString description;
+    };
+    std::vector<Entry> effects;
+    std::vector<Entry> transitions;
+    for (const auto& builtin : BuiltinEffects::all()) {
+        effects.push_back({builtin.category, builtin.name, builtin.id, builtin.description});
+    }
+    for (const auto& plugin : PluginManager::instance().getPlugins()) {
         // Object masks are renderer-owned editor functionality, not stack effects.
         if (plugin.id == "object_mask") {
             continue;
         }
-        QString cat = QString::fromStdString(plugin.category);
-        if (cat.startsWith("Transitions", Qt::CaseInsensitive)) {
-            transitionPlugins.push_back(&plugin);
+        // A shader file using a built-in id (for example left over from an
+        // older release) would only list the built-in effect a second time.
+        if (BuiltinEffects::isDecoderEffect(plugin.id)) {
             continue;
         }
-        QTreeWidgetItem* parentFolder = getOrCreateFolder(effectsFolder, cat);
-        addItem(parentFolder, QString::fromStdString(plugin.name), QString::fromStdString(plugin.id));
+        const QString description = plugin.description == "No description"
+            ? QString() : QString::fromStdString(plugin.description);
+        Entry entry{QString::fromStdString(plugin.category), QString::fromStdString(plugin.name),
+                    QString::fromStdString(plugin.id), description};
+        if (entry.category.startsWith("Transitions", Qt::CaseInsensitive)) {
+            transitions.push_back(entry);
+        } else {
+            effects.push_back(entry);
+        }
     }
 
-    std::sort(transitionPlugins.begin(), transitionPlugins.end(), [](const ShaderPlugin* a, const ShaderPlugin* b) {
-        return QString::fromStdString(a->name).toLower() < QString::fromStdString(b->name).toLower();
-    });
+    // Categories alphabetically (uncategorised last), effects alphabetically
+    // inside each, so variants such as "XOR (Legacy CPU)" and
+    // "XOR (Modern GPU)" end up next to each other.
+    auto byCategoryThenName = [](const Entry& a, const Entry& b) {
+        if (a.category.isEmpty() != b.category.isEmpty()) return b.category.isEmpty();
+        const int byCategory = QString::compare(a.category, b.category, Qt::CaseInsensitive);
+        if (byCategory != 0) return byCategory < 0;
+        return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
+    };
+    std::sort(effects.begin(), effects.end(), byCategoryThenName);
+    std::sort(transitions.begin(), transitions.end(), byCategoryThenName);
 
-    for (const auto* plugin : transitionPlugins) {
-        addItem(transitionsFolder, QString::fromStdString(plugin->name), QString::fromStdString(plugin->id));
+    for (const auto& entry : effects) {
+        addItem(getOrCreateFolder(effectsFolder, entry.category), entry.name, entry.id, entry.description);
+    }
+    // "Transitions/Glitch" -> Transitions > Glitch.
+    for (const auto& entry : transitions) {
+        addItem(getOrCreateFolder(transitionsFolder, entry.category.section('/', 1)), entry.name, entry.id, entry.description);
     }
 
-    effectsTree->expandItem(builtinFolder);
     effectsTree->expandItem(effectsFolder);
     effectsTree->expandItem(transitionsFolder);
 }
