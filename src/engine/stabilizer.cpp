@@ -9,6 +9,10 @@
 #ifdef Z_HAS_OPENCV_DNN
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#if __has_include(<opencv2/features.hpp>)
+// OpenCV 5 moved goodFeaturesToTrack out of imgproc into the features module.
+#include <opencv2/features.hpp>
+#endif
 #endif
 
 namespace Stabilizer {

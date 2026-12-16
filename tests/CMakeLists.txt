@@ -253,7 +253,7 @@ function(z_add_editor_executable target_name)
     target_link_libraries(${target_name} PRIVATE
         Qt6::Core Qt6::Widgets Qt6::Gui Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets OpenGL::GL
         PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE
-        PkgConfig::PORTAUDIO SQLite::SQLite3)
+        PkgConfig::PORTAUDIO ${Z_SQLITE_TARGET})
     if(OpenCV_FOUND)
         target_include_directories(${target_name} PRIVATE ${OpenCV_INCLUDE_DIRS})
         target_link_libraries(${target_name} PRIVATE ${OpenCV_LIBS})
