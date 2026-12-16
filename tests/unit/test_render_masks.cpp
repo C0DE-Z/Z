@@ -297,16 +297,16 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // 1. Effect-limited mask: rotated, expanded rectangle on one effect.
+    // 1. Effect-limited mask: rotated, expanded rectangle the effect references.
     AppliedEffect invert;
     invert.instanceId = "fx-invert";
     invert.pluginId = "test_invert";
+    invert.maskRefs = {{"rect", false}};
     widget.setActiveEffects({invert});
     ClipMask rect = MaskGenerator::createRectangleMask("rect");
     rect.feather = 0.0;
     rect.rotation = 30.0;
     rect.expansion = 40.0;
-    rect.targetEffectIds = {"fx-invert"};
     widget.setClipMasks({rect}, 0.0);
 
     widget.updateFrame(greyFrame());
@@ -338,8 +338,10 @@ int main(int argc, char** argv) {
     std::printf("preview vs export mismatch %.3f\n", previewMismatch);
     assert(previewMismatch < 0.02);
 
-    // 2. A mask on another effect leaves this effect unrestricted.
-    rect.targetEffectIds = {"some-other-effect"};
+    // 2. A mask the effect does not reference leaves it unrestricted.
+    AppliedEffect unmasked = invert;
+    unmasked.maskRefs.clear();
+    widget.setActiveEffects({unmasked});
     widget.setClipMasks({rect}, 0.0);
     widget.updateFrame(greyFrame());
     assert(fraction(sampleGrid(render(widget, 320, 180), 320, 180, inverted)) > 0.99);
@@ -370,11 +372,13 @@ int main(int argc, char** argv) {
     assert(std::abs(holeCoverage - (1.0 - 3.14159265 * 0.0625)) < 0.03);
     ellipse.excludeRegion = false;
 
-    // 3c. "Effects off" inside a mask: the effect runs everywhere else.
-    widget.setActiveEffects({invert});
+    // 3c. "Effects off" inside a mask (an outside reference): the effect
+    // runs everywhere else.
+    AppliedEffect outsideBlock = invert;
+    outsideBlock.maskRefs = {{"block", true}};
+    widget.setActiveEffects({outsideBlock});
     ClipMask block = MaskGenerator::createEllipseMask("block");
     block.feather = 0.0;
-    block.excludeRegion = true;
     widget.setClipMasks({block}, 0.0);
     widget.updateFrame(greyFrame());
     const double effectCoverage = fraction(sampleGrid(render(widget, 640, 360), 640, 360, inverted));
@@ -389,7 +393,10 @@ int main(int argc, char** argv) {
         AppliedEffect blue;
         blue.instanceId = "layer-blue";
         blue.pluginId = "test_blue";
-        widget.setActiveEffects({invert, blue}, 1);
+        blue.maskRefs = {{"layer-rect", false}};
+        AppliedEffect clipInvert = invert;
+        clipInvert.maskRefs = {{"clip-ellipse", false}};
+        widget.setActiveEffects({clipInvert, blue}, 1);
         ClipMask clipEllipse = MaskGenerator::createEllipseMask("clip-ellipse");
         clipEllipse.feather = 0.0;
         ClipMask layerRect = MaskGenerator::createRectangleMask("layer-rect");
@@ -439,6 +446,67 @@ int main(int argc, char** argv) {
         assert(alphaGrid[18 * 64 + 24] == 1);   // rest of the clip ellipse kept
         widget.setLayerMasks({}, 0.0);
         widget.setClipMasks({}, 0.0);
+    }
+
+    // 3d2. One mask, two effects on opposite sides: invert inside the
+    // ellipse, blue outside it (per-effect references, not per mask).
+    {
+        AppliedEffect inside = invert;
+        inside.maskRefs = {{"shared", false}};
+        AppliedEffect outside;
+        outside.instanceId = "fx-blue";
+        outside.pluginId = "test_blue";
+        outside.maskRefs = {{"shared", true}};
+        widget.setActiveEffects({inside, outside});
+        ClipMask shared = MaskGenerator::createEllipseMask("shared");
+        shared.feather = 0.0;
+        widget.setClipMasks({shared}, 0.0);
+        widget.setLayerMasks({}, 0.0);
+        widget.updateFrame(greyFrame());
+        const auto pixels = render(widget, 640, 360);
+        const auto blueGrid = sampleGrid(pixels, 640, 360, [](const uint8_t* px) { return px[2] == 255; });
+        const auto invertGrid = sampleGrid(pixels, 640, 360, inverted);
+        std::printf("shared mask: inside effect %.3f, outside effect %.3f (ellipse %.3f)\n",
+            fraction(invertGrid), fraction(blueGrid), 3.14159265 * 0.0625);
+        assert(std::abs(fraction(invertGrid) - 3.14159265 * 0.0625) < 0.03);
+        assert(std::abs(fraction(blueGrid) - (1.0 - 3.14159265 * 0.0625)) < 0.03);
+        assert(invertGrid[18 * 64 + 32] == 1 && blueGrid[18 * 64 + 32] == 0);   // centre
+        assert(invertGrid[1 * 64 + 1] == 0 && blueGrid[1 * 64 + 1] == 1);       // corner
+        widget.setActiveEffects({});
+        widget.setClipMasks({}, 0.0);
+    }
+
+    // 3d3. The tracked-subject (detection) mask limits only effects that
+    // reference it; an outside reference takes the rest of the frame.
+    {
+        std::vector<uint8_t> subject(64 * 36, 0);
+        for (int y = 0; y < 36; ++y) {
+            for (int x = 0; x < 32; ++x) subject[static_cast<size_t>(y) * 64 + x] = 255; // left half
+        }
+        widget.setMaskEnabled(true);
+        widget.setMaskInverted(false);
+        widget.setMaskData(64, 36, subject);
+        AppliedEffect tracked = invert;
+        tracked.maskRefs = {{"@tracked", false}};
+        widget.setActiveEffects({tracked});
+        widget.updateFrame(greyFrame());
+        const double insideShare = fraction(sampleGrid(render(widget, 640, 360), 640, 360, inverted));
+        tracked.maskRefs = {{"@tracked", true}};
+        widget.setActiveEffects({tracked});
+        widget.updateFrame(greyFrame());
+        const auto outsideGrid = sampleGrid(render(widget, 640, 360), 640, 360, inverted);
+        widget.setActiveEffects({unmasked});
+        widget.updateFrame(greyFrame());
+        const double unreferenced = fraction(sampleGrid(render(widget, 640, 360), 640, 360, inverted));
+        std::printf("tracked subjects: inside %.3f, outside %.3f, unreferenced %.3f\n",
+            insideShare, fraction(outsideGrid), unreferenced);
+        assert(std::abs(insideShare - 0.5) < 0.04);
+        assert(std::abs(fraction(outsideGrid) - 0.5) < 0.04);
+        assert(outsideGrid[18 * 64 + 48] != outsideGrid[18 * 64 + 16]); // one side only
+        assert(unreferenced > 0.99);
+        widget.setMaskEnabled(false);
+        widget.setMaskData(0, 0, {});
+        widget.setActiveEffects({});
     }
 
     // 3e. GPU YUV export conversion matches the CPU reference (rgbaToI420).
@@ -631,6 +699,113 @@ int main(int argc, char** argv) {
         assert(failed.empty() && compiled > 50);
         widget.setActiveEffects({});
         std::printf("[PASS] All %d bundled effect shaders compile and render\n", compiled);
+    }
+
+    // 6b. Effects marked @strict in their shader: every parameter visibly
+    //     changes the picture (at its range ends or middle, from the
+    //     defaults), and @identity effects leave the picture unchanged at
+    //     their defaults. Compared premultiplied, so keys (alpha) count.
+    {
+        widget.setClipMasks({}, 0.0);
+        // Not a whole second: time-driven effects (wave speed) must not land
+        // on the same phase for every setting.
+        widget.setPlaybackTime(1.37);
+        PluginManager::instance().scanPluginsDir(Z_SOURCE_PLUGINS_DIR);
+        // Gradients, a checkerboard and fine noise, so blurs, edge and noise
+        // filters all have something to act on.
+        DecodedVideoFrame textured = greyFrame();
+        uint32_t noiseState = 12345u;
+        for (int y = 0; y < kSourceH; ++y) {
+            for (int x = 0; x < kSourceW; ++x) {
+                uint8_t* p = &textured.rgbData[(static_cast<size_t>(y) * kSourceW + x) * 3];
+                noiseState = noiseState * 1664525u + 1013904223u;
+                const int noise = static_cast<int>((noiseState >> 24) % 41) - 20;
+                p[0] = static_cast<uint8_t>(std::clamp(30 + 200 * x / kSourceW + noise, 0, 255));
+                p[1] = static_cast<uint8_t>(std::clamp((((x / 16 + y / 16) % 2) ? 200 : 40) + noise, 0, 255));
+                p[2] = static_cast<uint8_t>(std::clamp(40 + 160 * y / kSourceH - noise, 0, 255));
+            }
+        }
+        constexpr int kStrictW = 480;
+        constexpr int kStrictH = 270;
+        const auto premultiplied = [](std::vector<uint8_t> px) {
+            for (size_t i = 0; i + 3 < px.size(); i += 4) {
+                const unsigned a = px[i + 3];
+                for (int c = 0; c < 3; ++c) px[i + c] = static_cast<uint8_t>((px[i + c] * a + 127) / 255);
+            }
+            return px;
+        };
+        const auto difference = [](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y) {
+            double sum = 0.0;
+            size_t n = 0;
+            for (size_t i = 0; i < x.size() && i < y.size(); ++i) {
+                if (i % 4 == 3) continue;
+                sum += std::abs(int(x[i]) - int(y[i]));
+                ++n;
+            }
+            return n ? sum / n : 1e9;
+        };
+        const auto renderEffect = [&](const ShaderPlugin& plugin, const std::vector<ShaderParameter>& parameters) {
+            AppliedEffect effect;
+            effect.instanceId = "strict-" + plugin.id;
+            effect.pluginId = plugin.id;
+            effect.parameters = parameters;
+            widget.setActiveEffects({effect});
+            widget.updateFrame(textured);
+            std::vector<uint8_t> out;
+            assert(widget.renderExportFrame(kStrictW, kStrictH, out));
+            return premultiplied(out);
+        };
+        widget.setActiveEffects({});
+        widget.updateFrame(textured);
+        std::vector<uint8_t> plainOut;
+        assert(widget.renderExportFrame(kStrictW, kStrictH, plainOut));
+        const auto plain = premultiplied(plainOut);
+        int strictCount = 0;
+        std::vector<std::string> problems;
+        for (const auto& plugin : PluginManager::instance().getPlugins()) {
+            QFile file(QString::fromStdString(plugin.fragmentShaderPath));
+            if (!file.open(QIODevice::ReadOnly)) continue;
+            const QByteArray source = file.readAll();
+            if (!source.contains("// @strict")) continue;
+            const auto base = renderEffect(plugin, plugin.parameters);
+            const ShaderPlugin* compiledPlugin = PluginManager::instance().findPlugin(plugin.id);
+            if (!compiledPlugin || !compiledPlugin->isCompiled) {
+                problems.push_back(plugin.id + ": does not compile");
+                continue;
+            }
+            if (const QString shots = qEnvironmentVariable("Z_TEST_SNAPSHOT_DIR"); !shots.isEmpty()) {
+                QImage(base.data(), kStrictW, kStrictH, QImage::Format_RGBA8888).copy()
+                    .save(shots + QString("/effect_%1.png").arg(QString::fromStdString(plugin.id)));
+            }
+            const double fromPlain = difference(base, plain);
+            if (source.contains("// @identity") && fromPlain > 1.5) {
+                problems.push_back(plugin.id + ": changes the picture at its defaults (" + std::to_string(fromPlain) + ")");
+            }
+            if (!source.contains("// @identity") && plugin.parameters.empty() && fromPlain < 0.3) {
+                problems.push_back(plugin.id + ": does nothing");
+            }
+            for (size_t i = 0; i < plugin.parameters.size(); ++i) {
+                const auto& p = plugin.parameters[i];
+                const std::vector<double> candidates = p.isBool ? std::vector<double>{p.defaultVal >= 0.5 ? 0.0 : 1.0}
+                                                                : std::vector<double>{p.minVal, p.maxVal, 0.5 * (p.minVal + p.maxVal)};
+                double strongest = 0.0;
+                for (double candidate : candidates) {
+                    auto changed = plugin.parameters;
+                    changed[i].currentVal = candidate;
+                    changed[i].curve = AnimationCurve(candidate);
+                    strongest = std::max(strongest, difference(base, renderEffect(plugin, changed)));
+                }
+                if (strongest < 0.3) {
+                    problems.push_back(plugin.id + ": parameter '" + p.name + "' has no visible effect (" + std::to_string(strongest) + ")");
+                }
+            }
+            ++strictCount;
+        }
+        for (const auto& problem : problems) std::printf("effect problem: %s\n", problem.c_str());
+        assert(problems.empty() && strictCount >= 40);
+        widget.setActiveEffects({});
+        widget.setPlaybackTime(0.0);
+        std::printf("[PASS] %d standard effects: every parameter visible, identities exact\n", strictCount);
     }
 
     // 7. Every bundled transition compiles, starts on the outgoing clip,

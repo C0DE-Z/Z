@@ -1,6 +1,8 @@
 #include "trackcontrol.h"
+#include "ui/labelui.h"
 #include <QGridLayout>
 #include <QColor>
+#include <QMenu>
 #include <cmath>
 
 TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
@@ -16,7 +18,9 @@ TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
 
     trackList = new QListWidget(this);
     trackList->setToolTip("Video tracks lower in this list (higher V number) are in front.\n"
-        "Preview shows the front-most visible clip at the playhead. Double-click to rename.");
+        "Preview shows the front-most visible clip at the playhead. Double-click to rename; right-click for its color.");
+    trackList->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(trackList, &QListWidget::customContextMenuRequested, this, &TrackControl::showListMenu);
     layout->addWidget(trackList, 1);
 
     QWidget* toolbar = new QWidget(this);
@@ -88,9 +92,13 @@ void TrackControl::populateTracks(const std::vector<TimelineTrack>& tracks) {
     bool oldState = trackList->signalsBlocked();
     trackList->blockSignals(true);
     trackList->clear();
+    trackColors.clear();
+    trackTypes.clear();
     int videoNumber = 0;
     int audioNumber = 0;
     for (const auto& track : tracks) {
+        trackColors.push_back(track.color);
+        trackTypes.push_back(track.type);
         const bool isAudio = track.type == TimelineTrackType::Audio;
         const int number = isAudio ? ++audioNumber : ++videoNumber;
         const QString prefix = isAudio ? "A" : "V";
@@ -99,11 +107,14 @@ void TrackControl::populateTracks(const std::vector<TimelineTrack>& tracks) {
         QString text = QString("%1%2  %3").arg(prefix).arg(number).arg(name);
         if (track.hidden) text += "  · hidden";
         if (track.locked) text += "  · locked";
+        if (!track.syncLocked) text += "  · sync off";
         if (track.muted) text += "  · muted";
         if (std::abs(track.volume - 1.0) > 1e-6) {
             text += QString("  · %1 dB").arg(track.volume > 0.0 ? 20.0 * std::log10(track.volume) : -60.0, 0, 'f', 1);
         }
         auto* item = new QListWidgetItem(text, trackList);
+        item->setIcon(LabelUi::swatch(LabelUi::color(track.color, isAudio ? Labels::kDefaultAudio : Labels::kDefaultVideo),
+                                      track.hidden));
         if (track.hidden) item->setForeground(QColor("#6E6870"));
     }
     trackList->blockSignals(oldState);
@@ -128,4 +139,34 @@ void TrackControl::setShortcutHints(const QString& cutClipKey, const QString& de
     };
     if (cutClipButton) cutClipButton->setToolTip(hint("Cut the selected clip (and its linked clips) at the playhead", cutClipKey));
     if (deleteClipButton) deleteClipButton->setToolTip(hint("Delete the selected clips", deleteClipKey));
+}
+
+void TrackControl::showListMenu(const QPoint& pos) {
+    QListWidgetItem* item = trackList->itemAt(pos);
+    if (!item) return;
+    const int row = trackList->row(item);
+    trackList->setCurrentRow(row); // selects the track (trackSelected)
+    if (row < 0 || row >= static_cast<int>(trackColors.size())) return;
+    const std::string current = trackColors[static_cast<size_t>(row)];
+    const bool audio = trackTypes[static_cast<size_t>(row)] == TimelineTrackType::Audio;
+    QMenu menu(this);
+    QAction* rename = menu.addAction("Rename…");
+    QMenu* colorMenu = menu.addMenu(LabelUi::swatch(LabelUi::color(current, audio ? Labels::kDefaultAudio : Labels::kDefaultVideo)),
+                                    "Track Color");
+    const auto colors = LabelUi::addColorActions(colorMenu, current, audio ? "Default (Teal)" : "Default (Pink)",
+        LabelUi::color(std::string(), audio ? Labels::kDefaultAudio : Labels::kDefaultVideo));
+    menu.addSeparator();
+    QAction* duplicate = menu.addAction("Duplicate");
+    QAction* remove = menu.addAction("Delete Track");
+    QAction* chosen = menu.exec(trackList->viewport()->mapToGlobal(pos));
+    if (!chosen) return;
+    if (chosen == rename) {
+        emit renameRequested();
+    } else if (chosen == duplicate) {
+        emit duplicateRequested();
+    } else if (chosen == remove) {
+        emit deleteTrackRequested();
+    } else if (const auto hex = LabelUi::resolve(this, chosen, colors, current, "Track Color")) {
+        emit colorRequested(QString::fromStdString(*hex));
+    }
 }

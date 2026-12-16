@@ -1,4 +1,5 @@
 #include "mediaimporter.h"
+#include "engine/ffmpeglock.h"
 #include <QStandardPaths>
 #include <QDir>
 #include <QFileInfo>
@@ -49,6 +50,7 @@ bool probeVideoFile(const QString& path) {
     // those missing a final moov atom) without rejecting valid MP4 sources.
     AVFormatContext* formatContext = nullptr;
     const QByteArray encodedPath = path.toUtf8();
+    std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatContext, encodedPath.constData(), nullptr, nullptr) < 0) {
         qWarning() << "Import: Discarding invalid media:" << path;
         return false;
@@ -74,6 +76,7 @@ bool probeVideoFile(const QString& path) {
 double videoDurationSeconds(const QString& path) {
     AVFormatContext* formatContext = nullptr;
     const QByteArray encodedPath = path.toUtf8();
+    std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatContext, encodedPath.constData(), nullptr, nullptr) < 0) {
         return 0.0;
     }
@@ -199,6 +202,7 @@ bool MediaImporter::isDatamoshDirectSourceEligible(const QString& sourcePath) {
 
     AVFormatContext* formatContext = nullptr;
     const QByteArray encodedPath = sourcePath.toUtf8();
+    std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatContext, encodedPath.constData(), nullptr, nullptr) < 0) {
         return false;
     }

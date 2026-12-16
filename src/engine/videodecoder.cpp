@@ -1,4 +1,5 @@
 #include "videodecoder.h"
+#include "engine/ffmpeglock.h"
 #include <thread>
 #include "cpueffects.h"
 #include <algorithm>
@@ -221,6 +222,10 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
     }
     audioPreloadSkipped = false;
 
+    // Probing and decoder set-up are serialised process-wide (see ffmpeglock.h).
+    // The lock is released before the optional audio pre-decode below, which
+    // takes it again only for its own open.
+    std::unique_lock<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatCtx, filePath.c_str(), nullptr, nullptr) != 0) {
         qWarning() << "FFmpeg: Failed to open video file:" << QString::fromStdString(filePath);
         return false;
@@ -433,6 +438,8 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
         }
     }
 
+    openLock.unlock();
+
     if (preloadAudio && audioStreamIndex != -1) {
         const double maximumPreloadSeconds = static_cast<double>(kMaxPreloadedAudioSamples) / (44100.0 * 2.0);
         if (duration > maximumPreloadSeconds) {
@@ -448,6 +455,7 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
 }
 
 void VideoDecoder::preDecodeAudio(const std::string& filePath) {
+    std::unique_lock<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     AVFormatContext* aFormatCtx = nullptr;
     if (avformat_open_input(&aFormatCtx, filePath.c_str(), nullptr, nullptr) != 0) return;
 
@@ -490,6 +498,7 @@ void VideoDecoder::preDecodeAudio(const std::string& filePath) {
     if (avcodec_open2(guard.aCodecCtx, aCodec, nullptr) < 0) {
         return;
     }
+    openLock.unlock();
 
     guard.audioPacket = av_packet_alloc();
     guard.audioFrame = av_frame_alloc();
@@ -551,6 +560,7 @@ void VideoDecoder::preDecodeAudio(const std::string& filePath) {
 }
 
 void VideoDecoder::close() {
+    indexedScan = false;
     if (frame) {
         av_frame_free(&frame);
         frame = nullptr;
@@ -644,6 +654,44 @@ std::shared_ptr<const std::vector<float>> VideoDecoder::sharedAudioSamples() {
     return audioShared;
 }
 
+bool VideoDecoder::indexFrames(double start, double end, std::vector<double>& times,
+                               const std::function<bool()>& cancelled) {
+    std::lock_guard<std::mutex> lock(decodeMutex);
+    times.clear();
+    if (!codecCtx || !sequentialScan || videoStreamIndex < 0 || !seekTo(start)) return false;
+    lastDecodedTime = -999.0;
+    referenceFrameRgb.clear();
+    indexedScan = true;
+    bool finished = false;
+    while (!finished) {
+        if (cancelled && cancelled()) return false;
+        const int read = av_read_frame(formatCtx, packet);
+        if (read < 0 && read != AVERROR_EOF) return false;
+        if (read >= 0 && packet->stream_index != videoStreamIndex) {
+            av_packet_unref(packet);
+            continue;
+        }
+        const int sent = avcodec_send_packet(codecCtx, read < 0 ? nullptr : packet);
+        av_packet_unref(packet);
+        if (sent < 0) return false;
+        for (;;) {
+            const int got = avcodec_receive_frame(codecCtx, frame);
+            if (got == AVERROR_EOF || got == AVERROR(EAGAIN)) break;
+            if (got < 0) return false;
+            const auto pts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
+            if (pts == AV_NOPTS_VALUE) return false;
+            const double t = pts * timeBase - streamStartTime;
+            if (t >= end - 1e-8) { finished = true; break; }
+            if (t < start - 1e-8) continue;
+            // Never collapse duplicate/ambiguous presentation timestamps.
+            if (!times.empty() && t <= times.back()) return false;
+            times.push_back(t);
+        }
+        if (read < 0) break;
+    }
+    return !times.empty();
+}
+
 bool VideoDecoder::canDecodeWithoutSeek(double timestamp) const {
     std::lock_guard<std::mutex> lock(decodeMutex);
     // Mirrors the needSeek test in decodeFrameAt (the reference-frame
@@ -669,7 +717,9 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
 
     if (!formatCtx || !codecCtx) return false;
 
-    timestamp = std::clamp(timestamp, 0.0, duration);
+    // VFR headers may underreport the final presentation time. Do not clamp
+    // a position verified by decoded PTS to an earlier nominal duration.
+    if (!indexedScan) timestamp = std::clamp(timestamp, 0.0, duration);
 
     const double frameDur = (fps > 0.0) ? (1.0 / fps) : 0.033333;
 
@@ -690,7 +740,7 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
     // the caller discarded) therefore needs a seek; reading on would return
     // the *next* frame - an off-by-one that showed and cached the wrong frame.
     bool needSeek = (lastDecodedTime < 0.0) ||
-        (timestamp < lastDecodedTime + frameDur - 0.0005) ||
+        (indexedScan ? timestamp <= lastDecodedTime : timestamp < lastDecodedTime + frameDur - 0.0005) ||
         (timestamp >= lastDecodedTime + (sequentialScan ? 1.25 : 0.5));
 
     if (needSeek) {
@@ -821,7 +871,8 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
             }
 
             // Skip frames that end at or before the requested time (still before the cut/target).
-            if (framePts + frameDur <= timestamp + 0.0001 && framePts < timestamp - 0.0005) {
+            if (indexedScan ? framePts < timestamp - 1e-8 :
+                (framePts + frameDur <= timestamp + 0.0001 && framePts < timestamp - 0.0005)) {
                 lastDecodedTime = framePts;
                 continue;
             }

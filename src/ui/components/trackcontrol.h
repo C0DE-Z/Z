@@ -37,9 +37,14 @@ signals:
     void volumeRequested();
     void renameRequested();
     void duplicateRequested();
+    // Track colour picked from the list's menu ("" = the default colour).
+    void colorRequested(const QString& hex);
 
 private:
     QListWidget* trackList;
+    std::vector<std::string> trackColors; // per row, for the colour menu
+    std::vector<TimelineTrackType> trackTypes;
+    void showListMenu(const QPoint& pos);
     QPushButton* cutClipButton = nullptr;
     QPushButton* deleteClipButton = nullptr;
 };

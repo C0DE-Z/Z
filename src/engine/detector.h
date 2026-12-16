@@ -4,6 +4,7 @@
 #include <vector>
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <unordered_set>
 #include "engine/videoframe.h"
 
@@ -62,7 +63,7 @@ public:
     void setMinArea(float minAreaNorm); // fraction of frame area, e.g. 0.01
     float minArea() const;
 
-    void reset();
+    void reset(bool keepNextId = false);
 
     // YOLO is loaded lazily from an ONNX model. The recommended YOLOv5x6 COCO
     // export is verified at a 640px automatic compatibility input with this
@@ -76,10 +77,19 @@ public:
     float yoloConfidence() const;
     void setYoloNmsThreshold(float threshold); // 0-1
     float yoloNmsThreshold() const;
-    // 0 restores the automatic compatibility input size. Valid explicit sizes
-    // are rounded down to a YOLO-compatible multiple of 32.
+    // 0 restores the automatic input size. A model exported with a fixed
+    // input shape (for example images[1,3,640,640]) only runs at that size,
+    // so an explicit request for another size is not applied; the status
+    // says so. Dynamic-shape models accept 320-1536 px, rounded down to a
+    // multiple of 32. If inference fails at an explicit size, the detector
+    // retries once at the automatic size and keeps using it until another
+    // size is requested.
     void setYoloInputSize(int pixels);
     int yoloInputSize() const;
+    int yoloDefaultInputSize() const;
+    bool yoloInputFixed() const;
+    // The size setYoloInputSize applies for a request; pure, for tests.
+    static int resolveYoloInputSize(int requested, int modelDefault, bool fixedInput);
     void setAllowedClasses(std::unordered_set<std::string> classes, bool enabled);
     bool classFilterEnabled() const;
     // When a model is active, keep its named detections and append the
@@ -87,7 +97,9 @@ public:
     void setIncludeMotionRegions(bool enabled);
     bool includeMotionRegions() const;
 
-    std::vector<DetectionBox> detectFrame(const DecodedVideoFrame& frame);
+    // Decoder textures are bottom-up. Synthetic and external images default
+    // to top-down. Results are always returned in the caller's row order.
+    std::vector<DetectionBox> detectFrame(const DecodedVideoFrame& frame, bool bottomUp = false);
 
     // Build a single-channel (R) mask image from boxes: 255 inside, 0 outside.
     static std::vector<uint8_t> buildMaskFromBoxes(
@@ -119,6 +131,10 @@ private:
     float m_yoloNmsThreshold = 0.45f;
     int m_defaultYoloInputSize = 640;
     int m_yoloInputSize = 640;
+    bool m_yoloInputFixed = false;
+    int m_requestedYoloInputSize = 0;
+    int m_failedYoloInputSize = 0; // explicit size that failed on a dynamic model
+    std::string inputSizeNoteLocked() const;
     bool m_classFilterEnabled = false;
     std::unordered_set<std::string> m_allowedClasses;
     bool m_includeMotionRegions = false;
@@ -141,8 +157,11 @@ private:
     void resetTracksLocked();
 
 #ifdef Z_HAS_OPENCV_DNN
-    std::vector<DetectionBox> detectYolo(const DecodedVideoFrame& frame);
+    std::vector<DetectionBox> detectYolo(const DecodedVideoFrame& frame, bool bottomUp = false);
     cv::dnn::Net m_yoloNet;
+    std::shared_ptr<class YoloDirectML> m_directML;
+    bool m_directMLFailed = false;
+    void prepareDirectML();
     std::string m_preSelectionLayer;
 #endif
 };

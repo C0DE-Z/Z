@@ -44,26 +44,45 @@ void testBezierHandlesChangeTheRenderedContour() {
 }
 
 void testMasksCanTargetIndividualEffects() {
+    // An effect is limited only by the masks it references.
     ClipMask rectangle = MaskGenerator::createRectangleMask("targeted");
     rectangle.feather = 0.0;
-    rectangle.targetEffectIds = {"gaussian_blur"};
-    const auto targeted = MaskGenerator::renderMask(9, 7, {rectangle}, 0.0, "gaussian_blur");
-    const auto unrelated = MaskGenerator::renderMask(9, 7, {rectangle}, 0.0, "color_grade");
+    const std::vector<ClipMask> masks = {rectangle};
+    const auto targeted = MaskGenerator::renderSelection(9, 7,
+        MaskGenerator::effectUses(masks, {{"targeted", false}}), 0.0);
     assert(targeted.size() == 63);
     assert(targeted[3 * 9 + 4] > 0);
-    assert(unrelated.empty());
+    assert(MaskGenerator::effectUses(masks, {}).empty());
+    assert(MaskGenerator::renderSelection(9, 7, MaskGenerator::effectUses(masks, {{"another-mask", false}}), 0.0).empty());
 }
 
 void testMaskAssignmentsDistinguishEffectInstances() {
-    ClipMask mask = MaskGenerator::createRectangleMask("instance-target");
+    // Two instances of one effect each have their own references: the same
+    // mask can keep one inside and the other outside.
+    ClipMask mask = MaskGenerator::createRectangleMask("shared");
     mask.feather = 0.0;
-    mask.targetEffectIds = {"blur-instance-1"};
-    assert(MaskGenerator::renderMask(
-        9, 7, {mask}, 0.0, "blur-instance-2", false, "gaussian_blur").empty());
-    const auto selected = MaskGenerator::renderMask(
-        9, 7, {mask}, 0.0, "blur-instance-1", false, "gaussian_blur");
-    assert(selected.size() == 63);
-    assert(selected[3 * 9 + 4] > 0);
+    const std::vector<ClipMask> masks = {mask};
+    AppliedEffect first;
+    first.instanceId = "blur-instance-1";
+    first.pluginId = "gaussian_blur";
+    first.maskRefs = {{"shared", false}};
+    AppliedEffect second = first;
+    second.instanceId = "blur-instance-2";
+    second.maskRefs = {{"shared", true}};
+    const auto inside = MaskGenerator::renderSelection(9, 7, MaskGenerator::effectUses(masks, first.maskRefs), 0.0);
+    const auto outside = MaskGenerator::renderSelection(9, 7, MaskGenerator::effectUses(masks, second.maskRefs), 0.0);
+    assert(inside.size() == 63 && outside.size() == 63);
+    assert(inside[3 * 9 + 4] == 255 && outside[3 * 9 + 4] == 0);
+    assert(inside[0] == 0 && outside[0] == 255);
+    assert(MaskGenerator::selectionSignature(9, 7, MaskGenerator::effectUses(masks, first.maskRefs), 0.0) !=
+        MaskGenerator::selectionSignature(9, 7, MaskGenerator::effectUses(masks, second.maskRefs), 0.0));
+    // Disabled masks and clip masks never limit effects.
+    std::vector<ClipMask> off = masks;
+    off[0].enabled = false;
+    assert(MaskGenerator::effectUses(off, first.maskRefs).empty());
+    std::vector<ClipMask> clipMask = masks;
+    clipMask[0].maskSourceClip = true;
+    assert(MaskGenerator::effectUses(clipMask, first.maskRefs).empty());
 }
 
 void testMaskBlendModesUseAlphaCompositing() {
@@ -217,7 +236,7 @@ void testFeatherAndExpansionAreResolutionIndependent() {
     mask.expansion = 30.0;
     const auto fractionAt = [&](int w, int h) {
         const double scale = h / MaskGenerator::kReferenceHeight;
-        const auto pixels = MaskGenerator::renderMask(w, h, {mask}, 0.0, "", false, "", scale);
+        const auto pixels = MaskGenerator::renderMask(w, h, {mask}, 0.0, false, scale);
         return static_cast<double>(coverage(pixels)) / (static_cast<double>(w) * h);
     };
     const double small = fractionAt(320, 180);
@@ -262,8 +281,10 @@ void testSourceClipMasksAreSeparateFromEffectMasks() {
     ClipMask clipMask = MaskGenerator::createRectangleMask("clip");
     clipMask.maskSourceClip = true;
     clipMask.feather = 0.0;
-    assert(MaskGenerator::renderMask(20, 20, {clipMask}, 0.0, "blur").empty());
-    const auto alpha = MaskGenerator::renderMask(20, 20, {clipMask}, 0.0, "", true);
+    assert(MaskGenerator::renderMask(20, 20, {clipMask}, 0.0).empty());
+    const std::vector<ClipMask> masks = {clipMask};
+    assert(MaskGenerator::effectUses(masks, {{"clip", false}}).empty());
+    const auto alpha = MaskGenerator::renderMask(20, 20, {clipMask}, 0.0, true);
     assert(alpha.size() == 400 && alpha[10 * 20 + 10] == 255 && alpha[0] == 0);
 }
 
@@ -298,15 +319,17 @@ void testExcludeMasksBlockEffectsAndPunchHoles() {
     hole.feather = 0.0;
     hole.excludeRegion = true;
     // Effects off inside the mask: the effect runs everywhere except there.
-    const auto blocked = MaskGenerator::renderMask(40, 40, {hole}, 0.0, "blur");
+    const auto blocked = MaskGenerator::renderMask(40, 40, {hole}, 0.0);
+    const std::vector<ClipMask> holeOnly = {hole};
+    assert(MaskGenerator::renderSelection(40, 40, MaskGenerator::effectUses(holeOnly, {{"hole", true}}), 0.0) == blocked);
     assert(blocked.size() == 1600 && blocked[20 * 40 + 20] == 0 && blocked[1 * 40 + 1] == 255);
 
     // Clip "remove inside" is the exact opposite of "cut out".
     hole.maskSourceClip = true;
     ClipMask keep = hole;
     keep.excludeRegion = false;
-    const auto removed = MaskGenerator::renderMask(40, 40, {hole}, 0.0, "", true);
-    const auto cutOut = MaskGenerator::renderMask(40, 40, {keep}, 0.0, "", true);
+    const auto removed = MaskGenerator::renderMask(40, 40, {hole}, 0.0, true);
+    const auto cutOut = MaskGenerator::renderMask(40, 40, {keep}, 0.0, true);
     for (size_t i = 0; i < removed.size(); ++i) assert(removed[i] == 255 - cutOut[i]);
 
     // Keep + exclude: the excluded area is removed from the kept area,
@@ -319,14 +342,14 @@ void testExcludeMasksBlockEffectsAndPunchHoles() {
     small.scaleX = small.scaleY = 0.4;
     small.excludeRegion = true;
     for (const auto& order : {std::vector<ClipMask>{big, small}, std::vector<ClipMask>{small, big}}) {
-        const auto ring = MaskGenerator::renderMask(100, 100, order, 0.0, "blur");
+        const auto ring = MaskGenerator::renderMask(100, 100, order, 0.0);
         assert(ring[50 * 100 + 50] == 0);   // centre excluded
         assert(ring[50 * 100 + 20] == 255); // inside the big mask
         assert(ring[2 * 100 + 2] == 0);     // outside every mask
     }
     // Changing the setting changes the cached signature.
-    assert(MaskGenerator::signature(40, 40, {hole}, 0.0, "", true) !=
-        MaskGenerator::signature(40, 40, {keep}, 0.0, "", true));
+    assert(MaskGenerator::signature(40, 40, {hole}, 0.0, true) !=
+        MaskGenerator::signature(40, 40, {keep}, 0.0, true));
 }
 
 int main() {

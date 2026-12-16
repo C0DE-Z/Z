@@ -100,28 +100,55 @@ QSize MaskGenerator::rasterSize(int targetWidth, int targetHeight, int sourceWid
     return {width, targetHeight};
 }
 
-bool MaskGenerator::appliesTo(const ClipMask& m, const std::string& targetEffectId,
-    bool targetSourceClip, const std::string& targetPluginId) {
-    if (!m.enabled || m.maskSourceClip != targetSourceClip) return false;
-    if (targetSourceClip || targetEffectId.empty() || m.targetEffectIds.empty()) return true;
-    const auto& targets = m.targetEffectIds;
-    return std::find(targets.begin(), targets.end(), targetEffectId) != targets.end() ||
-        (!targetPluginId.empty() && std::find(targets.begin(), targets.end(), targetPluginId) != targets.end());
+std::vector<MaskGenerator::Use> MaskGenerator::clipUses(const std::vector<ClipMask>& masks) {
+    std::vector<Use> uses;
+    for (const auto& m : masks) {
+        if (m.enabled && m.maskSourceClip) uses.push_back({&m, m.excludeRegion});
+    }
+    return uses;
 }
 
-uint64_t MaskGenerator::signature(
+std::vector<MaskGenerator::Use> MaskGenerator::effectUses(const std::vector<ClipMask>& masks,
+    const std::vector<EffectMaskRef>& refs) {
+    std::vector<Use> uses;
+    if (refs.empty()) return uses;
+    for (const auto& m : masks) {
+        if (!m.enabled || m.maskSourceClip) continue;
+        const auto ref = std::find_if(refs.begin(), refs.end(), [&m](const EffectMaskRef& r) { return r.maskId == m.id; });
+        if (ref != refs.end()) uses.push_back({&m, ref->outside});
+    }
+    return uses;
+}
+
+namespace {
+std::vector<MaskGenerator::Use> usesOfKind(const std::vector<ClipMask>& masks, bool clipMasks) {
+    std::vector<MaskGenerator::Use> uses;
+    for (const auto& m : masks) {
+        if (m.enabled && m.maskSourceClip == clipMasks) uses.push_back({&m, m.excludeRegion});
+    }
+    return uses;
+}
+} // namespace
+
+uint64_t MaskGenerator::signature(int width, int height, const std::vector<ClipMask>& masks,
+    double clipLocalTime, bool clipMasks, double pixelScale) {
+    return selectionSignature(width, height, usesOfKind(masks, clipMasks), clipLocalTime, pixelScale);
+}
+
+std::vector<uint8_t> MaskGenerator::renderMask(int width, int height, const std::vector<ClipMask>& masks,
+    double clipLocalTime, bool clipMasks, double pixelScale) {
+    return renderSelection(width, height, usesOfKind(masks, clipMasks), clipLocalTime, pixelScale);
+}
+
+uint64_t MaskGenerator::selectionSignature(
     int width,
     int height,
-    const std::vector<ClipMask>& masks,
+    const std::vector<Use>& uses,
     double clipLocalTime,
-    const std::string& targetEffectId,
-    bool targetSourceClip,
-    const std::string& targetPluginId,
     double pixelScale
 ) {
-    if (width <= 0 || height <= 0) return 0;
+    if (width <= 0 || height <= 0 || uses.empty()) return 0;
     uint64_t hash = 1469598103934665603ull;
-    bool any = false;
     const auto mix = [&hash](const void* data, size_t size) {
         const auto* bytes = static_cast<const unsigned char*>(data);
         for (size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
@@ -131,18 +158,16 @@ uint64_t MaskGenerator::signature(
     mixValue(width);
     mixValue(height);
     mixValue(pixelScale);
-    mixValue(targetSourceClip);
-    // The raster depends only on which masks apply, not on which effect asks,
-    // so effects sharing the same masks share one cached raster.
-    for (const auto& m : masks) {
-        if (!appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) continue;
-        any = true;
+    // The raster depends only on which masks take part and how, not on which
+    // effect asks, so effects sharing the same masks share one cached raster.
+    for (const auto& use : uses) {
+        const ClipMask& m = *use.mask;
         mix(m.id.data(), m.id.size());
         const Sample s = sample(m, clipLocalTime);
         mixValue(static_cast<int>(m.shapeType));
         mixValue(static_cast<int>(m.mode));
         mixValue(m.inverted);
-        mixValue(m.excludeRegion);
+        mixValue(use.exclude);
         mixValue(m.closed);
         mixValue(s.posX);
         mixValue(s.posY);
@@ -162,29 +187,25 @@ uint64_t MaskGenerator::signature(
         }
         mixValue(s.points.size());
     }
-    return any ? (hash | 1ull) : 0;
+    return hash | 1ull;
 }
 
-std::vector<uint8_t> MaskGenerator::renderMask(
+std::vector<uint8_t> MaskGenerator::renderSelection(
     int width,
     int height,
-    const std::vector<ClipMask>& masks,
+    const std::vector<Use>& uses,
     double clipLocalTime,
-    const std::string& targetEffectId,
-    bool targetSourceClip,
-    const std::string& targetPluginId,
     double pixelScale
 ) {
-    if (width <= 0 || height <= 0 || masks.empty()) return {};
+    if (width <= 0 || height <= 0 || uses.empty()) return {};
 
     // "Keep" masks select where the effect/clip shows; "exclude" masks remove
     // their area from that selection (or from everything when there are no
     // keep masks). Each group combines with its own list order and modes.
     std::vector<const ClipMask*> keepMasks;
     std::vector<const ClipMask*> excludeMasks;
-    for (const auto& m : masks) {
-        if (!appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) continue;
-        (m.excludeRegion ? excludeMasks : keepMasks).push_back(&m);
+    for (const auto& use : uses) {
+        (use.exclude ? excludeMasks : keepMasks).push_back(use.mask);
     }
     if (keepMasks.empty() && excludeMasks.empty()) return {};
 
@@ -328,6 +349,19 @@ void MaskGenerator::convertToPath(ClipMask& mask) {
     }
     mask.closed = true;
     mask.pathKeyframes.clear();
+}
+
+std::vector<MaskPoint> MaskGenerator::subjectPath(const DetectionBox& box) {
+    if (!box.outlineIsSemantic || box.outline.size() < 3 || box.w <= 0 || box.h <= 0) return {};
+    std::vector<MaskPoint> path;
+    path.reserve(box.outline.size());
+    const float scaleX = std::max(0.01f, box.w * 2.0f);
+    const float scaleY = std::max(0.01f, box.h * 2.0f);
+    for (const auto& point : box.outline) {
+        path.push_back({0.5f + (point.x - box.x - box.w * 0.5f) / scaleX,
+                        0.5f - (point.y - box.y - box.h * 0.5f) / scaleY});
+    }
+    return path;
 }
 
 std::vector<MaskPoint> MaskGenerator::traceObjectOutline(

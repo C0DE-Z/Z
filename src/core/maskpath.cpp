@@ -40,12 +40,14 @@ float distanceToSegment(Vec2 p, Vec2 a, Vec2 b, float* outT) {
     return length(p - (a + ab * t));
 }
 
-// Same ease as AnimationCurve's Bezier mode with flat (default) handles.
+// Same ease as AnimationCurve's Bezier mode with flat (default) handles
+// (a path key has no neighbour-based slope: Auto Bezier eases the same way).
 double easeFor(InterpolationMode mode, double t) {
     switch (mode) {
         case InterpolationMode::Step:
             return 0.0;
         case InterpolationMode::Bezier:
+        case InterpolationMode::AutoBezier:
             return t * t * (3.0 - 2.0 * t);
         case InterpolationMode::Linear:
         default:
@@ -125,6 +127,12 @@ std::vector<MaskPoint> evaluate(
 
 void setKeyframe(std::vector<MaskPathKeyframe>& keys, double time, const std::vector<MaskPoint>& points,
     InterpolationMode mode) {
+    // Bakes and project loads append chronological keys. Avoid scanning and
+    // sorting the entire track for every frame of a long shot.
+    if (keys.empty() || time >= keys.back().time + kKeyTolerance) {
+        keys.push_back({time, points, mode});
+        return;
+    }
     const auto existing = std::find_if(keys.begin(), keys.end(), [time](const MaskPathKeyframe& key) {
         return std::abs(key.time - time) < kKeyTolerance;
     });

@@ -20,19 +20,6 @@ enum class ExportPixelInput {
 };
 
 
-struct AudioSegment {
-    QString file;
-    double sourceStart = 0.0;
-    double duration = 0.0;
-    double timelineOffset = 0.0;
-    double gain = 1.0;
-    // Fades of the clip this segment comes from (see AudioTimelineSegment).
-    double fadeIn = 0.0;
-    double fadeOut = 0.0;
-    double clipOffset = 0.0;
-    double clipDuration = 0.0;
-};
-
 struct EncoderSpec {
     int width = 0;
     int height = 0;
@@ -48,8 +35,13 @@ struct EncoderSpec {
     QString audioSource;   // empty: no audio (single-source form, used by the benchmark)
     double audioStart = 0.0;
     double duration = 0.0;
-    // Timeline soundtrack (takes precedence over audioSource when not empty).
-    std::vector<AudioSegment> audioSegments;
+    // Timeline soundtrack mixed by Z (renderSoundtrack, the playback mixer):
+    // raw interleaved stereo float32 at soundtrackRate. Takes precedence over
+    // audioSource; FFmpeg only encodes it to AAC.
+    QString soundtrackPath;
+    int soundtrackRate = 48000;
+    // FFMETADATA file with [CHAPTER] sections (sequence markers), or empty.
+    QString chaptersPath;
 };
 
 namespace ExportEncoding {

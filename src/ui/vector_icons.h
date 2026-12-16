@@ -29,7 +29,21 @@ enum class Type {
     Plus,
     Minus,
     Cut,
-    Trash
+    Trash,
+    SelectTool,
+    RazorTool,
+    Snap,
+    LinkedSelection,
+    Camera,
+    RippleTool,
+    RollingTool,
+    SlipTool,
+    SlideTool,
+    RateStretchTool,
+    TrackSelectForwardTool,
+    TrackSelectBackwardTool,
+    HandTool,
+    ZoomTool
 };
 
 QIcon create(Type type, const QColor& color = QColor(220, 220, 235), const QSize& size = QSize(24, 24));

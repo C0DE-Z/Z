@@ -12,6 +12,7 @@
 #include <QColor>
 #include <QInputDialog>
 #include <QComboBox>
+#include <QStandardItemModel>
 #include <QDebug>
 #include <functional>
 #include <algorithm>
@@ -487,18 +488,29 @@ void Inspector::loadEffect(const QString& effectId, const std::vector<ShaderPara
             emit keyframeRemoveRequested(effectId, paramName, currentPlayheadTime);
         };
 
+        // Premiere's Temporal Interpolation for the keyframe at the playhead;
+        // "Mixed" (not selectable) when its sides match no single command.
         QComboBox* interpolation = new QComboBox(this);
-        interpolation->addItems({"Linear", "Hold", "Bezier"});
-        interpolation->setToolTip("Interpolation for the keyframe at the playhead");
-        interpolation->setEnabled(hasKfAtPlayhead);
-        for (const auto& kf : param.curve.getKeyframes()) {
-            if (std::abs(kf.time - currentPlayheadTime) < 0.001) {
-                interpolation->setCurrentIndex(static_cast<int>(kf.mode));
-                break;
-            }
+        interpolation->setObjectName("keyInterpolation_" + paramName);
+        for (int c = 0; c < static_cast<int>(KeyframeInterpolation::Count); ++c) {
+            interpolation->addItem(QString::fromLatin1(AnimationCurve::commandName(static_cast<KeyframeInterpolation>(c))), c);
         }
-        connect(interpolation, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, effectId, paramName](int mode) {
-            emit keyframeInterpolationRequested(effectId, paramName, currentPlayheadTime, mode);
+        interpolation->addItem("Mixed", -1);
+        if (auto* items = qobject_cast<QStandardItemModel*>(interpolation->model())) {
+            items->item(interpolation->count() - 1)->setEnabled(false);
+        }
+        interpolation->setToolTip("Temporal interpolation of the keyframe at the playhead: Linear, Bezier (eases both ways), "
+                                  "Auto Bezier (smooth through it), Hold, Ease In (slows into it), Ease Out (speeds away from it)");
+        interpolation->setEnabled(hasKfAtPlayhead);
+        const int keyIndex = param.curve.indexAt(currentPlayheadTime, 0.001);
+        if (keyIndex >= 0) {
+            KeyframeInterpolation shown = KeyframeInterpolation::Linear;
+            interpolation->setCurrentIndex(param.curve.describe(static_cast<size_t>(keyIndex), shown) ? static_cast<int>(shown)
+                                                                                                     : interpolation->count() - 1);
+        }
+        connect(interpolation, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, effectId, paramName, interpolation](int index) {
+            const int command = interpolation->itemData(index).toInt();
+            if (command >= 0) emit keyframeInterpolationRequested(effectId, paramName, currentPlayheadTime, command);
         });
 
         timeUpdateCallbacks.push_back([this, inputWidget, valLabel, kfButton, interpolation, curvePreview, pIdx](double t) {
@@ -521,15 +533,15 @@ void Inspector::loadEffect(const QString& effectId, const std::vector<ShaderPara
                     scrub->setValue(val);
                     scrub->blockSignals(oldState);
                 }
-            for (const auto& kf : curParam.curve.getKeyframes()) {
-                    if (std::abs(kf.time - t) < 0.001) {
-                        hasKf = true;
-                        const bool wasBlocked = interpolation->signalsBlocked();
-                        interpolation->blockSignals(true);
-                        interpolation->setCurrentIndex(static_cast<int>(kf.mode));
-                        interpolation->blockSignals(wasBlocked);
-                        break;
-                    }
+                const int keyIndex = curParam.curve.indexAt(t, 0.001);
+                if (keyIndex >= 0) {
+                    hasKf = true;
+                    KeyframeInterpolation shown = KeyframeInterpolation::Linear;
+                    const bool known = curParam.curve.describe(static_cast<size_t>(keyIndex), shown);
+                    const bool wasBlocked = interpolation->signalsBlocked();
+                    interpolation->blockSignals(true);
+                    interpolation->setCurrentIndex(known ? static_cast<int>(shown) : interpolation->count() - 1);
+                    interpolation->blockSignals(wasBlocked);
                 }
             }
             interpolation->setEnabled(hasKf);

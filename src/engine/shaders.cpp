@@ -391,3 +391,108 @@ void main() {
     FragColor = vec4(mix(c1.rgb, result, intensity), c1.a);
 }
 )";
+
+// Composites one layer over the layers below it (Premiere's Motion, Opacity
+// and blend modes). Both inputs are straight (non-premultiplied) RGBA with the
+// image top at t = 1. The layer is fitted into the frame keeping its aspect
+// (fitSize), scaled about its anchor, rotated clockwise and placed with the
+// anchor at `position` (frame pixels, y down). Edges are antialiased over one
+// pixel. Blend modes follow the W3C compositing formulas:
+//   Cs' = (1 - ab) Cs + ab B(Cb, Cs),  co = as Cs' + ab Cb (1 - as).
+const char* layerCompositeShaderSource = R"(#version 330 core
+in vec2 TexCoord;
+out vec4 FragColor;
+uniform sampler2D layerTexture;
+uniform sampler2D baseTexture;
+uniform vec2 canvasSize;
+uniform vec2 fitSize;
+uniform vec2 position;
+uniform vec2 scale;
+uniform float rotation;
+uniform vec2 anchor;
+uniform float opacity;
+uniform int blendMode;
+
+float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+vec3 clipColor(vec3 c) {
+    float l = lum(c);
+    float n = min(min(c.r, c.g), c.b);
+    float x = max(max(c.r, c.g), c.b);
+    if (n < 0.0) c = l + (c - l) * l / max(l - n, 1e-6);
+    if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 1e-6);
+    return c;
+}
+vec3 setLum(vec3 c, float l) { return clipColor(c + (l - lum(c))); }
+float sat(vec3 c) { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
+vec3 setSat(vec3 c, float s) {
+    float mx = max(max(c.r, c.g), c.b);
+    float mn = min(min(c.r, c.g), c.b);
+    return mx > mn ? (c - mn) * s / (mx - mn) : vec3(0.0);
+}
+float burn(float b, float s) {
+    if (b >= 1.0) return 1.0;
+    if (s <= 0.0) return 0.0;
+    return 1.0 - min(1.0, (1.0 - b) / s);
+}
+float dodge(float b, float s) {
+    if (b <= 0.0) return 0.0;
+    if (s >= 1.0) return 1.0;
+    return min(1.0, b / (1.0 - s));
+}
+float hardLight(float b, float s) {
+    return s <= 0.5 ? b * 2.0 * s : b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0);
+}
+float softLight(float b, float s) {
+    if (s <= 0.5) return b - (1.0 - 2.0 * s) * b * (1.0 - b);
+    float d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : sqrt(b);
+    return b + (2.0 * s - 1.0) * (d - b);
+}
+vec3 blendColor(vec3 b, vec3 s, int mode) {
+    if (mode == 1) return min(b, s);
+    if (mode == 2) return b * s;
+    if (mode == 3) return vec3(burn(b.r, s.r), burn(b.g, s.g), burn(b.b, s.b));
+    if (mode == 4) return max(b + s - 1.0, 0.0);
+    if (mode == 5) return max(b, s);
+    if (mode == 6) return b + s - b * s;
+    if (mode == 7) return vec3(dodge(b.r, s.r), dodge(b.g, s.g), dodge(b.b, s.b));
+    if (mode == 8) return min(b + s, 1.0);
+    if (mode == 9) return vec3(hardLight(s.r, b.r), hardLight(s.g, b.g), hardLight(s.b, b.b));
+    if (mode == 10) return vec3(softLight(b.r, s.r), softLight(b.g, s.g), softLight(b.b, s.b));
+    if (mode == 11) return vec3(hardLight(b.r, s.r), hardLight(b.g, s.g), hardLight(b.b, s.b));
+    if (mode == 12) return abs(b - s);
+    if (mode == 13) return b + s - 2.0 * b * s;
+    if (mode == 14) return max(b - s, 0.0);
+    if (mode == 15) return setLum(setSat(s, sat(b)), lum(b));
+    if (mode == 16) return setLum(setSat(b, sat(s)), lum(b));
+    if (mode == 17) return setLum(s, lum(b));
+    if (mode == 18) return setLum(b, lum(s));
+    return s;
+}
+
+void main() {
+    vec4 base = texture(baseTexture, TexCoord);
+    vec2 p = vec2(TexCoord.x, 1.0 - TexCoord.y) * canvasSize;
+    vec2 d = p - position;
+    float c = cos(rotation);
+    float sn = sin(rotation);
+    vec2 q = vec2(c * d.x + sn * d.y, -sn * d.x + c * d.y);
+    vec2 size = max(fitSize * scale, vec2(1e-6));
+    vec2 uv = anchor + q / size;
+    vec2 edge = min(uv, 1.0 - uv) * size;
+    float coverage = clamp(min(edge.x, edge.y) + 0.5, 0.0, 1.0);
+    if (coverage <= 0.0 || opacity <= 0.0) {
+        FragColor = base;
+        return;
+    }
+    vec4 src = texture(layerTexture, vec2(uv.x, 1.0 - uv.y));
+    float as = clamp(src.a * opacity * coverage, 0.0, 1.0);
+    float ab = base.a;
+    vec3 cs = clamp(src.rgb, 0.0, 1.0);
+    vec3 cb = clamp(base.rgb, 0.0, 1.0);
+    vec3 mixed = blendMode == 0 ? cs : clamp(blendColor(cb, cs, blendMode), 0.0, 1.0);
+    vec3 blended = (1.0 - ab) * cs + ab * mixed;
+    float ao = as + ab * (1.0 - as);
+    vec3 co = as * blended + ab * cb * (1.0 - as);
+    FragColor = ao > 0.0 ? vec4(co / ao, ao) : vec4(0.0);
+}
+)";

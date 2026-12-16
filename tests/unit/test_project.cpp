@@ -1,4 +1,6 @@
 #include "core/project.h"
+#include "core/effectmasks.h"
+#include "core/labels.h"
 #include "engine/pluginmanager.h"
 #include <cassert>
 #include <cmath>
@@ -72,10 +74,12 @@ void testProjectSerialization() {
     mask.mode = MaskMode::Difference;
     mask.inverted = true;
     mask.feather = 12.0;
-    mask.targetEffectIds.push_back(effect.instanceId);
     mask.posXCurve.insertKeyframe(1.0, 0.4);
     mask.points.push_back({0.2f, 0.3f, -0.02f, 0.0f, 0.03f, 0.01f});
     c1.masks.push_back(mask);
+    // The effect runs outside the person; it also references the clip's
+    // tracked-subject mask.
+    c1.effects.front().maskRefs = {{"mask_person", true}, {"@tracked", false}};
     t1.clips.push_back(c1);
 
     ProjectTransition tr;
@@ -109,7 +113,10 @@ void testProjectSerialization() {
     assert(proj.getTracks()[0].clips[0].masks[0].shapeType == MaskShapeType::Bezier);
     assert(proj.getTracks()[0].clips[0].masks[0].mode == MaskMode::Difference);
     assert(proj.getTracks()[0].clips[0].masks[0].inverted);
-    assert(proj.getTracks()[0].clips[0].masks[0].targetEffectIds[0] == "effect_pixel_sorter_1");
+    const auto& loadedRefs = proj.getTracks()[0].clips[0].effects[0].maskRefs;
+    assert(loadedRefs.size() == 2);
+    assert(loadedRefs[0].maskId == "mask_person" && loadedRefs[0].outside);
+    assert(loadedRefs[1].maskId == "@tracked" && !loadedRefs[1].outside);
     assert(proj.getTracks()[0].clips[0].masks[0].posXCurve.evaluate(1.0) == 0.4);
     assert(proj.getTracks()[0].clips[0].masks[0].points[0].outHandleX == 0.03f);
     assert(proj.getTracks()[0].type == TimelineTrackType::Video);
@@ -177,9 +184,10 @@ void testAudioTrackAndLegacyCompatibility() {
     assert(loadedLegacyClip.useClipEffects);
     assert(loadedLegacyClip.effects[0].instanceId == "clip_old_effect_0");
     assert(loadedLegacyClip.effects[1].instanceId == "clip_old_effect_1");
-    assert(loadedLegacyClip.masks[0].targetEffectIds.size() == 2);
-    assert(loadedLegacyClip.masks[0].targetEffectIds[0] == "clip_old_effect_0");
-    assert(loadedLegacyClip.masks[0].targetEffectIds[1] == "clip_old_effect_1");
+    // A legacy plugin-id target becomes a reference on every matching instance.
+    for (const auto& effect : loadedLegacyClip.effects) {
+        assert(effect.maskRefs.size() == 1 && effect.maskRefs[0].maskId == "legacy_mask" && !effect.maskRefs[0].outside);
+    }
     QFile::remove(QString::fromStdString(legacyPath));
     std::cout << "[PASS] testAudioTrackAndLegacyCompatibility\n";
 }
@@ -403,7 +411,6 @@ void testMaskAndTrackPersistence() {
     MaskPath::setKeyframe(mask.pathKeyframes, 1.0, mask.points);
     MaskPath::setKeyframe(mask.pathKeyframes, 3.0, moved, InterpolationMode::Bezier);
     mask.featherCurve.insertKeyframe(2.0, 12.0);
-    mask.targetEffectIds = {"fx-1"};
     mask.excludeRegion = true;
     clip.masks.push_back(mask);
     track.clips.push_back(clip);
@@ -445,6 +452,201 @@ void testMaskAndTrackPersistence() {
     assert(!legacy.clips[0].masks[0].excludeRegion);
     proj.clear();
     std::cout << "[PASS] testMaskAndTrackPersistence\n";
+}
+
+void testEffectMaskReferences() {
+    using namespace EffectMasks;
+    ClipMask a;
+    a.id = "a";
+    ClipMask b;
+    b.id = "b";
+    b.excludeRegion = true; // "effects off" by default
+    ClipMask cut;
+    cut.id = "cut";
+    cut.maskSourceClip = true;
+    const std::vector<ClipMask> masks = {a, b, cut};
+
+    // Without effects, a new effect starts with every effect mask (never a
+    // clip cut-out), each with its default.
+    std::vector<AppliedEffect> effects;
+    auto refs = inheritedRefs(effects, masks);
+    assert(refs.size() == 2 && refs[0] == (EffectMaskRef{"a", false}) && refs[1] == (EffectMaskRef{"b", true}));
+
+    // New masks limit every effect; usage and "All effects" follow.
+    effects.resize(2);
+    effects[0].instanceId = "fx1";
+    effects[1].instanceId = "fx2";
+    useInAll(effects, a);
+    assert(usedByAll(effects, "a") && usage(effects, "a") == Usage::Inside);
+    useInAll(effects, cut);
+    assert(usage(effects, "cut") == Usage::None);
+    setRef(effects[1], "a", true, true);
+    assert(usage(effects, "a") == Usage::Mixed);
+    // Inherit only what every effect uses; mixed polarity falls back to the default.
+    refs = inheritedRefs(effects, masks);
+    assert(refs.size() == 1 && refs[0] == (EffectMaskRef{"a", false}));
+    setPolarity(effects, "a", true);
+    assert(usage(effects, "a") == Usage::Outside);
+    assert(inheritedRefs(effects, masks) == (std::vector<EffectMaskRef>{{"a", true}}));
+
+    // Only enabled effect masks that exist are active, in mask order.
+    setRef(effects[0], "b", true, false);
+    setRef(effects[0], "missing", true, false);
+    std::vector<ClipMask> offB = masks;
+    offB[1].enabled = false;
+    assert(activeRefs(effects[0], masks).size() == 2 && activeRefs(effects[0], offB).size() == 1);
+
+    // Duplicate, rename and remove keep the references consistent.
+    copyMask(effects, "a", "a2");
+    assert(findRef(effects[0], "a2") && findRef(effects[0], "a2")->outside);
+    renameMasks(effects, {{"a", "a_dup"}});
+    assert(!findRef(effects[0], "a") && findRef(effects[0], "a_dup"));
+    removeMask(effects, "a_dup");
+    assert(usage(effects, "a_dup") == Usage::None);
+
+    // The tracked-subject reference: inherited when every shader effect has
+    // it, or, without effects, when the clip's subject mask is on.
+    std::vector<const AppliedEffect*> none;
+    bool outside = true;
+    assert(inherits(none, kTrackedSubjects, true, false, &outside) && !outside);
+    assert(!inherits(none, kTrackedSubjects, false, false, &outside));
+    AppliedEffect tracked;
+    setRef(tracked, kTrackedSubjects, true, true);
+    AppliedEffect plain;
+    assert(inherits({&tracked}, kTrackedSubjects, false, false, &outside) && outside);
+    assert(!inherits({&tracked, &plain}, kTrackedSubjects, true, false, &outside));
+
+    // Legacy targets: empty = every effect; ids match instances or plugins.
+    std::vector<AppliedEffect> legacy(3);
+    legacy[0].instanceId = "i0";
+    legacy[0].pluginId = "blur";
+    legacy[1].instanceId = "i1";
+    legacy[1].pluginId = "glow";
+    legacy[2].instanceId = "i2";
+    legacy[2].pluginId = "blur";
+    migrateLegacyTargets(legacy, b, {});
+    assert(findRef(legacy[0], "b") && findRef(legacy[1], "b") && findRef(legacy[2], "b")->outside);
+    migrateLegacyTargets(legacy, a, {"blur", "i1"});
+    assert(findRef(legacy[0], "a") && findRef(legacy[1], "a") && findRef(legacy[2], "a"));
+    migrateLegacyTargets(legacy, a, {"none"});
+    migrateLegacyTargets(legacy, cut, {});
+    assert(!findRef(legacy[0], "cut"));
+    std::cout << "[PASS] testEffectMaskReferences\n";
+}
+
+void testLegacyTrackedSubjectMaskMigrates() {
+    // Before references, a clip's tracked-subject mask limited every effect
+    // whenever it was on. Old files keep that; new files keep what is saved.
+    auto& proj = Project::instance();
+    QJsonObject effect;
+    effect["pluginId"] = "gaussian_blur";
+    QJsonObject clip;
+    clip["id"] = "scanned";
+    clip["effects"] = QJsonArray{effect};
+    clip["detectionScan"] = QJsonObject{{"effectMask", QJsonObject{{"enabled", true}}}};
+    QJsonObject track;
+    track["id"] = 1;
+    track["clips"] = QJsonArray{clip};
+    QJsonObject root;
+    root["tracks"] = QJsonArray{track};
+    proj.clear();
+    proj.fromJson(root);
+    const auto& migrated = proj.getTracks()[0].clips[0].effects[0];
+    assert(EffectMasks::findRef(migrated, EffectMasks::kTrackedSubjects));
+
+    proj.getTracks()[0].clips[0].effects[0].maskRefs.clear();
+    const QJsonObject saved = proj.toJson();
+    assert(saved.value("maskReferences").toInt() == 1);
+    proj.clear();
+    proj.fromJson(saved);
+    assert(proj.getTracks()[0].clips[0].effects[0].maskRefs.empty());
+    proj.clear();
+    std::cout << "[PASS] testLegacyTrackedSubjectMaskMigrates\n";
+}
+
+void testNamesColorsAndMarkers() {
+    // Label colours: normalised hex, Premiere's names, cycling mask colours.
+    assert(Labels::normalized("#a690e0") == "#A690E0");
+    assert(Labels::normalized("a690e0") == "#A690E0");
+    assert(Labels::normalized("#12345").empty() && Labels::normalized("#GG0000").empty() && Labels::normalized("").empty());
+    assert(Labels::nameFor("#a690e0") == "Violet" && Labels::nameFor("#123456").empty());
+    assert(Labels::kPalette.size() == 16);
+    std::vector<std::string> used;
+    const auto isUsed = [&used](const std::string& hex) { return std::find(used.begin(), used.end(), hex) != used.end(); };
+    const std::string first = Labels::nextMaskColor(0, isUsed);
+    used.push_back(first);
+    const std::string second = Labels::nextMaskColor(1, isUsed);
+    assert(first == Labels::kMaskCycle[0] && second != first);
+    used = {Labels::kMaskCycle[1]};
+    assert(Labels::nextMaskColor(1, isUsed) == Labels::kMaskCycle[2]); // skips a colour already in use
+
+    auto& proj = Project::instance();
+    proj.clear();
+    TimelineTrack track;
+    track.id = 1;
+    track.name = "Interview";
+    track.color = "#29D698";
+    ProjectClip clip;
+    clip.id = "c1";
+    clip.name = "Take 3";
+    clip.label = "#F76FA4";
+    clip.sourceDuration = 4.0;
+    AppliedEffect effect;
+    effect.instanceId = "fx";
+    effect.pluginId = "solarize";
+    effect.name = "Glow pass";
+    clip.effects.push_back(effect);
+    ClipMask mask;
+    mask.id = "m1";
+    mask.name = "Face";
+    mask.color = "#E2E264";
+    clip.masks.push_back(mask);
+    track.clips.push_back(clip);
+    proj.getTracks().push_back(track);
+    proj.getMarkers() = {
+        {"mk2", 3.5, "Chorus", "", "#EDA63B", 2.0},
+        {"mk1", 1.25, "Intro", "Start the cold open here", ""},
+    };
+    proj.sortMarkers();
+    assert(proj.getMarkers().front().id == "mk1");
+
+    const QJsonObject json = proj.toJson();
+    proj.clear();
+    assert(proj.getMarkers().empty());
+    proj.fromJson(json);
+    const auto& loadedTrack = proj.getTracks().at(0);
+    assert(loadedTrack.name == "Interview" && loadedTrack.color == "#29D698");
+    const auto& loadedClip = loadedTrack.clips.at(0);
+    assert(loadedClip.label == "#F76FA4" && loadedClip.name == "Take 3");
+    assert(loadedClip.effects.at(0).name == "Glow pass");
+    assert(loadedClip.masks.at(0).color == "#E2E264" && loadedClip.masks.at(0).name == "Face");
+    const auto& markers = proj.getMarkers();
+    assert(markers.size() == 2);
+    assert(markers[0].id == "mk1" && markers[0].time == 1.25 && markers[0].name == "Intro" &&
+           markers[0].comment == "Start the cold open here" && markers[0].color.empty());
+    assert(markers[1].id == "mk2" && markers[1].color == "#EDA63B" && markers[1].comment.empty());
+    // A range marker keeps its duration; a point marker writes none.
+    assert(markers[1].duration == 2.0 && markers[0].duration == 0.0);
+    for (const QJsonValue& value : json.value("markers").toArray()) {
+        const QJsonObject markerObj = value.toObject();
+        assert(markerObj.contains("duration") == (markerObj.value("id").toString() == "mk2"));
+    }
+
+    // Unset values stay out of the file; bad colours load as the default.
+    QJsonObject root = json;
+    QJsonArray tracks = root.value("tracks").toArray();
+    QJsonObject trackObj = tracks[0].toObject();
+    assert(trackObj.value("color").toString() == "#29D698");
+    trackObj["color"] = "not a colour";
+    tracks[0] = trackObj;
+    root["tracks"] = tracks;
+    root["markers"] = QJsonArray{QJsonObject{{"time", -4.0}}};
+    proj.clear();
+    proj.fromJson(root);
+    assert(proj.getTracks().at(0).color.empty());
+    assert(proj.getMarkers().size() == 1 && proj.getMarkers()[0].time == 0.0 && !proj.getMarkers()[0].id.empty());
+    proj.clear();
+    std::cout << "[PASS] testNamesColorsAndMarkers\n";
 }
 
 void testCutRetimesMaskAnimation() {
@@ -497,9 +699,9 @@ void testLayerEffectsAndMasksPersist() {
     ClipMask mask;
     mask.id = "layer-mask";
     mask.shapeType = MaskShapeType::Ellipse;
-    mask.targetEffectIds = {"layer-fx"};
     mask.posXCurve.insertKeyframe(12.0, 0.3); // timeline time
     track.layerMasks.push_back(mask);
+    track.layerEffects.front().maskRefs = {{"layer-mask", false}};
     proj.getTracks().push_back(track);
 
     const QJsonObject json = proj.toJson();
@@ -507,7 +709,8 @@ void testLayerEffectsAndMasksPersist() {
     proj.fromJson(json);
     const auto& loaded = proj.getTracks().at(0);
     assert(loaded.layerEffects.size() == 1 && loaded.layerEffects[0].instanceId == "layer-fx");
-    assert(loaded.layerMasks.size() == 1 && loaded.layerMasks[0].targetEffectIds.front() == "layer-fx");
+    assert(loaded.layerMasks.size() == 1 && loaded.layerMasks[0].id == "layer-mask");
+    assert(loaded.layerEffects[0].maskRefs.size() == 1 && loaded.layerEffects[0].maskRefs[0].maskId == "layer-mask");
     assert(loaded.layerMasks[0].posXCurve.getKeyframes().front().time == 12.0);
     assert(loaded.effects.empty()); // legacy template list stays separate
 
@@ -537,6 +740,78 @@ void testRetiredDatamoshTransitionMigrates() {
     std::cout << "[PASS] testRetiredDatamoshTransitionMigrates\n";
 }
 
+void testClipTransformModel() {
+    ClipTransform t;
+    assert(t.isDefault() && t.toJson().isEmpty() && t.sample(0.0).isIdentity());
+    t.values[ClipTransform::Scale] = 50.0;
+    t.values[ClipTransform::Rotation] = 30.0;
+    t.blend = BlendMode::Screen;
+    t.setAnimated(ClipTransform::Opacity, true, 0.0); // key at 0 s, 100%
+    t.curves[ClipTransform::Opacity].insertKeyframe(2.0, 0.0);
+    const ClipTransform::Sample s = t.sample(1.0);
+    assert(std::abs(s.opacity - 0.5) < 1e-6 && std::abs(s.scaleX - 0.5) < 1e-9 && std::abs(s.scaleY - 0.5) < 1e-9);
+    assert(s.blend == BlendMode::Screen && std::abs(s.rotation - 30.0) < 1e-9 && !s.isIdentity());
+    // Non-uniform scale uses Scale Width for x.
+    t.uniformScale = false;
+    t.values[ClipTransform::ScaleWidth] = 200.0;
+    assert(std::abs(t.sample(0.0).scaleX - 2.0) < 1e-9 && std::abs(t.sample(0.0).scaleY - 0.5) < 1e-9);
+    // Values are clamped to the property range.
+    ClipTransform wild;
+    wild.values[ClipTransform::Opacity] = 400.0;
+    assert(wild.at(ClipTransform::Opacity, 0.0) == 100.0);
+
+    // JSON keeps only what differs from the defaults.
+    const QJsonObject json = t.toJson();
+    assert(json.contains("scale") && json.contains("rotation") && json.contains("opacityKeys") && !json.contains("positionX"));
+    assert(json.value("blend").toString() == "screen" && json.value("uniformScale").toBool(true) == false);
+    const ClipTransform back = ClipTransform::fromJson(json);
+    assert(back.values[ClipTransform::Scale] == 50.0 && back.blend == BlendMode::Screen && !back.uniformScale);
+    assert(back.curves[ClipTransform::Opacity].getKeyframes().size() == 2 && std::abs(back.at(ClipTransform::Opacity, 1.0) - 50.0) < 1e-6);
+    // Unknown blend names load as Normal; non-finite values as defaults.
+    QJsonObject odd;
+    odd["blend"] = "nonsense";
+    odd["scale"] = QJsonValue(std::nan(""));
+    const ClipTransform oddBack = ClipTransform::fromJson(odd);
+    assert(oddBack.blend == BlendMode::Normal);
+
+    // A split: the right half's content time starts at the cut, so its keys
+    // move back (the picture keeps its animation).
+    ProjectClip clip;
+    clip.id = "c";
+    clip.mediaId = "m";
+    clip.sourceDuration = 4.0;
+    clip.transform = ClipTransform{};
+    clip.transform.setAnimated(ClipTransform::Opacity, true, 0.0);
+    clip.transform.curves[ClipTransform::Opacity].insertKeyframe(2.0, 0.0);
+    TimelineTrack track;
+    track.id = 1;
+    track.clips.push_back(clip);
+    std::vector<TimelineTrack> tracks{track};
+    splitClipsAt(tracks, 1.0);
+    assert(tracks[0].clips.size() == 2);
+    const ProjectClip& left = tracks[0].clips[0];
+    const ProjectClip& right = tracks[0].clips[1];
+    assert(std::abs(left.transform.at(ClipTransform::Opacity, 0.5) - 75.0) < 1e-6);
+    assert(std::abs(right.transform.at(ClipTransform::Opacity, 0.0) - 50.0) < 1e-6);
+    assert(std::abs(right.transform.at(ClipTransform::Opacity, 1.0) - 0.0) < 1e-6);
+
+    // Projects keep the transform and the sequence settings.
+    Project& proj = Project::instance();
+    proj.clear();
+    proj.getTracks() = tracks;
+    proj.sequence().width = 1080;
+    proj.sequence().height = 1920;
+    proj.sequence().fps = 29.97;
+    const QJsonObject root = proj.toJson();
+    proj.clear();
+    assert(proj.sequence().isAutomatic());
+    proj.fromJson(root);
+    assert(proj.sequence().width == 1080 && proj.sequence().height == 1920 && std::abs(proj.sequence().fps - 29.97) < 1e-9);
+    assert(proj.getTracks()[0].clips[1].transform.animated(ClipTransform::Opacity));
+    proj.clear();
+    std::cout << "[PASS] testClipTransformModel\n";
+}
+
 int main() {
     std::cout << "=== Running Project Serialization and Cut Precision Unit Tests ===\n";
     testProjectSaveFailure();
@@ -550,6 +825,10 @@ int main() {
     testMaskAndTrackPersistence();
     testCutRetimesMaskAnimation();
     testLayerEffectsAndMasksPersist();
+    testEffectMaskReferences();
+    testLegacyTrackedSubjectMaskMigrates();
+    testNamesColorsAndMarkers();
+    testClipTransformModel();
     std::cout << "=== All Project Tests Passed ===\n";
     return 0;
 }

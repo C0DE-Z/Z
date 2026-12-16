@@ -47,6 +47,8 @@ set(Z_SOURCES
     src/core/shortcutmanager.cpp
     src/core/audiotimeline.cpp
     src/core/timelineedit.cpp
+    src/core/edl.cpp
+    src/core/autoduck.cpp
     src/media/mediaimporter.cpp
     src/media/mediaexporter.cpp
     src/media/exportencoder.cpp
@@ -61,13 +63,32 @@ set(Z_SOURCES
     src/engine/videoengine.cpp
     src/engine/audioengine.cpp
     src/engine/audiosource.cpp
+    src/engine/audiovoice.cpp
+    src/engine/waveformcache.cpp
+    src/engine/thumbnailcache.cpp
+    src/engine/generators.cpp
+    src/engine/scenedetect.cpp
+    src/engine/stabilizer.cpp
+    src/engine/lut.cpp
+    src/engine/loudness.cpp
+    src/engine/audiofx.cpp
     src/engine/glwidget.cpp
     src/engine/maskgenerator.cpp
     src/engine/shaders.cpp
     src/ui/mainwindow.cpp
     src/ui/mainwindow_docks.cpp
+    src/ui/mainwindow_editing.cpp
+    src/ui/mainwindow_compositing.cpp
+    src/ui/mainwindow_media.cpp
     src/ui/vector_icons.cpp
     src/ui/components/timeline.cpp
+    src/ui/components/programmonitor.cpp
+    src/ui/components/motionpanel.cpp
+    src/ui/components/generatorpanel.cpp
+    src/ui/components/audiomixerpanel.cpp
+    src/ui/components/sourcemonitor.cpp
+    src/ui/components/transformoverlay.cpp
+    src/ui/components/scopespanel.cpp
     src/ui/components/inspector.cpp
     src/ui/components/effectsbrowser.cpp
     src/ui/components/mediapool.cpp
@@ -87,7 +108,14 @@ set(Z_HEADERS
     src/core/recovery.h
     src/core/shortcutmanager.h
     src/core/audiotimeline.h
+    src/core/clipenvelope.h
+    src/core/cliptime.h
+    src/core/cliptransform.h
     src/core/timelineedit.h
+    src/core/edl.h
+    src/core/autoduck.h
+    src/core/silence.h
+    src/core/audiotransitions.h
     src/media/mediaimporter.h
     src/media/mediaexporter.h
     src/media/exportencoder.h
@@ -104,6 +132,17 @@ set(Z_HEADERS
     src/engine/videoengine.h
     src/engine/audioengine.h
     src/engine/audiosource.h
+    src/engine/audiovoice.h
+    src/engine/waveformcache.h
+    src/engine/thumbnailcache.h
+    src/engine/generators.h
+    src/engine/scenedetect.h
+    src/engine/stabilizer.h
+    src/engine/lut.h
+    src/engine/ffmpeglock.h
+    src/engine/loudness.h
+    src/engine/audiofx.h
+    src/core/audioeffects.h
     src/engine/glwidget.h
     src/engine/maskgenerator.h
     src/engine/compositing.h
@@ -114,6 +153,13 @@ set(Z_HEADERS
     src/ui/thememanager.h
     src/ui/launchscreen.h
     src/ui/components/timeline.h
+    src/ui/components/programmonitor.h
+    src/ui/components/motionpanel.h
+    src/ui/components/generatorpanel.h
+    src/ui/components/audiomixerpanel.h
+    src/ui/components/sourcemonitor.h
+    src/ui/components/transformoverlay.h
+    src/ui/components/scopespanel.h
     src/ui/components/inspector.h
     src/ui/components/effectsbrowser.h
     src/ui/components/mediapool.h
@@ -183,8 +229,18 @@ set_target_properties(z PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
-# 5. Automated Tests
-enable_testing()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+# 5. Automated Tests (unit tests, editor tests, benchmarks). Packaging builds
+# (deploy.bat, the release workflow) turn this off: they only need the app,
+# and skipping the test executables roughly halves a clean build.
+option(Z_BUILD_TESTS "Build the unit tests, editor tests and benchmarks" ON)
+if(Z_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+    enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(WIN32 AND OpenCV_FOUND AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Rr][Mm]")
+    option(Z_DIRECTML "Enable ONNX Runtime DirectML for Windows x64 YOLO" ON)
+    if(Z_DIRECTML)
+        include(DirectML)
+    endif()
 endif()

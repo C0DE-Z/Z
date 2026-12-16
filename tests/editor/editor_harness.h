@@ -62,6 +62,9 @@ public:
     // sees every modal widget first and returns true if it handled it.
     void setDialogPolicy(DialogPolicy policy) { dialogPolicy = policy; }
     void setDialogHandler(std::function<bool(QWidget*)> handler) { customHandler = std::move(handler); }
+    // Popups (context menus) go to this handler first; true: handled. Unhandled
+    // popups are closed and logged.
+    void setPopupHandler(std::function<bool(QWidget*)> handler) { popupHandler = std::move(handler); }
     const QStringList& dialogLog() const { return dialogs; }
     void clearDialogLog() { dialogs.clear(); }
 
@@ -76,11 +79,35 @@ public:
     QPoint clipPoint(int trackIndex, int clipIndex, double offsetSeconds = -1.0) const;
     QPoint rulerPoint(double timelineTime) const;
     QPoint clipEdgePoint(int trackIndex, int clipIndex, bool rightEdge) const;
+    int clipBodyY(int trackIndex, const ProjectClip& clip) const;
+    // Audio controls on the timeline (Timeline friend access).
+    int timeX(double timelineTime) const;
+    QPoint fadeHandlePoint(int trackIndex, int clipIndex, bool fadeIn) const;
+    int volumeLineY(int trackIndex, int clipIndex, double db) const;
+    int speedLineY(int trackIndex, int clipIndex, double speed) const;
+    QPoint headerButtonPoint(int trackIndex, const QString& button) const;
+    QPoint headerFaderKnob(int trackIndex) const;
+    QPoint trackResizePoint(int trackIndex) const;
+    QPoint masterFaderKnob() const;
+    float trackMeterLevel(int trackIndex) const;
+    float masterMeterLevel() const;
+    void doubleClick(QWidget* target, const QPoint& pos, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
+    void keyPress(QWidget* target, int key, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
     void click(QWidget* target, const QPoint& pos);
+    void rightClick(QWidget* target, const QPoint& pos);
     // Press at `from`, move to `to` in a few steps, release (with modifiers).
     void drag(QWidget* target, const QPoint& from, const QPoint& to, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
     void clickWith(QWidget* target, const QPoint& pos, Qt::KeyboardModifiers modifiers);
     void editCommand(const QString& command) { w.runEditCommand(command); }
+    void extendEdit() { w.extendSelectedEdit(); }
+    bool exportMarkers(const QString& path, QString* message) { return w.exportMarkersFile(path, message); }
+    bool removeSilence(const std::set<std::string>& clips, const Silence::Options& options, QString* message) {
+        return w.removeSilence(clips, options, message);
+    }
+    void moveSelectionToTrack(int steps) { w.moveSelectionToTrack(steps); }
+    MotionPanel* motionPanel() const { return w.motionPanel; }
+    QDockWidget* effectControlsDock() const { return w.effectControlsDock; }
+    void refreshMotionPanel() { w.refreshMotionPanel(); }
     void deleteSelection() { w.deleteSelectedClip(); }
     QAction* undo() const { return w.undoAct; }
 
@@ -103,6 +130,7 @@ public:
     QAction* stepForwardAction() const { return w.stepFwdAct; }
     QAction* saveAction() const { return w.saveAct; }
     void selectClip(int track, int clip) { w.selectClip(track, clip); }
+    void markRange(double start, double end) { w.markIn = start; w.markOut = end; }
     void refreshEffects() {
         w.refreshActiveEffectsList();
         w.syncEffectStackToRenderer();
@@ -118,6 +146,11 @@ public:
         return w.datamoshProxyInProgress.contains(mediaId) || VideoEngine::instance().hasDatamoshPacketSource(mediaId);
     }
     QString activeEffectsText() const;
+    // The "applies to" dropdown of an Active Effects row, and picking one of
+    // its options by key ("whole", "in:<mask id>", "out:<mask id>",
+    // "tracked:in", "layer", "clip", ...) as the user would.
+    class QComboBox* effectRegionCombo(int row) const;
+    bool chooseEffectRegion(int row, const QString& key);
     bool projectModified() { w.updateProjectModifiedState(); return w.projectModified; }
     QString currentProjectPath() const { return w.currentProjectPath; }
     // Marks the current state as saved so closing doesn't prompt.
@@ -141,10 +174,92 @@ public:
     void duplicateTrack() { w.duplicateSelectedTrack(); }
     // What a completed drag in the preview does (interactive drawing aside).
     void createMask() { w.createCustomMaskFromPreview(MaskShapeType::Ellipse, 0.5, 0.5, 0.3, 0.3); }
+    void addMask(MaskShapeType shape, double x, double y, double scaleX, double scaleY) {
+        w.createCustomMaskFromPreview(shape, x, y, scaleX, scaleY);
+    }
+    void removeSelectedMask() { w.removeSelectedCustomMask(); }
+    void duplicateSelectedMask() { w.duplicateSelectedCustomMask(); }
+    class QListWidget* maskList() const { return w.customMaskList; }
+    class QComboBox* maskTargetCombo() const { return w.customMaskTargetCombo; }
+    class QComboBox* maskEffectActionCombo() const { return w.customMaskEffectActionCombo; }
+    class QComboBox* effectScopeCombo() const { return w.effectScopeCombo; }
+    // Names, colours and markers.
+    void setTrackColor(int trackIndex, const std::string& hex) {
+        w.selectTrackIndex(trackIndex);
+        w.setSelectedTrackColor(hex);
+    }
+    void setClipLabel(const std::string& hex);
+    void selectLabelGroup(int trackIndex, int clipIndex);
+    void setMaskColor(const std::string& hex) { w.setSelectedMaskColor(hex); }
+    void renameEffect(const QString& instanceId) { w.renameEffect(instanceId); }
+    void addMarker(double time) { w.addMarkerAt(time); }
+    void editMarker(const QString& markerId) { w.editMarker(markerId); }
+    void jumpToMarker(int direction) { w.jumpToMarker(direction); }
+    void setInOutToMarker(const QString& markerId) { w.setInOutToMarker(markerId); }
+    QPoint markerPoint(const TimelineMarker& marker) const;
+    QPoint trackNamePoint(int trackIndex) const;
     void keyframeMask() { w.keyframeSelectedMaskTransform(); }
+    // Premiere editing basics.
+    void rippleDeleteGap(int trackIndex, double gapStart, double gapEnd) { w.rippleDeleteGap(trackIndex, gapStart, gapEnd); }
+    bool exportFrameTo(const QString& path, QString* error = nullptr) { return w.exportFrameTo(path, error); }
+    QString activeClipId() const { return w.activeClipId; }
+    double markInPoint() const { return w.markIn; }
+    double markOutPoint() const { return w.markOut; }
+    std::vector<std::string> audibleClipIds() const {
+        std::vector<std::string> ids;
+        for (const auto& segment : w.lastAudioTimeline) ids.push_back(segment.clipId);
+        return ids;
+    }
+    // File > New items (text, matte, bars, leader, adjustment layer) and
+    // Sequence > Apply Default Video Transition.
+    QString addGenerator(const std::string& generator, const QJsonObject& settings = {}) {
+        return w.addGeneratorClip(generator, settings);
+    }
+    void applyDefaultTransition() { w.applyDefaultTransition(); }
+    class TransformOverlay* transformOverlay() const { return w.transformOverlay; }
+    class ScopesPanel* scopesPanel() const { return w.scopesPanel; }
+    class AudioMixerPanel* audioMixer() const { return w.audioMixerPanel; }
+    class QDockWidget* audioMixerDock() const { return w.audioMixerDock; }
+    std::vector<AudioTimelineSegment> audibleSegments() const { return w.lastAudioTimeline; }
+    AudioBusConfig audibleBuses() const { return w.lastAudioBuses; }
+    void refreshScopes() { w.refreshScopes(true); }
+    // Project panel and Source Monitor.
+    class SourceMonitor* sourceMonitor() const { return w.sourceMonitor; }
+    class MediaPool* mediaPool() const { return w.mediaPool; }
+    void openInSourceMonitor(const QString& mediaId) { w.openInSourceMonitor(mediaId); }
+    bool setEffectLut(const std::string& instanceId, const QString& path, QString* message) {
+        return w.setEffectLut(instanceId, path, message);
+    }
+    bool importCaptions(const QString& path, QString* message) { return w.importCaptionsFile(path, message); }
+    bool exportCaptions(const QString& path, int track, QString* message) { return w.exportCaptionsFile(path, track, message); }
+    bool exportEdl(const QString& path, QString* message) { return w.exportEdlFile(path, message); }
+    bool runAutoDuck(const std::vector<std::string>& music, const std::vector<int>& dialogue, const AutoDuck::Options& options,
+                     QString* message) {
+        return w.runAutoDuck(music, dialogue, options, message);
+    }
+    bool runStabilizer(const std::string& clipId, const Stabilizer::Options& options, QString* message) {
+        return w.runStabilizer(clipId, options, message);
+    }
+    bool runSceneDetection(const std::string& clipId, bool cuts, bool markers, double threshold, QString* message) {
+        return w.runSceneDetection(clipId, cuts, markers, threshold, message);
+    }
+    bool placeMedia(const std::string& mediaId, double in, double out, int track, double time, bool insert) {
+        return w.placeMedia(mediaId, in, out, track, time, insert, false);
+    }
     void importMedia(const QString& path) { w.importMediaFile(path); }
     bool importBusy() const { return w.importInProgress; }
     void closeWindow() { w.close(); }
+    // Tracked effect mask (Detect → Mask): true once the mask for the latest
+    // detections and settings has reached the renderer.
+    bool trackedMaskCurrent() const { return w.appliedMaskGeneration == w.maskGeneration; }
+    // The tracked subjects the mask is built from at the playhead (after
+    // class filters and hidden subjects), in detector space (y=0 at bottom).
+    const std::vector<DetectionBox>& trackedSubjects() const { return w.currentDetections; }
+    size_t rawDetectionCount() const { return w.rawCurrentDetections.size(); }
+    bool showingScan() const { return w.displayingScan; }
+    // Source time the current detections were applied for (-1: none).
+    double detectionSourceTime() const { return w.lastDetectionPlayhead; }
+    QSize detectionFrameSize() const { return QSize(w.currentDetectionFrameWidth, w.currentDetectionFrameHeight); }
 
 private:
     MainWindow& w;
@@ -157,6 +272,7 @@ private:
     QTimer dialogWatcher;
     DialogPolicy dialogPolicy = DialogPolicy::Reject;
     std::function<bool(QWidget*)> customHandler;
+    std::function<bool(QWidget*)> popupHandler;
     QStringList dialogs;
     void handleModalDialogs();
 };

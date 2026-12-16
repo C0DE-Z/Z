@@ -19,6 +19,8 @@
 #include "core/recovery.h"
 #include "core/audiotimeline.h"
 #include "core/timelineedit.h"
+#include "core/autoduck.h"
+#include "core/silence.h"
 #include "media/datamoshtransition.h"
 #include "engine/glwidget.h"
 #include "ui/components/timeline.h"
@@ -26,6 +28,10 @@
 #include "ui/components/effectsbrowser.h"
 #include "ui/components/mediapool.h"
 #include "ui/components/trackcontrol.h"
+#include "ui/components/programmonitor.h"
+#include "ui/components/motionpanel.h"
+#include "ui/components/transformoverlay.h"
+#include "engine/stabilizer.h"
 #include "engine/detector.h"
 #include "engine/detectionworker.h"
 #include <QSlider>
@@ -34,6 +40,8 @@
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QProgressBar>
+#include <QTabWidget>
+#include "core/scanpages.h"
 #include <QNetworkAccessManager>
 #include <QPointer>
 #include <atomic>
@@ -46,6 +54,10 @@
 class QNetworkReply;
 class QProgressDialog;
 class QSaveFile;
+class GeneratorPanel;
+class AudioMixerPanel;
+class SourceMonitor;
+class ScopesPanel;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -110,6 +122,7 @@ private:
     qint64 lastAudioAdvanceMs = 0;
     bool playbackUsesWallClock = false;
     std::vector<AudioTimelineSegment> lastAudioTimeline;
+    AudioBusConfig lastAudioBuses;
     std::thread importThread;
     std::thread datamoshProxyThread;
     std::set<std::string> datamoshProxyInProgress;
@@ -135,6 +148,181 @@ private:
     std::string pendingPreviewClipKey;
     double pendingPreviewSourceTime = 0.0;
     void setPreviewPending(bool pending, const std::string& clipKey = {}, double sourceTime = 0.0);
+    void updateMonitorSourceSize(const std::string& clipKey);
+    // Compositing (Motion/Opacity, several video tracks).
+    struct LayerEffectSetup {
+        std::vector<AppliedEffect> shaderEffects;
+        size_t layerEffectStart = SIZE_MAX;
+        std::vector<AppliedEffect> decoderEffects;
+        size_t decoderLayerEffectStart = 0;
+        double clipTime = 0.0;
+        double contentTime = 0.0;
+    };
+    LayerEffectSetup computeLayerEffects(double time, const TimelineTrack& track, const ProjectClip& clip);
+    GLWidget::LayerComposite layerCompositeFor(const ProjectClip& clip, double time) const;
+    bool layerCoversFrame(const TimelineTrack& track, const ProjectClip& clip, const GLWidget::LayerComposite& composite) const;
+    bool clipMayHaveAlpha(const ProjectClip& clip) const;
+    bool buildUnderlay(const TimelineTrack& track, double time, GLWidget::UnderlayLayer& layer, bool& covers);
+    std::shared_ptr<const DecodedVideoFrame> underlayFrame(const std::string& clipKey, double sourceTime);
+    // True while building the layers under a generated front layer, until
+    // the first footage layer takes the (idle) background decoder.
+    bool underlayPrefetchFree = false;
+    std::shared_ptr<const DecodedVideoFrame> layerFrame(const ProjectClip& clip, double time);
+    bool clipFrameAt(const ProjectClip& clip, double timelineTime, double sourceTime, DecodedVideoFrame& out);
+    void updateCompositeLayers(double time, const TimelineTrack* topTrack, const ProjectClip* topClip, bool topIsTransition);
+    QSize sequenceFrameSize() const;
+    double sequenceFrameRate() const;
+    void refreshAutoSequenceSize();
+    void openSequenceSettings();
+    // File > New: text, color matte, bars, counting leader, adjustment layer.
+    QString addGeneratorClip(const std::string& generator, QJsonObject settings);
+    void addColorMatte();
+    void applyDefaultTransition();
+    // Sequence > Apply Default Audio Transition (Ctrl+Shift+D): a Constant
+    // Power crossfade at the audio edit nearest the playhead; also used when
+    // an audio transition is double-clicked in the Effects browser.
+    void applyDefaultAudioTransition();
+    bool applyAudioTransitionNearPlayhead(const std::string& transitionId);
+    void refreshGeneratorPanel();
+    // Saved layouts (Window > Workspaces).
+    QStringList panelNames() const;
+    void placePanelsMissingFrom(const QStringList& known);
+    bool restoreLayout(const QByteArray& state, const QVariant& docks);
+    void onGeneratorSettingsChanged(const QJsonObject& settings, const QString& what);
+    // The picture size a clip's frames have: the media's, or the sequence
+    // frame for generated clips (drawn at that size).
+    QSize clipSourceSize(const ProjectClip& clip) const;
+    GeneratorPanel* generatorPanel = nullptr;
+    QElapsedTimer generatorEditClock;
+    QString lastGeneratorEditWhat;
+    std::string lastGeneratorEditClip;
+    // History position after a gesture's undo step: any other step, undo or
+    // redo in between starts a new gesture.
+    quint64 generatorEditCounter = 0;
+    quint64 transformEditCounter = 0;
+    std::map<std::string, bool> knownAlpha;
+    // Project media, the Source Monitor and source edits (mainwindow_media.cpp).
+    SourceMonitor* sourceMonitor = nullptr;
+    QDockWidget* sourceMonitorDock = nullptr;
+    QAction* insertAct = nullptr;
+    QAction* overwriteAct = nullptr;
+    QAction* matchFrameAct = nullptr;
+    QAction* rateStretchToolAct = nullptr;
+    QAction* trackSelectForwardToolAct = nullptr;
+    QAction* trackSelectBackwardToolAct = nullptr;
+    QAction* handToolAct = nullptr;
+    QAction* zoomToolAct = nullptr;
+    QAction* pasteInsertAct = nullptr;
+    QAction* extendEditAct = nullptr;
+    QAction* moveUpAct = nullptr;
+    QAction* moveDownAct = nullptr;
+    // Extend Edit (E): the selected clips' edge nearest the playhead moves to it.
+    void extendSelectedEdit();
+    // Alt+Up / Alt+Down: the selection one track up or down (same track type).
+    void moveSelectionToTrack(int steps);
+    void createSourceMonitorPanel(QDockWidget* tabWith);
+    bool refreshMediaMetadata();
+    void refreshProjectPanel();
+    void registerImportedMedia(const std::string& id, const QString& originalPath, const QString& filePath);
+    void removeUnusedMedia();
+    bool ensureMediaLoaded(const std::string& id);
+    QImage sourceFrame(const std::string& mediaId, double time, QSize maxSize);
+    void openInSourceMonitor(const QString& mediaId);
+    // Premiere's Match Frame (F): the clip under the playhead in the Source
+    // Monitor at the same frame, with its In and Out.
+    void matchFrame();
+    // Clip > Video Options: Scale 100% (fitted) or the scale that fills the
+    // frame (cropping), for the selected video clips.
+    void scaleSelectionToFrame(bool fill);
+    // Clip > Scene Edit Detection: cut the clip (and/or add markers) at the
+    // hard cuts found in its footage.
+    void sceneEditDetection();
+    bool runSceneDetection(const std::string& clipId, bool applyCuts, bool addMarkers, double threshold, QString* message);
+    // File > Import / Export Captions (SubRip): text clips on a Captions track.
+    QJsonObject captionStyle(const QString& text) const;
+    bool importCaptionsFile(const QString& path, QString* message);
+    bool exportCaptionsFile(const QString& path, int trackIndex, QString* message);
+    void importCaptions();
+    void exportCaptions();
+    // File > Export EDL (CMX 3600): the selected (or first) video track and
+    // the first four audio tracks.
+    bool exportEdlFile(const QString& path, QString* message);
+    void exportEdl();
+    // File > Export Markers (CSV): name, comment, in, out, duration, colour.
+    bool exportMarkersFile(const QString& path, QString* message);
+    void exportMarkers();
+    // Clip menu > Auto Duck Under Dialogue (Essential Sound ducking): volume
+    // keyframes on the selected music clips wherever the dialogue tracks speak.
+    bool runAutoDuck(const std::vector<std::string>& musicClipIds, const std::vector<int>& dialogueTracks,
+                     const AutoDuck::Options& options, QString* message);
+    void autoDuckDialog();
+    // Clip menu > Audio Channels & Pan: channel routing (Fill Left / Right,
+    // Swap, Mono) and the clip's own pan for the selected audio clips.
+    bool setClipAudioChannels(const std::set<std::string>& clipIds, AudioChannelMode mode, double pan, QString* message);
+    void audioChannelsDialog();
+    // Clip menu > Remove Silence: the quiet stretches of the selected audio
+    // clips are extracted from the sequence (linked and sync-locked tracks
+    // follow), one undo step.
+    bool removeSilence(const std::set<std::string>& clipIds, const Silence::Options& options, QString* message);
+    void removeSilenceDialog();
+    // Apply LUT: the effect's .cube file.
+    bool setEffectLut(const std::string& instanceId, const QString& path, QString* message);
+    void chooseLutFile(const std::string& instanceId);
+    // Clip > Warp Stabilizer: smooth camera shake as Motion keyframes.
+    void stabilizeClip();
+    bool runStabilizer(const std::string& clipId, const Stabilizer::Options& options, QString* message);
+    void sourceEdit(bool insert);
+    // Places media `in`..`out` (out < 0: to its end) at `time` (video on
+    // `targetTrack` when it is a video track, linked audio on an audio
+    // track), as Insert or Overwrite.
+    bool placeMedia(const std::string& mediaId, double in, double out, int targetTrack, double time, bool insert,
+                    bool movePlayhead);
+    // Lumetri Scopes: the Program Monitor's picture measured.
+    ScopesPanel* scopesPanel = nullptr;
+    QDockWidget* scopesDock = nullptr;
+    QTimer* scopesTimer = nullptr;
+    quint64 scopesFrame = 0;
+    void createScopesPanel(QDockWidget* tabWith);
+    void refreshScopes(bool force);
+    // Audio Track Mixer: pan, mute/solo, faders and meters per audio track.
+    AudioMixerPanel* audioMixerPanel = nullptr;
+    QDockWidget* audioMixerDock = nullptr;
+    void createAudioMixerPanel(QDockWidget* tabWith);
+    // The loudness of the sequence mix (In to Out when marked), measured
+    // with a progress dialog and shown in the mixer.
+    bool measureSequenceLoudness(QString* message);
+    // The audio effects of a track (-1: the master): add, remove, reorder,
+    // bypass and set parameters, heard while the dialog is open; one undo step.
+    void editAudioEffects(int trackIndex);
+    // Direct manipulation of Motion in the Program Monitor.
+    TransformOverlay* transformOverlay = nullptr;
+    QDockWidget* effectControlsDock = nullptr;
+    void updateTransformOverlay();
+    void onDirectEditStarted(const QString& what);
+    void onDirectEdited(const TransformOverlay::State& state);
+    // Effect Controls: Motion and Opacity of the selected video clip.
+    MotionPanel* motionPanel = nullptr;
+    QElapsedTimer transformEditClock;
+    int lastTransformEditProperty = -1;
+    std::string lastTransformEditClip;
+    void createEffectControlsPanel(QDockWidget* tabWith);
+    ProjectClip* motionTargetClip(const TimelineTrack** trackOut = nullptr);
+    void refreshMotionPanel();
+    bool beginTransformEdit(const QString& stepName, int property);
+    void finishTransformEdit();
+    void onMotionPropertyChanged(int property, double value);
+    void onMotionAnimationToggled(int property, bool on);
+    void onMotionKeyframeToggled(int property);
+    void onMotionKeyframeNavigate(int property, int direction);
+    void onMotionUniformScale(bool uniform);
+    void onMotionBlendMode(int mode);
+    void onMotionReset(bool motion);
+    // Effect Controls keyframe lanes (keys: property and content time).
+    void onMotionKeysInterpolation(const QVector<QPair<int, double>>& keys, int command);
+    void onMotionKeysMoved(const QVector<QPair<int, double>>& keys, double delta);
+    void onMotionKeysDeleted(const QVector<QPair<int, double>>& keys);
+    QSize autoSequenceSize;
+    double autoSequenceFps = 0.0;
     void onPreviewFrameReady(const std::string& clipKey, double timestamp);
     QString currentProjectPath;
     QByteArray savedProjectSnapshot;
@@ -152,6 +340,7 @@ private:
     QString activeFilePath;
 
     GLWidget* glWidget = nullptr;
+    ProgramMonitor* programMonitor = nullptr;
     Timeline* timelinePanel = nullptr;
     Inspector* inspectorPanel = nullptr;
     EffectsBrowser* effectsBrowser = nullptr;
@@ -218,7 +407,11 @@ private:
     QCheckBox* invertMaskCheck = nullptr;
     QCheckBox* openClCheck = nullptr;
     QCheckBox* showEspLinesCheck = nullptr;
-    QCheckBox* replaceBoxesWithOutlineCheck = nullptr;
+    QCheckBox* autoMaskOnBake = nullptr;
+    QTabWidget* detectionPages = nullptr;
+    QJsonObject automaticMaskSettings() const;
+    void saveAutomaticMask();
+    void restoreAutomaticMask(const ProjectClip& clip);
     QComboBox* detectionShapeCombo = nullptr;
     QComboBox* detectionOverlayStyleCombo = nullptr;
     QComboBox* detectionColorModeCombo = nullptr;
@@ -249,6 +442,8 @@ private:
     void autoLoadSelectedYoloModel();
     void rememberYoloModel(const QString& path);
     void setDetectionClasses(const std::vector<std::string>& names, const QString& source, const QString& state);
+    // Enables only the inference sizes the loaded model can run (0 = no model).
+    void updateYoloInputSizeOptions(int modelInputSize, bool fixedInput);
     YoloModelEntry* yoloModelEntry(const QString& path);
     QLineEdit* detectionClassFilterEdit = nullptr;
     QListWidget* detectionClassList = nullptr;
@@ -256,6 +451,10 @@ private:
     QPushButton* detectionClassNone = nullptr;
     QPushButton* detectEntireClipButton = nullptr;
     QPushButton* cancelDetectionScanButton = nullptr;
+    QPushButton* pauseScanButton = nullptr;
+    QLabel* featureStatus = nullptr;
+    void followMaskPoint(bool backwards);
+    QString commitPointTrack(const DetectionWorkerResult& result);
     QLabel* detectionStatusLabel = nullptr;
     QNetworkAccessManager* modelDownloadManager = nullptr;
     QNetworkAccessManager* updateCheckManager = nullptr;
@@ -268,13 +467,21 @@ private:
     uint64_t modelLoadGeneration = 0;
     uint64_t detectionGeneration = 0;
     uint64_t maskGeneration = 0;
+    // Generation of the tracked mask currently handed to the renderer; equal to
+    // maskGeneration once the latest settings/detections are on screen.
+    uint64_t appliedMaskGeneration = 0;
     uint64_t detectionScanGeneration = 0;
     bool detectionScanInProgress = false;
     QElapsedTimer scanClock;
     QLabel* scanStatus = nullptr;
     QProgressBar* scanProgress = nullptr;
     QJsonObject pendingScan;
-    QJsonArray pendingSamples;
+    QJsonArray pendingSamples; // bounded point solve state; detector uses immutable pages
+    ScanPages::Builder pendingPages;
+    QCheckBox* everySourceFrame = nullptr;
+    QListWidget* subjectBrowser = nullptr;
+    void browseSubjects();
+    void startDetectionScan(bool marked);
     QString pendingClipId;
     bool displayingScan = false;
     ProjectClip* detectionClip(const QString& id);
@@ -311,7 +518,10 @@ private:
     qsizetype modelDownloadBytes = 0;
     bool modelDownloadInProgress = false;
 
-    QLabel* timecodeLabel = nullptr;
+    // Playhead position; click it and type a time to jump (Timecode::parse).
+    QLineEdit* timecodeLabel = nullptr;
+    void setupTimecodeField();
+    void jumpToTypedTimecode();
     QPushButton* playPauseBtn = nullptr;
     QPushButton* loopBtn = nullptr;
     QLabel* projectInfoStatusLabel = nullptr;
@@ -319,6 +529,10 @@ private:
     QTimer* renderStatsTimer = nullptr;
     int timecodeFormat = 0;
     QComboBox* playbackQualityControl = nullptr;
+    QComboBox* monitorZoomCombo = nullptr;
+    QAction* newTextAct = nullptr;
+    QAction* defaultTransitionAct = nullptr;
+    QAction* defaultAudioTransitionAct = nullptr;
     QAction* fpsOverlayAction = nullptr;
 
     QAction* importAct = nullptr;
@@ -352,6 +566,76 @@ private:
     QAction* nudgeRightAct = nullptr;
     QAction* linkAct = nullptr;
     QAction* unlinkAct = nullptr;
+    QAction* speedAct = nullptr;
+    QAction* clipAudioAct = nullptr;
+    // Named, coloured sequence markers (Premiere: M, Shift+M, Ctrl+Shift+M).
+    QAction* addMarkerAct = nullptr;
+    QAction* nextMarkerAct = nullptr;
+    QAction* prevMarkerAct = nullptr;
+    QAction* clearMarkersAct = nullptr;
+    // Premiere's editing basics: tools, ripple and range edits, navigation.
+    QAction* selectionToolAct = nullptr;
+    QAction* razorToolAct = nullptr;
+    QAction* rippleToolAct = nullptr;
+    QAction* rollingToolAct = nullptr;
+    QAction* slipToolAct = nullptr;
+    QAction* slideToolAct = nullptr;
+    QAction* groupAct = nullptr;
+    QAction* ungroupAct = nullptr;
+    QAction* frameHoldAct = nullptr;
+    QAction* insertFrameHoldAct = nullptr;
+    QAction* audioGainAct = nullptr;
+    QAction* snapAct = nullptr;
+    QAction* linkedSelectionAct = nullptr;
+    QAction* rippleDeleteAct = nullptr;
+    QAction* enableClipAct = nullptr;
+    QAction* addEditAllAct = nullptr;
+    QAction* rippleTrimPrevAct = nullptr;
+    QAction* rippleTrimNextAct = nullptr;
+    QAction* liftAct = nullptr;
+    QAction* extractAct = nullptr;
+    QAction* pasteAttributesAct = nullptr;
+    QAction* removeAttributesAct = nullptr;
+    QAction* stepFwd5Act = nullptr;
+    QAction* stepBack5Act = nullptr;
+    QAction* nextEditAct = nullptr;
+    QAction* prevEditAct = nullptr;
+    QAction* markClipAct = nullptr;
+    QAction* markSelectionAct = nullptr;
+    QAction* goToInAct = nullptr;
+    QAction* goToOutAct = nullptr;
+    QAction* exportFrameAct = nullptr;
+    // J / K / L shuttle (Premiere): play backward / stop / forward, faster on
+    // each press. Rates other than normal forward play without sound.
+    QAction* shuttleLeftAct = nullptr;
+    QAction* shuttleStopAct = nullptr;
+    QAction* shuttleRightAct = nullptr;
+    double shuttleRate = 1.0;
+    void shuttle(int direction);
+    void setPlaybackRate(double rate);
+    // History panel: the named undo steps; clicking one goes back (or
+    // forward) to it. Steps are named by the edit's status message unless
+    // the edit names itself.
+    QListWidget* historyList = nullptr;
+    bool historyNamingOpen = false;
+    void createHistoryPanel(QDockWidget* tabWith);
+    void refreshHistoryPanel();
+    void createMarkersPanel(QDockWidget* tabWith);
+    void refreshMarkersPanel();
+    void scheduleMarkersRefresh();
+    void deleteMarkers(const QStringList& markerIds);
+    void setInOutToMarker(const QString& markerId);
+    QStringList selectedPanelMarkers() const;
+    QTreeWidget* markersList = nullptr;
+    QLineEdit* markersSearch = nullptr;
+    QComboBox* markersColorFilter = nullptr;
+    bool markersRefreshScheduled = false;
+    QString markersShownSignature;
+    void watchHistoryNames();
+    // Undo (negative) or redo (positive) that many steps and refresh.
+    void stepHistory(int steps);
+    // View > Video Thumbnails.
+    void setThumbnailMode(int mode);
 
     // Tooltips that show an action's active shortcut, refreshed whenever
     // the bindings change (ShortcutManager is the only source of keys).
@@ -394,14 +678,61 @@ private:
     bool selectionDragActive = false;
     bool selectionDragUndoPending = false;
     bool trimLeftEdge = false;
+    int trimDragMode = Timeline::TrimNormal;
     std::set<std::string> currentSelection() const;
     void applySelection(const std::set<std::string>& ids, const std::string& primary);
     void syncSelectionAfterModelChange();
     void afterTimelineEdit();
     void runEditCommand(const QString& command);
     void nudgeSelection(int frames);
+    // One frame at the playhead: the front-most clip's frame rate (30 fps
+    // when there is none).
+    double frameDuration() const;
+    void stepFrames(int frames);
+    void installNavigationKeyGuard();
+    void setMarks(double in, double out);
+    // Premiere's editing commands (see TimelineEdit for the rules).
+    void rippleDeleteSelection();
+    void rippleDeleteGap(int trackIndex, double gapStart, double gapEnd);
+    void liftOrExtract(bool extract);
+    void rippleTrimToPlayhead(bool trimStart);
+    void addEditToAllTracks();
+    void razorCut(int trackIndex, double time, bool allTracks, bool alone);
+    void toggleSelectionEnabled();
+    void pasteAttributesToSelection();
+    void removeAttributesFromSelection();
+    void goToEditPoint(int direction);
+    void markClip();
+    void markSelection();
+    void exportFrame();
+    // Renders the frame at the playhead at its full size (as the video
+    // export: effects applied, flattened onto black) and writes an image.
+    bool exportFrameTo(const QString& path, QString* error = nullptr);
+    void setTimelineTool(Timeline::Tool tool);
+    void toggleSelectedTrackSyncLock();
+    void groupSelection(bool group);
+    // Add Frame Hold / Insert Frame Hold Segment at the playhead.
+    void frameHold(bool insertSegment);
+    // The video clip a playhead command acts on: the selected one under the
+    // playhead, else the front-most one there.
+    const ProjectClip* videoClipAtPlayhead() const;
+    // Premiere's Audio Gain dialog (G): set, adjust or normalize clip gain.
+    void audioGainDialog();
+    // Shows the result of a ripple/range edit (or why nothing changed).
+    bool finishRippleEdit(const TimelineEdit::RippleResult& result, const QString& done);
+    // Attribute choice dialog for Paste / Remove Attributes.
+    bool chooseAttributes(const QString& title, const ProjectClip* source, TimelineEdit::ClipAttributes& what);
+    QString lastExportFrameDir;
     void setSelectionVolume();
+    void setSelectionSpeed();
     void setSelectedTrackVolume();
+    // Speed curve gestures from the timeline: one undo step, applied to the
+    // state when the gesture began (ripple + linked partners).
+    void beginSpeedEdit(const QString& clipId);
+    void applySpeedEdit(const QString& clipId, const ClipSpeed& speed);
+    void finishSpeedEdit();
+    std::vector<TimelineTrack> speedEditSnapshot;
+    bool speedEditActive = false;
 
     void createActions();
     void createMenus();
@@ -426,7 +757,8 @@ private:
         std::vector<ClipMask>* masks = nullptr;
         std::vector<AppliedEffect>* effects = nullptr;
         double localTime = 0.0;
-        double timelineOffset = 0.0; // timeline time = local time + offset
+        double timelineOffset = 0.0; // layer masks: timeline time = local time + offset
+        const ProjectClip* clip = nullptr; // clip masks: local time is the clip's content time
         std::string idBase;
         bool layer = false;
         explicit operator bool() const { return masks != nullptr; }
@@ -435,7 +767,10 @@ private:
     ClipMask* selectedCustomMask(MaskOwner* ownerOut = nullptr);
     double clipLocalPlayhead(const ProjectClip& clip) const;
     std::string uniqueMaskId(const MaskOwner& owner) const;
-    void addMaskToOwner(MaskOwner& owner, ClipMask mask, const QString& message);
+    // A new mask limits every effect of its owner (or, when duplicated from
+    // `copiedFromId`, the same effects as the original).
+    void addMaskToOwner(MaskOwner& owner, ClipMask mask, const QString& message, const std::string& copiedFromId = {});
+    void refreshMaskEffectTargetLabels(const MaskOwner& owner, const ClipMask& mask);
     void syncMaskToPreview(const MaskOwner& owner);
     TimelineTrack* currentLayer();
     const TimelineTrack* currentLayer() const;
@@ -447,6 +782,11 @@ private:
     void convertSelectedMaskToPath();
     void renameSelectedCustomMask();
     void duplicateSelectedCustomMask();
+    // After Effects-style mask colours: menu at a point, applied to the selected mask.
+    void showMaskColorMenu(const QPoint& globalPos);
+    void setSelectedMaskColor(const std::string& hex);
+    void showMaskListMenu(const QPoint& pos);
+    std::string nextMaskColor(const MaskOwner& owner) const;
     void moveSelectedCustomMask(int direction);
     void removeMaskKeyframesAtPlayhead();
     void jumpToMaskKeyframe(int direction);
@@ -454,7 +794,18 @@ private:
     void toggleSelectedTrackHidden();
     void toggleSelectedTrackLocked();
     void toggleSelectedTrackMuted();
+    void toggleSelectedTrackSolo();
     void renameSelectedTrack();
+    void setSelectedTrackColor(const std::string& hex);
+    // Markers.
+    void addMarkerAt(double time);
+    void editMarker(const QString& markerId);
+    void jumpToMarker(int direction);
+    void clearMarkers();
+    // Effects can be renamed (After Effects); Active Effects shows the name.
+    QString effectLabel(const AppliedEffect& effect) const;
+    void renameEffect(const QString& instanceId);
+    void showActiveEffectMenu(const QPoint& pos);
     void duplicateSelectedTrack();
     bool rejectIfTrackLocked(int trackIndex);
     void trackSelectedCustomMaskFromDetection();
@@ -462,6 +813,8 @@ private:
     void updateSelectedCustomMask();
     void keyframeSelectedMaskTransform();
     void prepareExportFrame(double time);
+    float trackedMaskScale();
+    void updateTrackedMaskControls();
     DetectionWorkerSettings currentDetectionSettings() const;
     void queueDetectionForCurrentFrame(bool forceTrackingReset = false);
     void queueDetectionForSource(
@@ -524,6 +877,23 @@ private:
     void refreshTrackList();
     void updateEffectsState();
     void refreshActiveEffectsList();
+    // Active Effects rows: where each effect applies (whole clip or layer, a
+    // mask, the tracked subjects) and moving it between clip and layer.
+    QString effectRegionKey(const AppliedEffect& effect, const MaskOwner& owner) const;
+    QString effectRegionSummary(const AppliedEffect& effect, const MaskOwner& owner) const;
+    void populateEffectRegionCombo(QComboBox* combo, const AppliedEffect& effect, const MaskOwner& owner);
+    void setEffectRegion(const QString& instanceId, const QString& key);
+    void moveEffectToLayer(const QString& instanceId);
+    void moveEffectToClip(const QString& instanceId);
+    void selectActiveEffectRow(const QString& instanceId);
+    // Tracked-subject (Detect) mask references; see EffectMasks::kTrackedSubjects.
+    bool trackedMaskOn(const ProjectClip& clip) const;
+    bool trackedMaskInverted(const ProjectClip& clip) const;
+    bool canUseTrackedSubjects(const AppliedEffect& effect, const MaskOwner& owner) const;
+    void ensureTrackedSubjectRefs(ProjectClip& clip);
+    // A new effect starts with the masks every other effect of its owner uses.
+    void inheritEffectMasks(AppliedEffect& effect, const std::vector<AppliedEffect>& existing,
+        const std::vector<ClipMask>& masks, const ProjectClip* clip);
     void refreshInspectorForSelectedEffect();
     void syncEffectStackToRenderer();
     void applyEffectsToRenderer(double time, const TimelineTrack* activeTrack, const ProjectClip* activeClip);

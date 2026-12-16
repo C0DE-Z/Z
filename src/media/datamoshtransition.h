@@ -27,11 +27,15 @@ enum class Style { Melt, Bloom };
 struct Request {
     Style style = Style::Melt;
     QString leftPath;            // outgoing clip media
-    double leftSourceStart = 0;  // source time of the first transition frame
-    double leftDuration = 0;     // seconds of A (transition start -> cut)
+    double leftSourceStart = 0;  // earliest source time A shows in the window
+    double leftDuration = 0;     // timeline seconds of A (transition start -> cut)
+    double leftSpeed = 1.0;      // A's average speed in the window (source s per timeline s)
+    bool leftReverse = false;    // A plays its footage backwards
     QString rightPath;           // incoming clip media
-    double rightSourceStart = 0; // source time of B at the cut
-    double rightDuration = 0;    // seconds of B (cut -> transition end)
+    double rightSourceStart = 0; // earliest source time B shows in the window
+    double rightDuration = 0;    // timeline seconds of B (cut -> transition end)
+    double rightSpeed = 1.0;
+    bool rightReverse = false;
     double fps = 30.0;
     int width = 0;               // output size (even); B is fitted inside it
     int height = 0;

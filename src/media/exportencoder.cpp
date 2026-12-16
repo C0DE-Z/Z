@@ -59,60 +59,30 @@ QStringList buildArguments(const EncoderSpec& spec) {
           << "-color_trc" << matrixName << "-color_range" << "tv";
     }
     a << "-i" << "pipe:0";
-    if (!spec.audioSegments.empty()) {
-
-        QStringList filters;
-        QString mixInputs;
-        int inputIndex = 1;
-        int segmentIndex = 0;
-        for (const AudioSegment& segment : spec.audioSegments) {
-            if (segment.duration <= 0.0 || segment.file.isEmpty()) continue;
-            const QString label = QString("s%1").arg(segmentIndex++);
-            const QString duration = QString::number(segment.duration, 'f', 6);
-            const qint64 delayMs = std::max<qint64>(0, qRound64(segment.timelineOffset * 1000.0));
-            a << "-ss" << QString::number(segment.sourceStart, 'f', 6) << "-t" << duration << "-i" << segment.file;
-            QString gainExpr = QString::number(segment.gain, 'f', 6);
-            const QString clipT = QString("(t+%1)").arg(QString::number(segment.clipOffset, 'f', 6));
-            if (segment.fadeIn > 1e-6) {
-                gainExpr += QString("*min(1,max(0,%1/%2))").arg(clipT, QString::number(segment.fadeIn, 'f', 6));
-            }
-            if (segment.fadeOut > 1e-6) {
-                gainExpr += QString("*min(1,max(0,(%1-%2)/%3))").arg(QString::number(segment.clipDuration, 'f', 6), clipT,
-                                                                   QString::number(segment.fadeOut, 'f', 6));
-            }
-            const QString gainFilter = (segment.fadeIn > 1e-6 || segment.fadeOut > 1e-6)
-                ? QString("aeval='val(0)*%1|val(1)*%1':c=same").arg(gainExpr)
-                : QString("volume=%1").arg(gainExpr);
-            filters << QString("[%1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                               "atrim=duration=%2,asetpts=PTS-STARTPTS,%3,adelay=%4:all=1[%5]")
-                           .arg(inputIndex++).arg(duration).arg(gainFilter).arg(delayMs).arg(label);
-            mixInputs += "[" + label + "]";
-        }
-        if (segmentIndex > 0) {
-            const QString total = QString::number(std::max(spec.duration, 0.001), 'f', 6);
-            if (segmentIndex == 1) {
-                filters << QString("%1apad,atrim=duration=%2[aout]").arg(mixInputs, total);
-            } else {
-                filters << QString("%1amix=inputs=%2:normalize=0:dropout_transition=0,apad,atrim=duration=%3[aout]")
-                               .arg(mixInputs).arg(segmentIndex).arg(total);
-            }
-            a << "-filter_complex" << filters.join(';')
-              << "-map" << "0:v:0" << "-map" << "[aout]"
-              << "-c:a" << "aac" << "-b:a" << "192k";
-        } else {
-            a << "-map" << "0:v:0";
-        }
+    // Inputs first (their options must not mix with output options), then the mapping.
+    int nextInput = 1;
+    int audioInput = -1;
+    if (!spec.soundtrackPath.isEmpty()) {
+        a << "-f" << "f32le" << "-ar" << QString::number(spec.soundtrackRate) << "-ac" << "2"
+          << "-i" << spec.soundtrackPath;
+        audioInput = nextInput++;
     } else if (!spec.audioSource.isEmpty()) {
         a << "-ss" << QString::number(spec.audioStart, 'f', 3)
           << "-t" << QString::number(spec.duration, 'f', 3)
-          << "-i" << spec.audioSource
-          << "-map" << "0:v:0"
-          << "-map" << "1:a:0?"
-          << "-c:a" << "aac"
-          << "-b:a" << "192k";
-    } else {
-        a << "-map" << "0:v:0";
+          << "-i" << spec.audioSource;
+        audioInput = nextInput++;
     }
+    int chaptersInput = -1;
+    if (!spec.chaptersPath.isEmpty()) {
+        a << "-f" << "ffmetadata" << "-i" << spec.chaptersPath;
+        chaptersInput = nextInput++;
+    }
+    a << "-map" << "0:v:0";
+    if (audioInput >= 0) {
+        a << "-map" << QString("%1:a:0%2").arg(audioInput).arg(spec.soundtrackPath.isEmpty() ? "?" : "")
+          << "-c:a" << "aac" << "-b:a" << "192k";
+    }
+    if (chaptersInput >= 0) a << "-map_chapters" << QString::number(chaptersInput);
 
     if (spec.input == ExportPixelInput::Rgba) {
         a << "-vf" << QString("scale=out_color_matrix=%1:out_range=tv").arg(bt709 ? "bt709" : "bt601");

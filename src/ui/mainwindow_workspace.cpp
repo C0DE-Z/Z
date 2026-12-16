@@ -21,7 +21,45 @@ QString sanitizeWorkspaceName(QString name) {
     return name.trimmed();
 }
 
-QSettings appSettings() { return QSettings("Z-Creative", "Z"); }
+// The application's own settings (Z-Creative / Z in the app; the tests use
+// their own application name, so they never touch the real layout).
+QSettings appSettings() { return QSettings(); }
+
+// Panels added to Z after a layout was saved are not in it: they go to their
+// default place. Layouts saved before the dock list was stored predate these.
+const QStringList kPanelsAddedLater = {"panelEffectControls", "panelHistory", "panelMarkers", "panelSourceMonitor", "panelScopes",
+                                       "panelAudioMixer"};
+}
+
+QStringList MainWindow::panelNames() const {
+    QStringList names;
+    for (QDockWidget* dock : panelDocks) names << dock->objectName();
+    return names;
+}
+
+void MainWindow::placePanelsMissingFrom(const QStringList& known) {
+    QDockWidget* inspector = panelByName("panelInspector");
+    if (!inspector || dockWidgetArea(inspector) == Qt::NoDockWidgetArea) return;
+    bool placed = false;
+    for (QDockWidget* dock : panelDocks) {
+        if (dock == inspector || known.contains(dock->objectName())) continue;
+        dock->setFloating(false);
+        tabifyDockWidget(inspector, dock);
+        dock->show();
+        placed = true;
+    }
+    if (placed) inspector->raise();
+}
+
+bool MainWindow::restoreLayout(const QByteArray& state, const QVariant& docks) {
+    if (state.isEmpty() || !restoreState(state, kLayoutVersion)) return false;
+    QStringList known = docks.toStringList();
+    if (!docks.isValid()) {
+        known = panelNames();
+        for (const QString& later : kPanelsAddedLater) known.removeAll(later);
+    }
+    placePanelsMissingFrom(known);
+    return true;
 }
 
 QDockWidget* MainWindow::panelByName(const QString& objectName) const {
@@ -71,7 +109,7 @@ void MainWindow::initializeWorkspaces() {
 
     QSettings settings = appSettings();
     if (settings.contains("Layout/Geometry")) restoreGeometry(settings.value("Layout/Geometry").toByteArray());
-    if (settings.contains("Layout/State")) restoreState(settings.value("Layout/State").toByteArray(), kLayoutVersion);
+    if (settings.contains("Layout/State")) restoreLayout(settings.value("Layout/State").toByteArray(), settings.value("Layout/Docks"));
 }
 
 void MainWindow::rebuildWorkspaceMenu() {
@@ -121,12 +159,14 @@ void MainWindow::saveCurrentLayout() {
         return;
     }
     settings.setValue("Workspaces/" + name + "/State", saveState(kLayoutVersion));
+    settings.setValue("Workspaces/" + name + "/Docks", panelNames());
     statusBar()->showMessage(QString("Saved layout \"%1\".").arg(name), 3000);
 }
 
 bool MainWindow::applyWorkspace(const QString& name) {
-    const QByteArray state = appSettings().value("Workspaces/" + name + "/State").toByteArray();
-    if (state.isEmpty() || !restoreState(state, kLayoutVersion)) {
+    QSettings settings = appSettings();
+    const QByteArray state = settings.value("Workspaces/" + name + "/State").toByteArray();
+    if (!restoreLayout(state, settings.value("Workspaces/" + name + "/Docks"))) {
         statusBar()->showMessage(QString("Could not load layout \"%1\".").arg(name), 3000);
         return false;
     }
@@ -170,6 +210,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     QSettings settings = appSettings();
     settings.setValue("Layout/Geometry", saveGeometry());
     settings.setValue("Layout/State", saveState(kLayoutVersion));
+    settings.setValue("Layout/Docks", panelNames());
     // Clean exit: the user saved or chose to discard; no recovery offer.
     endRecoverySession();
     QMainWindow::closeEvent(event);

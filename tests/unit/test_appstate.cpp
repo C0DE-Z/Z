@@ -97,11 +97,51 @@ void testLinkedSplitUndoRedo() {
     std::cout << "[PASS] testLinkedSplitUndoRedo\n";
 }
 
+// History panel: every step keeps the name of its edit through undo and redo.
+void testNamedSteps() {
+    auto& state = AppState::instance();
+    auto& proj = Project::instance();
+    state.clear();
+    proj.clear();
+    state.pushUndoState("Ripple Delete");
+    TimelineTrack track;
+    track.id = 1;
+    proj.getTracks().push_back(track);
+    state.pushUndoState();
+    assert(!state.lastStepNamed());
+    state.nameLastStep("Add track");
+    state.nameLastStep("ignored: the step already has a name");
+    assert(state.lastStepNamed());
+    assert((state.undoStepNames() == QStringList{"Ripple Delete", "Add track"}));
+    assert(state.redoStepNames().isEmpty());
+
+    assert(state.undo());
+    assert((state.undoStepNames() == QStringList{"Ripple Delete"}));
+    assert((state.redoStepNames() == QStringList{"Add track"}));
+    assert(state.undo());
+    assert((state.redoStepNames() == QStringList{"Ripple Delete", "Add track"})); // next redo first
+    assert(state.redo());
+    assert((state.undoStepNames() == QStringList{"Ripple Delete"}));
+
+    state.pushUndoState(); // a new edit drops the redo steps
+    assert(state.redoStepNames().isEmpty());
+    assert((state.undoStepNames() == QStringList{"Ripple Delete", "Edit"}));
+
+    state.clearHistory();
+    assert(state.undoStackSize() == 0 && state.redoStackSize() == 0 && !state.historyTrimmed());
+    for (int i = 0; i < 55; ++i) state.pushUndoState(QString("Step %1").arg(i));
+    assert(state.historyTrimmed() && state.undoStepNames().size() == 50 && state.undoStepNames().first() == "Step 5");
+    state.clear();
+    proj.clear();
+    std::cout << "[PASS] testNamedSteps\n";
+}
+
 int main() {
     std::cout << "=== Running AppState Unit Tests ===\n";
     testUndoRedoStackBounds();
     testStateChangeNotifications();
     testLinkedSplitUndoRedo();
+    testNamedSteps();
     std::cout << "=== All AppState Tests Passed ===\n";
     return 0;
 }

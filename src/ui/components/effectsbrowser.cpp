@@ -1,4 +1,5 @@
 #include "effectsbrowser.h"
+#include "core/audiotransitions.h"
 #include "engine/builtineffects.h"
 #include "engine/pluginmanager.h"
 #include <QHBoxLayout>
@@ -136,6 +137,14 @@ void EffectsBrowser::populateEffects() {
     // "Transitions/Glitch" -> Transitions > Glitch.
     for (const auto& entry : transitions) {
         addItem(getOrCreateFolder(transitionsFolder, entry.category.section('/', 1)), entry.name, entry.id, entry.description);
+    }
+
+    // Audio transitions (crossfades) are built in, applied to audio edits.
+    QTreeWidgetItem* audioTransitionsFolder = new QTreeWidgetItem(effectsTree);
+    audioTransitionsFolder->setText(0, "Audio Transitions");
+    QTreeWidgetItem* crossfadeFolder = getOrCreateFolder(audioTransitionsFolder, "Crossfade");
+    for (const auto& info : AudioTransitions::all()) {
+        addItem(crossfadeFolder, QString::fromUtf8(info.name), QString::fromUtf8(info.id), QString::fromUtf8(info.description));
     }
 
     effectsTree->expandItem(effectsFolder);

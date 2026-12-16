@@ -139,14 +139,17 @@ void checkBrowserTree(const QString& pluginsDir) {
     PluginManager::instance().scanPluginsDir(pluginsDir.toStdString());
     EffectsBrowser browser;
     QTreeWidget* tree = browser.getTreeWidget();
-    assert(tree->topLevelItemCount() == 2);
+    assert(tree->topLevelItemCount() == 3);
     QTreeWidgetItem* effects = tree->topLevelItem(0);
     QTreeWidgetItem* transitions = tree->topLevelItem(1);
-    assert(effects->text(0) == "Effects" && transitions->text(0) == "Transitions");
+    QTreeWidgetItem* audioTransitions = tree->topLevelItem(2);
+    assert(effects->text(0) == "Effects" && transitions->text(0) == "Transitions" &&
+           audioTransitions->text(0) == "Audio Transitions");
 
     std::map<QString, QStringList> ids;
     collectIds(effects, ids, "Effects");
     collectIds(transitions, ids, "Transitions");
+    collectIds(audioTransitions, ids, "Audio Transitions");
     for (const auto& [id, paths] : ids) {
         if (paths.size() > 1) std::printf("listed more than once: %s\n", qPrintable(paths.join(", ")));
         assert(paths.size() == 1);
@@ -161,6 +164,9 @@ void checkBrowserTree(const QString& pluginsDir) {
     assert(where("datamosh_melt") == "Transitions/Datamosh/Datamosh Melt");
     assert(where("datamosh_bloom_transition") == "Transitions/Datamosh/Datamosh Bloom");
     assert(ids.count("datamosh_transition") == 0); // retired shader imitation
+    assert(where("audio_constant_power") == "Audio Transitions/Crossfade/Constant Power");
+    assert(where("audio_constant_gain") == "Audio Transitions/Crossfade/Constant Gain");
+    assert(where("audio_exponential_fade") == "Audio Transitions/Crossfade/Exponential Fade");
     // Every bundled transition shader declares a uniform for each parameter.
     for (const auto& plugin : PluginManager::instance().getPlugins()) {
         if (!QString::fromStdString(plugin.category).startsWith("Transitions") || plugin.codecTransition) continue;
