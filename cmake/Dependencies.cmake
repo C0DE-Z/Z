@@ -12,3 +12,10 @@ pkg_check_modules(SWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
 pkg_check_modules(PORTAUDIO REQUIRED IMPORTED_TARGET portaudio-2.0)
 
 find_package(SQLite3 REQUIRED)
+# CMake 4.1+ names the imported target SQLite3::SQLite3 and deprecates
+# SQLite::SQLite3; older CMake only has the latter.
+if(TARGET SQLite3::SQLite3)
+    set(Z_SQLITE_TARGET SQLite3::SQLite3)
+else()
+    set(Z_SQLITE_TARGET SQLite::SQLite3)
+endif()

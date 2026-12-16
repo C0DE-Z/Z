@@ -30,9 +30,13 @@ include(Dependencies)
 # Object detection is optional: the editor keeps its lightweight region detector
 # when an OpenCV DNN build (and a YOLO ONNX model) is not available.
 find_package(OpenCV QUIET COMPONENTS core dnn imgproc)
-# OpenCV 5 moved contourArea/approxPolyDP/arcLength into the geometry module.
+# OpenCV 5 moved contourArea/approxPolyDP/arcLength into the geometry module
+# and goodFeaturesToTrack (Warp Stabilizer) into the features module.
 if(OpenCV_FOUND AND TARGET opencv_geometry)
     list(APPEND OpenCV_LIBS opencv_geometry)
+endif()
+if(OpenCV_FOUND AND TARGET opencv_features)
+    list(APPEND OpenCV_LIBS opencv_features)
 endif()
 
 # 3. Source File Definitions
@@ -210,7 +214,7 @@ target_link_libraries(z PRIVATE
     PkgConfig::SWSCALE
     PkgConfig::SWRESAMPLE
     PkgConfig::PORTAUDIO
-    SQLite::SQLite3
+    ${Z_SQLITE_TARGET}
 )
 
 if(OpenCV_FOUND)
