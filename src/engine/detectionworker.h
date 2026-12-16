@@ -29,6 +29,11 @@ struct DetectionWorkerSettings {
     // boxes. This is off by default so a loaded model remains uncluttered.
     bool includeMotionRegions = false;
     bool classFilterEnabled = false;
+    // Optional feature-track job uses the same worker, cancellation and decode path.
+    bool everySourceFrame = false;
+    bool followPoint = false;
+    bool backwards = false;
+    double seedX = 0.5, seedY = 0.5;
     std::unordered_set<std::string> allowedClasses;
 };
 
@@ -59,6 +64,8 @@ struct DetectionWorkerResult {
     std::string modelPath;
     std::vector<std::string> classNames;
     std::string classSource; // empty when names are numbered placeholders
+    int inputSize = 0;        // the model's automatic input size in pixels
+    bool inputFixed = false;  // exported for one input size only
     std::vector<DetectionBox> detections;
     std::vector<uint8_t> mask;
 };
@@ -122,6 +129,7 @@ public:
         uint64_t generation,
         ResultCallback callback);
 
+    void pauseScan(bool paused);
     void cancelScan();
     void stop();
 
@@ -164,6 +172,7 @@ private:
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     bool m_stopping = false;
+    bool m_scanPaused = false;
 
     // Latest interactive requests replace stale work. A long scan remains low
     // priority so model loads and manual/live preview requests are not queued

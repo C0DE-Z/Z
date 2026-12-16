@@ -29,6 +29,11 @@ fi
 echo "Packaging with MSYS2 environment: $prefix"
 
 cp "$exe" "$out/z.exe"
+runtime_dir=$(dirname "$exe")
+if [[ -f "$runtime_dir/onnxruntime.dll" ]]; then
+    cp "$runtime_dir"/{onnxruntime,onnxruntime_providers_shared,DirectML}.dll "$out/"
+    cp -r "$runtime_dir/directml-licenses" "$out/"
+fi
 cp "$prefix/bin/ffmpeg.exe" "$out/"
 cp -r plugins docs "$out/"
 

@@ -1,4 +1,5 @@
 #include "audiosource.h"
+#include "engine/ffmpeglock.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -47,6 +48,7 @@ bool AudioSourceReader::open(const std::string& path, int outputRate) {
     close();
     outRate = std::max(8000, outputRate);
     lastError.clear();
+    std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatCtx, path.c_str(), nullptr, nullptr) < 0) {
         lastError = "cannot open file";
         formatCtx = nullptr;

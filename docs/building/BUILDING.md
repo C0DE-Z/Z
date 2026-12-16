@@ -30,6 +30,18 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+The tests, editor tests and benchmarks are built by default. To build only the app
+(as `deploy.bat` and the release workflow do), configure with `-DZ_BUILD_TESTS=OFF`
+and build the `z` target:
+
+```powershell
+cmake -B build-app -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF
+cmake --build build-app --target z
+```
+
+`deploy.bat` makes a clean app-only build in `build-deploy` and stages a portable
+package in `dist`.
+
 ---
 
 ## macOS (Homebrew)

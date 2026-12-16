@@ -9,7 +9,16 @@
 // `names` entry into the ONNX ModelProto.metadata_props), or a Darknet-style
 // `<model>.names` file next to it. Nothing is guessed: when neither exists,
 // `classNames` stays empty and the detector reports numbered classes.
+struct YoloTensor {
+    std::string name, precision;
+    std::vector<std::string> dimensions;
+    std::string describe() const;
+};
+
 struct YoloModelInfo {
+    std::vector<YoloTensor> inputs, outputs;
+    std::string incompatibility() const;
+    std::string tensorSummary() const;
     std::string path;
     bool readable = false;
     bool validOnnx = false;
@@ -29,8 +38,8 @@ struct YoloModelInfo {
 
 namespace YoloModel {
 
-// Reads the ONNX header fields and metadata. Streams the file and skips the
-// graph (often hundreds of MB) by length, so it is cheap for any model size.
+// Reads the ONNX header fields and metadata. Inspects tensor signatures and skips
+// the bodies of graph nodes and weights by length.
 YoloModelInfo inspect(const std::string& path);
 
 // Parses Ultralytics' names value: a Python dict literal such as

@@ -1,5 +1,9 @@
 #include "mediaexporter.h"
 #include "core/audiotimeline.h"
+#include "engine/audiovoice.h"
+#include "engine/loudness.h"
+#include <algorithm>
+#include <cmath>
 #include "engine/videoengine.h"
 #include "core/project.h"
 #include "utils/logging.h"
@@ -29,6 +33,8 @@
 #include <QDebug>
 #include <QDir>
 #include <QFileInfo>
+#include <QDoubleSpinBox>
+#include <QSettings>
 #include <vector>
 
 namespace {
@@ -50,6 +56,19 @@ public:
 
         QFormLayout* form = new QFormLayout();
         form->setSpacing(8);
+
+        // Presets fill in the settings below for common destinations.
+        presetCombo = new QComboBox(this);
+        presetCombo->setObjectName("exportPreset");
+        presetCombo->addItem("Custom", "custom");
+        presetCombo->addItem("Match Sequence (High Quality)", "match");
+        presetCombo->addItem("YouTube 1080p HD", "youtube1080");
+        presetCombo->addItem("YouTube 2160p 4K UHD", "youtube2160");
+        presetCombo->addItem("Vimeo 1080p HD", "vimeo1080");
+        presetCombo->addItem("Social 720p (small file)", "social720");
+        presetCombo->addItem("Broadcast Master (EBU R128)", "broadcast");
+        presetCombo->setToolTip("Sets resolution, quality and loudness for a destination; change any of them afterwards.");
+        form->addRow("Preset:", presetCombo);
 
         resCombo = new QComboBox(this);
         resCombo->addItem(QString("Source Resolution (%1x%2)").arg(srcW).arg(srcH), QSize(srcW, srcH));
@@ -99,6 +118,39 @@ public:
         includeAudioCheck->setChecked(true);
         form->addRow("", includeAudioCheck);
 
+        // Loudness normalization of the soundtrack (EBU R128 / ITU-R BS.1770).
+        auto* loudnessRow = new QHBoxLayout();
+        normalizeLoudnessCheck = new QCheckBox("Normalize loudness to", this);
+        normalizeLoudnessCheck->setObjectName("exportNormalizeLoudness");
+        normalizeLoudnessCheck->setToolTip("Measures the exported soundtrack (integrated loudness, ITU-R BS.1770 / EBU R128) and "
+            "sets its level to the target. The gain is held back if the sample peak would rise above -1 dBFS; the "
+            "result then stays below the target (no limiter is applied).");
+        loudnessTargetSpin = new QDoubleSpinBox(this);
+        loudnessTargetSpin->setObjectName("exportLoudnessTarget");
+        loudnessTargetSpin->setRange(-40.0, -5.0);
+        loudnessTargetSpin->setDecimals(1);
+        loudnessTargetSpin->setSingleStep(0.5);
+        loudnessTargetSpin->setSuffix(" LUFS");
+        loudnessTargetSpin->setToolTip("-23 LUFS: EBU R128 broadcast. -24 LKFS: ATSC A/85. "
+            "-16 LUFS: podcasts and most streaming video. -14 LUFS: music streaming.");
+        QSettings settings;
+        normalizeLoudnessCheck->setChecked(settings.value("Export/NormalizeLoudness", false).toBool());
+        loudnessTargetSpin->setValue(settings.value("Export/LoudnessTarget", -23.0).toDouble());
+        loudnessRow->addWidget(normalizeLoudnessCheck);
+        loudnessRow->addWidget(loudnessTargetSpin);
+        loudnessRow->addStretch();
+        form->addRow("", loudnessRow);
+        connect(includeAudioCheck, &QCheckBox::toggled, this, [this](bool on) {
+            normalizeLoudnessCheck->setEnabled(on);
+            loudnessTargetSpin->setEnabled(on);
+        });
+
+        chaptersCheck = new QCheckBox("Write sequence markers as chapters", this);
+        chaptersCheck->setObjectName("exportChapters");
+        chaptersCheck->setToolTip("Each marker in the export range starts a chapter named after it (players and YouTube show them).");
+        chaptersCheck->setChecked(QSettings().value("Export/Chapters", false).toBool());
+        form->addRow("", chaptersCheck);
+
         preserveAlphaCheck = new QCheckBox("Preserve transparency (MOV ProRes 4444; slower)", this);
         preserveAlphaCheck->setToolTip("Leave this off for ordinary opaque exports. MP4 output cannot preserve alpha.");
         preserveAlphaCheck->setChecked(false);
@@ -106,6 +158,7 @@ public:
 
         mainLayout->addLayout(form);
         mainLayout->addStretch();
+        connect(presetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { applyPreset(); });
 
         QHBoxLayout* btnLayout = new QHBoxLayout();
         btnLayout->addStretch();
@@ -128,7 +181,14 @@ public:
         s.fps = fpsCombo->currentData().toDouble();
         s.crf = qualityCombo->currentData().toInt();
         s.includeAudio = includeAudioCheck->isChecked();
+        s.normalizeLoudness = normalizeLoudnessCheck->isChecked();
+        s.loudnessTarget = loudnessTargetSpin->value();
+        s.chapters = chaptersCheck->isChecked();
         s.preserveAlpha = preserveAlphaCheck->isChecked();
+        QSettings settings;
+        settings.setValue("Export/NormalizeLoudness", s.normalizeLoudness);
+        settings.setValue("Export/LoudnessTarget", s.loudnessTarget);
+        settings.setValue("Export/Chapters", s.chapters);
         s.encoder = static_cast<ExportEncoder>(encoderCombo->currentData().toInt());
 
         if (rangeCombo->currentData().toInt() == 1 && markIn >= 0.0 && markOut > markIn) {
@@ -142,41 +202,67 @@ public:
     }
 
 private:
+    void applyPreset() {
+        const QString preset = presetCombo->currentData().toString();
+        if (preset == "custom") return;
+        struct Values {
+            int resolution;   // index in resCombo: 0 source, 1 1080p, 2 4K, 3 720p
+            int crf;
+            bool loudness;
+            double target;
+        };
+        Values v{0, 18, false, -23.0};
+        if (preset == "match") v = {0, 18, false, -23.0};
+        else if (preset == "youtube1080") v = {1, 18, true, -14.0};
+        else if (preset == "youtube2160") v = {2, 18, true, -14.0};
+        else if (preset == "vimeo1080") v = {1, 18, true, -16.0};
+        else if (preset == "social720") v = {3, 26, true, -14.0};
+        else if (preset == "broadcast") v = {0, 16, true, -23.0};
+        resCombo->setCurrentIndex(v.resolution);
+        fpsCombo->setCurrentIndex(0); // the sequence's own rate
+        const int quality = qualityCombo->findData(v.crf);
+        if (quality >= 0) qualityCombo->setCurrentIndex(quality);
+        includeAudioCheck->setChecked(true);
+        normalizeLoudnessCheck->setChecked(v.loudness);
+        loudnessTargetSpin->setValue(v.target);
+    }
+
     int srcW, srcH;
     double srcFps, totalDur, markIn, markOut;
+    QComboBox* presetCombo = nullptr;
+    QCheckBox* chaptersCheck = nullptr;
     QComboBox* resCombo = nullptr;
     QComboBox* fpsCombo = nullptr;
     QComboBox* qualityCombo = nullptr;
     QComboBox* encoderCombo = nullptr;
     QComboBox* rangeCombo = nullptr;
     QCheckBox* includeAudioCheck = nullptr;
+    QCheckBox* normalizeLoudnessCheck = nullptr;
+    QDoubleSpinBox* loudnessTargetSpin = nullptr;
     QCheckBox* preserveAlphaCheck = nullptr;
 };
 }
 
 namespace {
-// The soundtrack of [start, start + duration): every audible clip, as the
+// The soundtrack of [start, start + duration): every audible clip as the
 // preview mixer plays it (AudioTimeline::build), rebased to the export start.
 // Clips whose media has no audio stream are left out. Empty when silent.
-std::vector<AudioSegment> timelineAudioSegments(double start, double duration) {
-    std::vector<AudioSegment> segments;
-    const auto timeline = AudioTimeline::clipToRange(AudioTimeline::build(Project::instance().getTracks()), start, duration);
-    for (const AudioTimelineSegment& clip : timeline) {
-        if (!VideoEngine::instance().hasAudioStream(clip.mediaId)) continue;
-        AudioSegment segment;
-        segment.file = QString::fromStdString(clip.filePath);
-        segment.sourceStart = clip.sourceStart;
-        segment.duration = clip.duration;
-        segment.timelineOffset = clip.timelineStart;
-        segment.gain = clip.gain;
-        segment.fadeIn = clip.fadeIn;
-        segment.fadeOut = clip.fadeOut;
-        segment.clipOffset = clip.clipOffset;
-        segment.clipDuration = clip.clipDuration;
-        segments.push_back(segment);
-    }
+std::vector<AudioTimelineSegment> exportAudioSegments(double start, double duration) {
+    auto segments = AudioTimeline::clipToRange(
+        AudioTimeline::build(Project::instance().getTracks(), Project::instance().mediaDurations()), start, duration);
+    segments.erase(std::remove_if(segments.begin(), segments.end(), [](const AudioTimelineSegment& segment) {
+        return !VideoEngine::instance().hasAudioStream(segment.mediaId);
+    }), segments.end());
     return segments;
 }
+
+// Removes a temporary file when the export returns, whatever the outcome.
+struct TemporaryFile {
+    QString path;
+    ~TemporaryFile() {
+        if (!path.isEmpty()) QFile::remove(path);
+    }
+};
 } // namespace
 
 void MediaExporter::exportVideo(
@@ -188,19 +274,22 @@ void MediaExporter::exportVideo(
     std::function<void()> togglePlaybackCallback,
     bool wasPlaying,
     double markIn,
-    double markOut
+    double markOut,
+    QSize sequenceSize,
+    double sequenceFps
 ) {
     if (activeClipId.isEmpty()) {
         QMessageBox::information(parentWindow, "Export Video", "Please import and select a video clip on the timeline before exporting.");
         return;
     }
 
-    double fps = VideoEngine::instance().getFps(activeClipId.toStdString());
+    double fps = sequenceFps > 0.0 ? sequenceFps : VideoEngine::instance().getFps(activeClipId.toStdString());
     if (fps <= 0.0) fps = 30.0;
-    // "Source resolution" is the clip's native size, not the preview widget's.
-    int srcW = 0;
-    int srcH = 0;
-    if (!VideoEngine::instance().getVideoSize(activeClipId.toStdString(), srcW, srcH)) {
+    // "Source resolution" is the sequence frame (else the clip's native size),
+    // not the preview widget's.
+    int srcW = sequenceSize.isValid() ? sequenceSize.width() : 0;
+    int srcH = sequenceSize.isValid() ? sequenceSize.height() : 0;
+    if (srcW <= 0 && !VideoEngine::instance().getVideoSize(activeClipId.toStdString(), srcW, srcH)) {
         srcW = glWidget->getLastFrameWidth();
         srcH = glWidget->getLastFrameHeight();
     }
@@ -346,10 +435,163 @@ void MediaExporter::exportVideo(
     if (settings.encoder == ExportEncoder::Nvenc && !spec.useNvenc && !settings.preserveAlpha) {
         qWarning() << "NVENC requested but unavailable; exporting with x264.";
     }
+    // The soundtrack is mixed by the playback mixer itself (renderSoundtrack:
+    // same decoding, speed/pitch processing, clip automation, fades, track and
+    // master gain as preview) into a temporary raw float file next to the
+    // output; FFmpeg only encodes it to AAC alongside the video.
+    TemporaryFile soundtrackFile;
+    TemporaryFile chaptersFile;
+    QString loudnessNote;
+    int chapterCount = 0;
+    if (settings.chapters) {
+        // Markers in the range, in time order: each chapter runs to the next one.
+        std::vector<TimelineMarker> markers;
+        for (const TimelineMarker& marker : Project::instance().getMarkers()) {
+            if (marker.time >= settings.startTime - 1e-9 && marker.time < settings.startTime + settings.duration - 1e-3) {
+                markers.push_back(marker);
+            }
+        }
+        std::sort(markers.begin(), markers.end(), [](const TimelineMarker& a, const TimelineMarker& b) { return a.time < b.time; });
+        if (!markers.empty()) {
+            const auto escape = [](QString text) {
+                text.replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;").replace("#", "\\#").replace("\n", "\\\n");
+                return text;
+            };
+            // MP4 / MOV chapter tracks start at 0 (and YouTube expects a
+            // chapter at 0:00): time before the first marker is its own chapter.
+            if (markers.front().time - settings.startTime > 1e-3) {
+                TimelineMarker opening;
+                opening.time = settings.startTime;
+                opening.name = "Start";
+                markers.insert(markers.begin(), opening);
+            }
+            QString metadata = ";FFMETADATA1\n";
+            for (size_t i = 0; i < markers.size(); ++i) {
+                const double start = markers[i].time - settings.startTime;
+                const double end = i + 1 < markers.size() ? markers[i + 1].time - settings.startTime : settings.duration;
+                const QString title = markers[i].name.empty() ? QString("Chapter %1").arg(i + 1) : QString::fromStdString(markers[i].name);
+                metadata += QString("[CHAPTER]\nTIMEBASE=1/1000\nSTART=%1\nEND=%2\ntitle=%3\n")
+                                .arg(std::llround(start * 1000.0)).arg(std::llround(end * 1000.0)).arg(escape(title));
+            }
+            const QFileInfo outputInfo(settings.outputPath);
+            chaptersFile.path = outputInfo.absolutePath() + "/" + outputInfo.completeBaseName() + ".chapters.txt";
+            QFile file(chaptersFile.path);
+            if (file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(metadata.toUtf8()) > 0) {
+                file.close();
+                spec.chaptersPath = chaptersFile.path;
+                chapterCount = static_cast<int>(markers.size());
+            }
+        }
+    }
     if (settings.includeAudio) {
-
-        spec.audioSegments = timelineAudioSegments(settings.startTime, settings.duration);
         spec.duration = settings.duration;
+        const std::vector<AudioTimelineSegment> soundtrack = exportAudioSegments(settings.startTime, settings.duration);
+        const AudioBusConfig buses = AudioTimeline::buses(Project::instance().getTracks(), Project::instance().masterAudioEffects());
+        float masterGain = static_cast<float>(Project::instance().getMasterVolume());
+        if (!soundtrack.empty() && settings.normalizeLoudness) {
+            // Measure the mix exactly as it will be exported, then set the
+            // master gain for the target (held back by the peak ceiling).
+            progress.setLabelText("Measuring loudness...");
+            progress.setRange(0, 1000);
+            QElapsedTimer measureUi;
+            measureUi.start();
+            const Loudness::Result measured = Loudness::measure(soundtrack, 0.0, settings.duration, masterGain,
+                [&](double fraction) {
+                    if (measureUi.elapsed() >= 66) {
+                        measureUi.restart();
+                        progress.setValue(static_cast<int>(fraction * 1000.0));
+                        QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+                    }
+                    return !progress.wasCanceled();
+                }, &buses);
+            if (measured.cancelled) {
+                VideoEngine::instance().setAsyncDecodeEnabled(asyncWasEnabled);
+                AppLogging::setEnabled(logsWereEnabled);
+                scrubCallback(settings.startTime);
+                if (wasPlaying) togglePlaybackCallback();
+                QMessageBox::information(parentWindow, "Export Canceled", "Video export was canceled. No file was written; your project is unchanged.");
+                return;
+            }
+            if (measured.ok && std::isfinite(measured.integrated)) {
+                double gainDb = settings.loudnessTarget - measured.integrated;
+                bool peakLimited = false;
+                if (std::isfinite(measured.samplePeakDb) && measured.samplePeakDb + gainDb > settings.peakCeiling) {
+                    gainDb = settings.peakCeiling - measured.samplePeakDb;
+                    peakLimited = true;
+                }
+                masterGain = static_cast<float>(masterGain * std::pow(10.0, gainDb / 20.0));
+                const double reached = measured.integrated + gainDb;
+                loudnessNote = QString("Loudness: %1 LUFS measured, %2 dB applied, %3 LUFS exported%4.")
+                    .arg(measured.integrated, 0, 'f', 1)
+                    .arg(gainDb >= 0.0 ? QString("+%1").arg(gainDb, 0, 'f', 1) : QString::number(gainDb, 'f', 1))
+                    .arg(reached, 0, 'f', 1)
+                    .arg(peakLimited ? QString(" (held back so the sample peak stays at %1 dBFS; target %2 LUFS)")
+                                           .arg(settings.peakCeiling, 0, 'f', 1).arg(settings.loudnessTarget, 0, 'f', 1)
+                                     : QString());
+                qInfo() << "[Export]" << loudnessNote;
+            } else {
+                loudnessNote = "Loudness: the soundtrack is silent; no normalization was applied.";
+            }
+        }
+        if (!soundtrack.empty()) {
+            constexpr int kSoundtrackRate = 48000;
+            const QFileInfo partialInfo(settings.outputPath);
+            soundtrackFile.path = partialInfo.absolutePath() + "/" + partialInfo.completeBaseName() + ".audio.f32";
+            QFile soundtrackOut(soundtrackFile.path);
+            const int64_t soundtrackFrames = static_cast<int64_t>(std::llround(settings.duration * kSoundtrackRate));
+            int64_t mixedFrames = 0;
+            bool writeFailed = !soundtrackOut.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            progress.setLabelText("Mixing soundtrack...");
+            progress.setRange(0, 1000);
+            QElapsedTimer mixTimer;
+            mixTimer.start();
+            QElapsedTimer mixUi;
+            mixUi.start();
+            const bool mixed = !writeFailed && renderSoundtrack(soundtrack, kSoundtrackRate, soundtrackFrames,
+                masterGain,
+                [&](const float* samples, int frames) {
+                    const qint64 bytes = static_cast<qint64>(frames) * 2 * static_cast<qint64>(sizeof(float));
+                    if (soundtrackOut.write(reinterpret_cast<const char*>(samples), bytes) != bytes) {
+                        writeFailed = true;
+                        return false;
+                    }
+                    mixedFrames += frames;
+                    if (mixUi.elapsed() >= 66) {
+                        mixUi.restart();
+                        progress.setValue(static_cast<int>(1000 * mixedFrames / std::max<int64_t>(1, soundtrackFrames)));
+                        progress.setLabelText(QString("Mixing soundtrack: %1 of %2 s")
+                            .arg(static_cast<double>(mixedFrames) / kSoundtrackRate, 0, 'f', 1)
+                            .arg(settings.duration, 0, 'f', 1));
+                        QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+                    }
+                    return !progress.wasCanceled();
+                }, &buses);
+            soundtrackOut.close();
+            if (soundtrackOut.error() != QFileDevice::NoError) writeFailed = true;
+            qInfo() << "Export profile: soundtrack mix" << mixTimer.elapsed() << "ms for" << settings.duration
+                    << "s," << soundtrack.size() << "clip segments";
+            if (!mixed || writeFailed) {
+                const bool canceled = progress.wasCanceled() && !writeFailed;
+                VideoEngine::instance().setAsyncDecodeEnabled(asyncWasEnabled);
+                AppLogging::setEnabled(logsWereEnabled);
+                scrubCallback(settings.startTime);
+                if (wasPlaying) togglePlaybackCallback();
+                if (canceled) {
+                    QMessageBox::information(parentWindow, "Export Canceled", "Video export was canceled. No file was written; your project is unchanged.");
+                } else {
+                    QMessageBox::critical(parentWindow, "Export Failed",
+                        QString("The soundtrack could not be written to a temporary file in\n%1\n\n"
+                                "No video was saved. Your project and source media are not affected. Check that the "
+                                "folder is writable and the disk is not full, then export again.")
+                            .arg(QDir::toNativeSeparators(partialInfo.absolutePath())));
+                }
+                return;
+            }
+            spec.soundtrackPath = soundtrackFile.path;
+            spec.soundtrackRate = kSoundtrackRate;
+            progress.setRange(0, totalFrames);
+            progress.setValue(0);
+        }
     }
     const QStringList arguments = ExportEncoding::buildArguments(spec);
     const QString encoderLabel = settings.preserveAlpha ? "ProRes 4444" : (spec.useNvenc ? "NVENC" : "x264");
@@ -619,7 +861,10 @@ void MediaExporter::exportVideo(
     } else {
         QMessageBox msg(parentWindow);
         msg.setWindowTitle("Export Complete");
-        msg.setText(QString("Video rendered and saved.\n\nFile: %1").arg(QDir::toNativeSeparators(finalOutputPath)));
+        msg.setText(QString("Video rendered and saved.\n\nFile: %1%2%3").arg(QDir::toNativeSeparators(finalOutputPath),
+            loudnessNote.isEmpty() ? QString() : "\n\n" + loudnessNote,
+            chapterCount > 0 ? QString("\n\n%1 chapter%2 from the sequence markers.").arg(chapterCount).arg(chapterCount == 1 ? "" : "s")
+                             : QString()));
         QPushButton* openFolderBtn = msg.addButton("Open Containing Folder", QMessageBox::ActionRole);
         QPushButton* playBtn = msg.addButton("Play Video", QMessageBox::ActionRole);
         msg.addButton("Close", QMessageBox::RejectRole);

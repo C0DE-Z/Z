@@ -65,6 +65,10 @@ void PluginManager::scanPluginsDir(const std::string& path) {
                     plugin.category = line.mid(13).trimmed().toStdString();
                 } else if (line.startsWith("// @desc ")) {
                     plugin.description = line.mid(9).trimmed().toStdString();
+                } else if (line.startsWith("// @passes ")) {
+                    plugin.passes = std::clamp(line.mid(11).trimmed().toInt(), 1, 8);
+                } else if (line == "// @lut") {
+                    plugin.usesLut = true;
                 } else if (line.startsWith("// @param ")) {
                     QStringList parts = line.mid(10).trimmed().split(" ", Qt::SkipEmptyParts);
                     bool isBool = (!parts.isEmpty() && parts.last() == "bool");

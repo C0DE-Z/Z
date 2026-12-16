@@ -141,8 +141,11 @@ add_executable(test_render_masks
     ../src/engine/videoengine.cpp
     ../src/engine/audioengine.cpp
     ../src/engine/audiosource.cpp
+    ../src/engine/audiovoice.cpp
+    ../src/engine/audiofx.cpp
     ../src/core/audiotimeline.cpp
     ../src/engine/glwidget.cpp
+    ../src/engine/lut.cpp
     ../src/engine/maskgenerator.cpp
     ../src/engine/shaders.cpp
     ../src/media/mediaimporter.cpp
@@ -206,8 +209,11 @@ add_executable(bench_export
     ../src/engine/videoengine.cpp
     ../src/engine/audioengine.cpp
     ../src/engine/audiosource.cpp
+    ../src/engine/audiovoice.cpp
+    ../src/engine/audiofx.cpp
     ../src/core/audiotimeline.cpp
     ../src/engine/glwidget.cpp
+    ../src/engine/lut.cpp
     ../src/engine/maskgenerator.cpp
     ../src/engine/shaders.cpp
     ../src/media/mediaimporter.cpp
@@ -275,11 +281,14 @@ if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
     set_tests_properties(EditorTests PROPERTIES ENVIRONMENT
         "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
 endif()
+# Playback checks verify the signal through the capture tap; keep the speakers quiet.
+set_property(TEST EditorTests APPEND PROPERTY ENVIRONMENT "Z_AUDIO_MUTED=1")
 
 # Timeline editing model (linked selection, group moves, clipboard, links).
 add_executable(test_timelineedit
     unit/test_timelineedit.cpp
     ../src/core/timelineedit.cpp
+    ../src/core/edl.cpp
     ../src/core/project.cpp
     ../src/core/keyframe.cpp
     ../src/core/maskpath.cpp
@@ -290,21 +299,43 @@ target_link_libraries(test_timelineedit PRIVATE Qt6::Core Qt6::Gui OpenGL::GL)
 copy_runtime_dlls_to_target(test_timelineedit)
 add_test(NAME TimelineEditTests COMMAND test_timelineedit)
 
+# Clip time remapping, volume envelope and the edits that must preserve them.
+add_executable(test_cliptime
+    unit/test_cliptime.cpp
+    ../src/core/timelineedit.cpp
+    ../src/core/project.cpp
+    ../src/core/keyframe.cpp
+    ../src/core/maskpath.cpp
+    ../src/engine/pluginmanager.cpp
+)
+target_include_directories(test_cliptime PRIVATE ../src)
+target_link_libraries(test_cliptime PRIVATE Qt6::Core Qt6::Gui OpenGL::GL)
+copy_runtime_dlls_to_target(test_cliptime)
+add_test(NAME ClipTimeTests COMMAND test_cliptime)
+
 # Audio playback: timeline segment building, streaming decode, mixing,
 # sample-rate conversion and the real-time ring/clock (device optional).
 add_executable(test_audio
     unit/test_audio.cpp
     ../src/core/audiotimeline.cpp
     ../src/core/project.cpp
+    ../src/core/timelineedit.cpp
     ../src/core/keyframe.cpp
     ../src/core/maskpath.cpp
     ../src/engine/pluginmanager.cpp
     ../src/engine/audiosource.cpp
+    ../src/engine/audiovoice.cpp
+    ../src/engine/audiofx.cpp
     ../src/engine/audioengine.cpp
+    ../src/engine/waveformcache.cpp
+    ../src/engine/waveformcache.h
+    ../src/engine/loudness.cpp
+    ../src/core/autoduck.cpp
 )
 target_include_directories(test_audio PRIVATE ../src)
 target_link_libraries(test_audio PRIVATE Qt6::Core Qt6::Gui OpenGL::GL
     PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWRESAMPLE PkgConfig::PORTAUDIO)
+set_target_properties(test_audio PROPERTIES AUTOMOC ON)
 copy_runtime_dlls_to_target(test_audio)
 add_test(NAME AudioTests COMMAND test_audio)
 # The device part still runs (callbacks, clock, levels) but writes silence.

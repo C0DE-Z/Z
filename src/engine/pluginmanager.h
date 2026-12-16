@@ -27,6 +27,12 @@ struct ShaderPlugin {
     // Built-in transition rendered at the codec level (no fragment shader);
     // see builtintransitions.h.
     bool codecTransition = false;
+    // Render passes (// @passes N): each reads the previous pass; see
+    // GLWidget's effect loop (passIndex, originalTexture).
+    int passes = 1;
+    // Reads a 3D look-up table (// @lut): GLWidget binds the effect's .cube
+    // file (AppliedEffect::resource) as lutTexture.
+    bool usesLut = false;
     bool compileAttempted = false;
     bool isCompiled = false;
     unsigned int shaderProgram = 0;

@@ -42,6 +42,10 @@ public:
     // Scans advance monotonically. Avoid returning to the same keyframe
     // every second without changing random-access preview/export behavior.
     void setSequentialScan(bool enabled) { sequentialScan = enabled; }
+    // Dedicated software scan decoders only. Timestamp indexing drains the
+    // codec, including delayed frames, then arms strict indexed lookup.
+    bool indexFrames(double start, double end, std::vector<double>& pts,
+                     const std::function<bool()>& cancelled);
     double getDuration() const { return duration; }
     int getWidth() const { return width; }
     int getHeight() const { return height; }
@@ -165,6 +169,7 @@ private:
     void refreshAsyncCacheAllowedLocked();
 
     bool sequentialScan = false;
+    bool indexedScan = false;
     bool seekTo(double timestamp);
     void preDecodeAudio(const std::string& filePath);
 };

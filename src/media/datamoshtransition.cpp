@@ -1,4 +1,5 @@
 #include "media/datamoshtransition.h"
+#include "engine/ffmpeglock.h"
 #include "media/exportencoder.h"
 #include "media/mediaimporter.h"
 
@@ -129,13 +130,18 @@ QString cacheDir() {
 }
 
 QString cacheKey(const Request& r) {
-    const QString identity = QString("v%1|%2|%3|%4|%5|%6|%7|%8|%9|%10x%11|%12|%13|%14")
+    QString identity = QString("v%1|%2|%3|%4|%5|%6|%7|%8|%9|%10x%11|%12|%13|%14")
         .arg(kRendererVersion)
         .arg(r.style == Style::Bloom ? "bloom" : "melt")
         .arg(fileFingerprint(r.leftPath)).arg(number(r.leftSourceStart)).arg(number(r.leftDuration))
         .arg(fileFingerprint(r.rightPath)).arg(number(r.rightSourceStart)).arg(number(r.rightDuration))
         .arg(number(r.fps)).arg(r.width).arg(r.height)
         .arg(number(r.moshLength)).arg(number(r.bloomLength)).arg(r.holdOutgoing);
+    // Retimed sources (older cache keys stay valid for 1x forward clips).
+    if (std::abs(r.leftSpeed - 1.0) > 1e-9 || r.leftReverse || std::abs(r.rightSpeed - 1.0) > 1e-9 || r.rightReverse) {
+        identity += QString("|speed %1 %2 %3 %4").arg(number(r.leftSpeed)).arg(r.leftReverse)
+                        .arg(number(r.rightSpeed)).arg(r.rightReverse);
+    }
     return QString::fromLatin1(QCryptographicHash::hash(identity.toUtf8(), QCryptographicHash::Sha1).toHex().left(16));
 }
 
@@ -175,12 +181,25 @@ Result render(const Request& request, const ProgressCallback& progress, const st
                             .arg(number(fps)).arg(width).arg(height);
     // tpad clones the last picture if a source has no more frames (the
     // transition reaches past the end of its media): never a black gap.
+    // Retimed clips: the window's footage is played at the clip's speed
+    // (and backwards when the clip is reversed) before the frame grid is set.
+    const double leftSpeed = std::clamp(request.leftSpeed, 0.05, 20.0);
+    const double rightSpeed = std::clamp(request.rightSpeed, 0.05, 20.0);
+    const auto retime = [](double duration, double speed, bool reverse) {
+        const QString span = number(duration * speed);
+        QString chain = reverse ? QString("trim=duration=%1,setpts=PTS-STARTPTS,reverse,").arg(span)
+                                : QString("setpts=PTS-STARTPTS,");
+        if (std::abs(speed - 1.0) > 1e-9) chain += QString("setpts=PTS/%1,").arg(number(speed));
+        return chain;
+    };
     const QString filter = QString(
-        "[0:v]tpad=stop_mode=clone:stop_duration=%1,%2,trim=end_frame=%3,setpts=N/(%4*TB)[a];"
-        "[1:v]tpad=stop_mode=clone:stop_duration=%5,%2,trim=end_frame=%6,setpts=N/(%4*TB)[b];"
+        "[0:v]%7tpad=stop_mode=clone:stop_duration=%1,%2,trim=end_frame=%3,setpts=N/(%4*TB)[a];"
+        "[1:v]%8tpad=stop_mode=clone:stop_duration=%5,%2,trim=end_frame=%6,setpts=N/(%4*TB)[b];"
         "[a][b]concat=n=2:v=1:a=0[v]")
         .arg(number(request.leftDuration + 1.0)).arg(fit).arg(p.framesA).arg(number(fps))
-        .arg(number(request.rightDuration + 1.0)).arg(p.framesB);
+        .arg(number(request.rightDuration + 1.0)).arg(p.framesB)
+        .arg(retime(request.leftDuration, leftSpeed, request.leftReverse))
+        .arg(retime(request.rightDuration, rightSpeed, request.rightReverse));
     // A's last picture is also a keyframe (frame_num 0): B's first P-frame
     // has frame_num 1, so once B's keyframe is removed the decoder sees an
     // unbroken frame_num sequence and predicts B's motion from A's picture
@@ -189,8 +208,8 @@ Result render(const Request& request, const ProgressCallback& progress, const st
     if (p.recoveryKeyframe > 0) keyframes += QString("+eq(n,%1)").arg(p.recoveryKeyframe);
     QStringList bridgeArgs;
     bridgeArgs << "-y" << "-hide_banner" << "-loglevel" << "error" << "-nostdin"
-               << "-ss" << number(std::max(0.0, request.leftSourceStart)) << "-t" << number(request.leftDuration + 0.5) << "-i" << request.leftPath
-               << "-ss" << number(std::max(0.0, request.rightSourceStart)) << "-t" << number(request.rightDuration + 0.5) << "-i" << request.rightPath
+               << "-ss" << number(std::max(0.0, request.leftSourceStart)) << "-t" << number(request.leftDuration * leftSpeed + 0.5) << "-i" << request.leftPath
+               << "-ss" << number(std::max(0.0, request.rightSourceStart)) << "-t" << number(request.rightDuration * rightSpeed + 0.5) << "-i" << request.rightPath
                << "-filter_complex" << filter << "-map" << "[v]" << "-an"
                << "-c:v" << "libx264" << "-preset" << "veryfast" << "-crf" << "14"
                << "-bf" << "0" << "-refs" << "1" << "-g" << "100000" << "-keyint_min" << "100000"
@@ -212,6 +231,7 @@ Result render(const Request& request, const ProgressCallback& progress, const st
     report(0.35, "Moshing packets");
     Decoder decoder;
     const QByteArray bridgeUtf8 = bridgePath.toUtf8();
+    std::unique_lock<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&decoder.format, bridgeUtf8.constData(), nullptr, nullptr) < 0 ||
         avformat_find_stream_info(decoder.format, nullptr) < 0) {
         result.error = "The bridge stream could not be read.";
@@ -238,6 +258,7 @@ Result render(const Request& request, const ProgressCallback& progress, const st
         QFile::remove(bridgePath);
         return result;
     }
+    openLock.unlock();
     decoder.packet = av_packet_alloc();
     decoder.frame = av_frame_alloc();
 

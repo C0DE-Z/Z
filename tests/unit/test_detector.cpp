@@ -84,6 +84,129 @@ bool testMaskGeometry() {
     return true;
 }
 
+// Border width, feathering and boxes that leave the frame (usually because of
+// padding) are computed from the real box, then clipped by the frame.
+bool testMaskGeometryEdges() {
+    const auto at = [](const std::vector<uint8_t>& mask, int x, int y) { return int(mask[size_t(y) * 64u + size_t(x)]); };
+    const DetectionBox centre{.label = "person", .confidence = 0.9f, .x = 0.25f, .y = 0.25f, .w = 0.25f, .h = 0.25f};
+
+    // A 3 px border is exactly three pixels: columns 16, 17 and 18.
+    const auto border = Detector::buildMaskFromBoxes(64, 64, {centre}, 0.0f, DetectionShape::Outline, 3.0f);
+    if (!expect(at(border, 16, 24) == 255 && at(border, 18, 24) == 255, "border covers its width")) return false;
+    if (!expect(at(border, 19, 24) == 0 && at(border, 15, 24) == 0, "border is not one pixel too wide")) return false;
+
+    // Feather softens both sides of a border without fading the border itself.
+    const auto soft = Detector::buildMaskFromBoxes(64, 64, {centre}, 8.0f, DetectionShape::Outline, 2.0f);
+    if (!expect(at(soft, 16, 24) == 255 && at(soft, 17, 24) == 255, "feathered border keeps a solid band")) return false;
+    if (!expect(at(soft, 12, 24) > 100 && at(soft, 12, 24) < 180, "feather ramps outside the box")) return false;
+    if (!expect(at(soft, 22, 24) > 100 && at(soft, 22, 24) < 180, "feather ramps inside the band")) return false;
+    if (!expect(at(soft, 7, 24) == 0, "feather ends after its width")) return false;
+    if (!expect(at(soft, 24, 24) < at(soft, 19, 24), "feather keeps falling towards the box centre")) return false;
+
+    // Padding pushes this box 5 px past the left frame edge: its left border is
+    // off-frame, not redrawn along column 0.
+    const DetectionBox left{.label = "person", .confidence = 0.9f, .x = 0.0f, .y = 0.25f, .w = 0.25f, .h = 0.25f};
+    const auto cut = Detector::buildMaskFromBoxes(64, 64, {left}, 0.0f, DetectionShape::Outline, 3.0f, 5.0f);
+    if (!expect(at(cut, 0, 24) == 0 && at(cut, 1, 24) == 0, "off-frame border is not drawn at the frame edge")) return false;
+    if (!expect(at(cut, 18, 24) == 255 && at(cut, 20, 24) == 255 && at(cut, 21, 24) == 0, "visible border kept")) return false;
+    const auto filled = Detector::buildMaskFromBoxes(64, 64, {left}, 4.0f, DetectionShape::Rectangle, 3.0f, 5.0f);
+    if (!expect(at(filled, 0, 24) == 255, "feathered box does not fade where it leaves the frame")) return false;
+    const auto ellipse = Detector::buildMaskFromBoxes(64, 64, {left}, 0.0f, DetectionShape::Ellipse, 3.0f, 5.0f);
+    // Padded box spans x -5..21: the ellipse is centred at x=7.5 (not squeezed
+    // into 0..21), so it still covers this pixel near the frame edge.
+    if (!expect(at(ellipse, 0, 30) == 255, "padded ellipse keeps its centre at the frame edge")) return false;
+
+    // The tracer ends at the padded box, not inside it.
+    const auto tracer = Detector::buildMaskFromBoxes(64, 64, {centre}, 0.0f, DetectionShape::EspLine, 3.0f, 5.0f);
+    if (!expect(at(tracer, 24, 15) == 0, "tracer stops at the padded border")) return false;
+    if (!expect(at(tracer, 27, 6) == 255, "tracer still reaches the padded box")) return false;
+
+    // Padding also grows a silhouette.
+    DetectionBox silhouette = centre;
+    silhouette.outlineIsSemantic = true;
+    silhouette.outline = {{0.375f, 0.25f}, {0.5f, 0.375f}, {0.375f, 0.5f}, {0.25f, 0.375f}};
+    const auto tight = Detector::buildMaskFromBoxes(64, 64, {silhouette}, 0.0f, DetectionShape::Segmentation);
+    const auto grown = Detector::buildMaskFromBoxes(64, 64, {silhouette}, 0.0f, DetectionShape::Segmentation, 3.0f, 3.0f);
+    if (!expect(at(tight, 18, 18) == 0 && at(grown, 18, 18) == 255, "padding dilates the silhouette")) return false;
+    if (!expect(at(grown, 14, 14) == 0, "dilation is limited to the padding")) return false;
+
+    std::cout << "[PASS] testMaskGeometryEdges\n";
+    return true;
+}
+
+// The silhouette matte (scanline fill + distance transform) against a direct
+// per-pixel reference: point-in-polygon and distance to every outline segment.
+bool testSilhouetteMatchesReference() {
+    constexpr int kSize = 200;
+    DetectionBox subject{.label = "person", .confidence = 0.9f, .x = 0.2f, .y = 0.15f, .w = 0.6f, .h = 0.7f};
+    subject.outlineIsSemantic = true;
+    // Irregular, partly concave 14-point outline inside the box.
+    const float points[][2] = {{0.50f, 0.15f}, {0.58f, 0.30f}, {0.78f, 0.32f}, {0.64f, 0.46f}, {0.80f, 0.70f},
+                               {0.60f, 0.62f}, {0.52f, 0.85f}, {0.44f, 0.63f}, {0.21f, 0.74f}, {0.36f, 0.50f},
+                               {0.22f, 0.31f}, {0.41f, 0.33f}, {0.47f, 0.22f}, {0.49f, 0.18f}};
+    for (const auto& p : points) subject.outline.push_back({p[0], p[1]});
+
+    const auto insidePolygon = [&](float x, float y) {
+        bool inside = false;
+        const auto& poly = subject.outline;
+        for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
+            if ((poly[i].y > y) != (poly[j].y > y) &&
+                x < (poly[j].x - poly[i].x) * (y - poly[i].y) / (poly[j].y - poly[i].y) + poly[i].x) inside = !inside;
+        }
+        return inside;
+    };
+    const auto edgeDistance = [&](float px, float py) {
+        float best = 1e9f;
+        const auto& poly = subject.outline;
+        for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
+            const float ax = poly[j].x * kSize, ay = poly[j].y * kSize;
+            const float bx = poly[i].x * kSize, by = poly[i].y * kSize;
+            const float dx = bx - ax, dy = by - ay;
+            const float t = std::clamp(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy), 0.0f, 1.0f);
+            best = std::min(best, std::hypot(px - (ax + t * dx), py - (ay + t * dy)));
+        }
+        return best;
+    };
+    struct Case { float feather; float padding; };
+    for (const Case c : {Case{0.0f, 0.0f}, Case{8.0f, 0.0f}, Case{0.0f, 6.0f}, Case{8.0f, 6.0f}}) {
+        const auto mask = Detector::buildMaskFromBoxes(kSize, kSize, {subject}, c.feather, DetectionShape::Segmentation,
+                                                       6.0f, c.padding);
+        long covered = 0;
+        long coverageMismatch = 0;
+        double errorSum = 0.0;
+        int worst = 0;
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) {
+                const float px = x + 0.5f, py = y + 0.5f;
+                const bool inside = insidePolygon(px / kSize, py / kSize);
+                const float d = edgeDistance(px, py);
+                const float depth = inside ? c.padding + d : c.padding - d;
+                float alpha = 0.0f;
+                if (inside || (c.padding > 0.0f && depth >= 0.0f)) {
+                    alpha = c.feather > 0.0f ? std::clamp(depth / c.feather, 0.0f, 1.0f) : 1.0f;
+                }
+                const int expected = static_cast<int>(alpha * 255.0f);
+                const int actual = mask[size_t(y) * kSize + x];
+                if (expected > 0) ++covered;
+                if ((expected > 0) != (actual > 0)) ++coverageMismatch;
+                errorSum += std::abs(expected - actual);
+                worst = std::max(worst, std::abs(expected - actual));
+            }
+        }
+        const double meanError = errorSum / (kSize * kSize);
+        std::cout << "  silhouette feather " << c.feather << " padding " << c.padding << ": mean error " << meanError
+                  << " levels, worst " << worst << ", coverage mismatch " << coverageMismatch << " of " << covered << "\n";
+        // Distances to pixel centres differ from distances to the outline by
+        // up to about a pixel at sub-pixel spikes; only ramp pixels may differ.
+        if (!expect(meanError <= 1.0, "silhouette matte matches the per-pixel reference")) return false;
+        if (!expect(coverageMismatch <= covered / 50, "silhouette coverage matches the reference")) return false;
+        const int tolerance = c.feather > 0.0f ? static_cast<int>(1.5f * 255.0f / c.feather) + 2 : 0;
+        if (!expect(worst <= tolerance, "edge within 1.5 px of the reference (exact when hard-edged)")) return false;
+    }
+    std::cout << "[PASS] testSilhouetteMatchesReference\n";
+    return true;
+}
+
 bool testFallbackTracksAndTrails() {
     Detector& detector = Detector::instance();
     detector.reset();
@@ -169,42 +292,60 @@ bool testOptionalYoloModel(
                 ", got " + std::to_string(automaticInputSize))) {
         return false;
     }
-    std::cout << "[INFO] YOLO automatic compatibility input: " << automaticInputSize << '\n';
+    const bool fixedInput = detector.yoloInputFixed();
+    std::cout << "[INFO] YOLO automatic input: " << automaticInputSize
+              << (fixedInput ? " (fixed by the model)" : " (dynamic)") << '\n';
     detector.setYoloInputSize(640);
-    if (!expect(detector.yoloInputSize() == 640, "explicit YOLO input size should be applied")) return false;
+    if (!expect(detector.yoloInputSize() == Detector::resolveYoloInputSize(640, automaticInputSize, fixedInput),
+            "explicit YOLO input size should follow the model's input policy")) return false;
     detector.setYoloInputSize(0);
-        if (!expect(detector.yoloInputSize() == automaticInputSize,
-            "automatic YOLO compatibility input should be restored after an explicit override")) {
+    if (!expect(detector.yoloInputSize() == automaticInputSize,
+            "automatic YOLO input should be restored after an explicit override")) {
         return false;
     }
     if (inferenceInputSize > 0) {
         detector.setYoloInputSize(inferenceInputSize);
-        if (!expect(detector.yoloInputSize() == inferenceInputSize,
-                "explicit YOLO inference input size should be applied")) {
+        const int expected = Detector::resolveYoloInputSize(inferenceInputSize, automaticInputSize, fixedInput);
+        if (!expect(detector.yoloInputSize() == expected,
+                "explicit YOLO inference input should resolve to " + std::to_string(expected) + ", got " +
+                    std::to_string(detector.yoloInputSize()))) {
             return false;
         }
     }
     std::cout << "[INFO] YOLO inference input: " << detector.yoloInputSize() << '\n';
     detector.detectFrame(makePatternFrame(1, false));
+    std::cout << "[INFO] " << detector.status() << '\n';
+    if (!expect(detector.yoloReady(), "YOLO model should remain loaded")) return false;
+    if (!expect(detector.status().rfind("YOLO CPU:", 0) == 0,
+            "YOLO should complete a CPU inference pass (falling back to the automatic size if needed), got: " +
+                detector.status())) {
+        return false;
+    }
+    if (fixedInput && inferenceInputSize > 0 && inferenceInputSize != automaticInputSize &&
+        !expect(detector.status().find("fixed at") != std::string::npos,
+            "a size the fixed model cannot run should be reported, got: " + detector.status())) {
+        return false;
+    }
     if (recoveryInputSize > 0) {
-        if (!expect(detector.yoloReady(),
-                "YOLO model should remain loaded after a recoverable inference failure")) {
+        // The probe size failed on a dynamic model: the same call retried at
+        // the automatic size and says so; the failing size is not retried.
+        if (!expect(detector.status().find("failed for this model") != std::string::npos &&
+                    detector.yoloInputSize() == automaticInputSize,
+                "a failing explicit size should fall back to the automatic size, got: " + detector.status())) {
             return false;
         }
-        if (!expect(detector.status().rfind("YOLO inference failed at", 0) == 0,
-                "advanced-resolution probe should report an actionable inference failure, got: " + detector.status())) {
+        detector.setYoloInputSize(inferenceInputSize);
+        if (!expect(detector.yoloInputSize() == automaticInputSize,
+                "a remembered failing size should not be retried for the same request")) {
             return false;
         }
         detector.setYoloInputSize(recoveryInputSize);
         std::cout << "[INFO] YOLO recovery input: " << detector.yoloInputSize() << '\n';
         detector.detectFrame(makePatternFrame(1, false));
         if (!expect(detector.status().rfind("YOLO CPU:", 0) == 0,
-                "YOLO model should recover at the safe input size, got: " + detector.status())) {
+                "YOLO model should run at the recovery input size, got: " + detector.status())) {
             return false;
         }
-    } else if (!expect(detector.status().rfind("YOLO CPU:", 0) == 0,
-                   "YOLO model should complete a CPU inference pass, got: " + detector.status())) {
-        return false;
     }
 
     detector.setPreferOpenCL(true);
@@ -267,6 +408,22 @@ bool testOptionalYoloModel(
     return true;
 }
 #endif
+
+bool testYoloInputSizePolicy() {
+    // Fixed-shape exports (images[1,3,640,640]) only run at their own size.
+    if (!expect(Detector::resolveYoloInputSize(0, 640, true) == 640, "automatic uses the fixed size")) return false;
+    if (!expect(Detector::resolveYoloInputSize(1280, 640, true) == 640, "a fixed model ignores 1280 px")) return false;
+    if (!expect(Detector::resolveYoloInputSize(960, 640, true) == 640, "a fixed model ignores 960 px")) return false;
+    // Dynamic exports accept 320-1536 px in multiples of 32.
+    if (!expect(Detector::resolveYoloInputSize(0, 640, false) == 640, "automatic dynamic size")) return false;
+    if (!expect(Detector::resolveYoloInputSize(1280, 640, false) == 1280, "dynamic 1280 px")) return false;
+    if (!expect(Detector::resolveYoloInputSize(1000, 640, false) == 992, "rounded down to a multiple of 32")) return false;
+    if (!expect(Detector::resolveYoloInputSize(100, 640, false) == 320, "clamped to 320 px")) return false;
+    if (!expect(Detector::resolveYoloInputSize(4000, 640, false) == 1536, "clamped to 1536 px")) return false;
+    if (!expect(Detector::resolveYoloInputSize(0, 0, false) == 640, "no model defaults to 640 px")) return false;
+    std::cout << "[PASS] testYoloInputSizePolicy\n";
+    return true;
+}
 
 // Protobuf helpers to write a minimal ONNX ModelProto for metadata tests.
 void putVarint(std::string& out, uint64_t value) {
@@ -343,7 +500,8 @@ bool testModelMetadata() {
             if (!path.empty()) {
                 const YoloModelInfo real = YoloModel::inspect(path);
                 std::cout << "[INFO] " << path << ": valid=" << real.validOnnx << " classes=" << real.classNames.size()
-                          << " source='" << real.classSource << "' task='" << real.task << "' producer='" << real.producer << "'";
+                          << " source='" << real.classSource << "' task='" << real.task << "' producer='" << real.producer << "'"
+                          << real.tensorSummary();
                 if (!real.classNames.empty()) std::cout << " first='" << real.classNames.front() << "' last='" << real.classNames.back() << "'";
                 std::cout << '\n';
             }
@@ -359,14 +517,19 @@ bool testModelMetadata() {
 
 int main(int argc, char* argv[]) {
     std::cout << "=== Running Detector Unit Tests ===\n";
-    const bool passed = testMaskGeometry() && testFallbackTracksAndTrails() && testModelMetadata();
+    const bool passed = testMaskGeometry() && testMaskGeometryEdges() && testSilhouetteMatchesReference() &&
+        testFallbackTracksAndTrails() && testModelMetadata() && testYoloInputSizePolicy();
 #ifdef Z_HAS_OPENCV_DNN
     if (!passed) return 1;
     if (!testMissingYoloModelReportsActionableError()) return 1;
     // Optional arguments: model, image, expected label, expected automatic
     // input, explicit probe input, then recovery input after a failed probe.
-    if (argc > 1 && !testOptionalYoloModel(argv[1], argc > 2 ? argv[2] : nullptr,
-                                            argc > 3 ? argv[3] : nullptr,
+    // Pass "-" to skip the image or label while giving later arguments.
+    const auto optionalArg = [argc, argv](int index) -> const char* {
+        return argc > index && std::string(argv[index]) != "-" ? argv[index] : nullptr;
+    };
+    if (argc > 1 && !testOptionalYoloModel(argv[1], optionalArg(2),
+                                            optionalArg(3),
                                             argc > 4 ? std::atoi(argv[4]) : 0,
                                             argc > 5 ? std::atoi(argv[5]) : 0,
                                             argc > 6 ? std::atoi(argv[6]) : 0)) return 1;

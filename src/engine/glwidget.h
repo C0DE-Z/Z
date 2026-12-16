@@ -9,6 +9,7 @@
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLFramebufferObject>
+#include <map>
 #include <QOpenGLBuffer>
 #include <QOpenGLVertexArrayObject>
 #include <QElapsedTimer>
@@ -35,7 +36,8 @@ enum class DetectionOverlayStyle {
     Rectangle,
     CornerBrackets,
     RoundedRectangle,
-    Ellipse
+    Ellipse,
+    Silhouette
 };
 
 enum class DetectionColorMode {
@@ -62,7 +64,6 @@ struct DetectionOverlayOptions {
     bool showLinks = false;
     bool showCenters = false;
     bool showEspLines = false;
-    bool replaceBoxesWithOutline = true;
     int lineWidth = 2;
     int labelPointSize = 15;
     int maxDetections = 64;
@@ -71,6 +72,10 @@ struct DetectionOverlayOptions {
     int trailWidth = 2;
     int trailOpacity = 180;
     float linkDistance = 0.25f;
+    // Mask padding as a fraction of the frame, added to drawn boxes so a
+    // "Match mask" guide sits on the padded effect mask.
+    float padX = 0.0f;
+    float padY = 0.0f;
 };
 
 class GLWidget : public QOpenGLWidget, protected QOpenGLExtraFunctions {
@@ -102,9 +107,63 @@ public:
     // Effects from index layerEffectStart on belong to the layer (track);
     // they are limited by layer masks instead of clip masks.
     void setActiveEffects(const std::vector<AppliedEffect>& effects, size_t layerEffectStart = SIZE_MAX);
-    // Plugin ids of effects baked into the decoded frame (datamosh, CPU bitwise).
-    void setDecoderEffectIds(const std::vector<std::string>& ids) { m_decoderEffectIds = ids; }
+    // Effects baked into the decoded frame (datamosh, CPU bitwise), with
+    // their mask references; from index layerEffectStart on they belong to
+    // the layer. The first one limited by a mask gates the baked frame.
+    void setDecoderEffects(const std::vector<AppliedEffect>& effects, size_t layerEffectStart = SIZE_MAX) {
+        m_decoderEffects = effects;
+        m_decoderLayerEffectStart = layerEffectStart;
+    }
+    // Compositing (Premiere's Motion, Opacity and blend modes over several
+    // video tracks). Each layer renders through its own effects, masks and
+    // feedback history; it is then fitted into the frame keeping its aspect
+    // ratio, transformed, and blended over the layers below it.
+    struct LayerComposite {
+        ClipTransform::Sample transform;
+        // The footage's own size, for its aspect ratio (0: fill the frame).
+        int sourceWidth = 0;
+        int sourceHeight = 0;
+    };
+    struct UnderlayLayer {
+        std::string key; // stable per layer (its track): keeps its textures and feedback
+        LayerComposite composite;
+        std::shared_ptr<const DecodedVideoFrame> frame;
+        bool transition = false;
+        DecodedVideoFrame transitionA;
+        DecodedVideoFrame transitionB;
+        double transitionProgress = 0.0;
+        std::string transitionPlugin;
+        std::vector<std::pair<std::string, float>> transitionUniforms;
+        std::vector<AppliedEffect> effects;
+        size_t layerEffectStart = SIZE_MAX;
+        std::vector<AppliedEffect> decoderEffects;
+        size_t decoderLayerEffectStart = SIZE_MAX;
+        std::vector<ClipMask> clipMasks;
+        double clipMaskTime = 0.0;
+        std::vector<ClipMask> layerMasks;
+        double layerMaskTime = 0.0;
+        double effectTime = 0.0; // the effects' animation clock (clip time)
+        // Adjustment layer: no picture of its own; its effects (and opacity)
+        // apply to everything composited below it.
+        bool adjustment = false;
+    };
+    // The layers under the top one, bottom first. The top layer is the one
+    // set through updateFrame / setActiveEffects / setClipMasks.
+    void setUnderlays(std::vector<UnderlayLayer> layers);
+    // Layers above the top one (adjustment layers), bottom first.
+    void setOverlays(std::vector<UnderlayLayer> layers);
+    size_t overlayCount() const { return m_overlays.size(); }
+    void setTopComposite(const LayerComposite& composite);
+    size_t underlayCount() const { return m_underlays.size(); }
+    const LayerComposite& topComposite() const { return m_topComposite; }
+
     void setShowOverlay(bool show);
+    // Largest size the preview pipeline renders at (invalid: the widget's
+    // size). The Program monitor sets the source size when zoomed past 100%,
+    // so effects never run at more pixels than the footage has; the result
+    // is scaled up for display.
+    void setPreviewRenderLimit(const QSize& limit);
+    QSize previewRenderSize() const;
     void setAsyncTextureUploads(bool enabled);
     bool asyncTextureUploads() const { return m_asyncTextureUploads; }
     void setRendererBackend(RenderBackendKind backend);
@@ -120,7 +179,6 @@ public:
     void setMaskEnabled(bool enabled);
     bool maskEnabled() const { return m_maskEnabled; }
     void setMaskInverted(bool inverted);
-    void setDetectionMaskEffectIds(std::vector<std::string> effectIds);
     bool maskInverted() const { return m_maskInverted; }
     void setMaskData(int width, int height, const std::vector<uint8_t>& maskR);
     void setMaskData(int width, int height, std::vector<uint8_t>&& maskR);
@@ -130,6 +188,11 @@ public:
     // avoid capturing a queued, stale QOpenGLWidget paint.
     void renderFrameNow();
     QImage grabRenderedFrame();
+    // The frame on screen at most `maxWidth` wide (top-down RGBA, straight
+    // alpha), for the scopes. Cheap: a small blit and readback.
+    QImage grabScopeFrame(int maxWidth);
+    // Counts finished preview paints (new pictures for the scopes).
+    quint64 presentedFrames() const { return m_presentedFrames; }
     bool renderExportFrame(int targetW, int targetH, std::vector<uint8_t>& outRgbaBuffer);
     // Renders and converts to planar YUV 4:2:0 (I420, BT.601 limited range)
     // on the GPU, flattened onto black, top-down rows. Size must be even.
@@ -219,6 +282,21 @@ protected:
 private:
     double m_time = 0.0;
     bool hasNewFrame = false;
+    quint64 m_presentedFrames = 0;
+    QOpenGLFramebufferObject* scopeFbo = nullptr;
+    // 3D textures of the .cube files used by Apply LUT, by path (reloaded
+    // when the file changes).
+    struct LutTexture {
+        GLuint texture = 0;
+        int size = 0;
+        float domainMin[3] = {0.0f, 0.0f, 0.0f};
+        float domainMax[3] = {1.0f, 1.0f, 1.0f};
+        qint64 modified = 0;
+        bool failed = false;
+    };
+    std::map<std::string, LutTexture> m_luts;
+    const LutTexture* lutTexture(const std::string& path);
+    QSize m_previewRenderLimit;
     PresentObserver m_presentObserver;
     YuvMatrix m_exportYuvMatrix = YuvMatrix::Bt601;
     void setYuvExportUniforms();
@@ -248,7 +326,8 @@ private:
     GLuint videoTexture2 = 0;
     GLuint baseTexture = 0;
     bool hasBaseTexture = false;
-    std::vector<std::string> m_decoderEffectIds;
+    std::vector<AppliedEffect> m_decoderEffects;
+    size_t m_decoderLayerEffectStart = SIZE_MAX;
     GLuint maskTexture = 0;
     std::array<GLuint, 3> uploadPbos{};
     unsigned int nextUploadPbo = 0;
@@ -267,7 +346,6 @@ private:
     std::vector<uint8_t> pendingMask;
     int pendingMaskW = 0;
     int pendingMaskH = 0;
-    std::vector<std::string> m_detectionMaskEffectIds;
     std::vector<ClipMask> m_clipMasks;
     double m_clipMaskLocalTime = 0.0;
     std::vector<ClipMask> m_layerMasks;
@@ -299,6 +377,8 @@ private:
         QOpenGLFramebufferObject* feedback = nullptr;
         QOpenGLFramebufferObject* mask = nullptr;
         QOpenGLFramebufferObject* exportFbo = nullptr;
+        QOpenGLFramebufferObject* accumA = nullptr;
+        QOpenGLFramebufferObject* accumB = nullptr;
     };
     PipelineTargets parkedTargets;
     bool exportTargetsActive = false;
@@ -319,6 +399,60 @@ private:
     bool collectPendingYuvLocked(std::vector<uint8_t>& outYuv);
     QOpenGLShaderProgram* exportBlitShader = nullptr;
     void renderPipeline(int w, int h, bool toScreen, bool isExport);
+    GLuint renderLayerChain(int w, int h);
+    void presentRenderedFrame(GLuint currentTex, int w, int h, bool toScreen, bool isExport, const QElapsedTimer& renderTimer);
+
+    // Compositing state (see setUnderlays).
+    struct UnderlaySlot {
+        UnderlayLayer layer;
+        bool hasNewFrame = true;
+        // Swapped with the widget's per-layer members while the slot renders.
+        std::shared_ptr<const DecodedVideoFrame> sharedFrame;
+        DecodedVideoFrame plainFrame;
+        bool isTransitioning = false;
+        DecodedVideoFrame transitionFrame1;
+        DecodedVideoFrame transitionFrame2;
+        double transitionProgress = 0.0;
+        std::vector<std::pair<std::string, float>> transitionUniforms;
+        std::string transitionPlugin;
+        GLuint videoTexture = 0;
+        GLuint videoTexture2 = 0;
+        GLuint baseTexture = 0;
+        bool hasBaseTexture = false;
+        int lastFrameWidth = 0;
+        int lastFrameHeight = 0;
+        bool lastFrameHasAlpha = false;
+        std::vector<AppliedEffect> decoderEffects;
+        size_t decoderLayerEffectStart = SIZE_MAX;
+        std::vector<AppliedEffect> effects;
+        size_t layerEffectStart = SIZE_MAX;
+        std::vector<ClipMask> clipMasks;
+        double clipMaskTime = 0.0;
+        std::vector<ClipMask> layerMasks;
+        double layerMaskTime = 0.0;
+        double effectTime = 0.0;
+        bool detectionMaskEnabled = false;
+        QOpenGLFramebufferObject* feedback[2] = {nullptr, nullptr}; // preview, export
+        QOpenGLFramebufferObject* currentFeedback = nullptr;
+    };
+    std::vector<std::unique_ptr<UnderlaySlot>> m_underlays;
+    std::vector<std::unique_ptr<UnderlaySlot>> m_overlays;
+    void assignLayerSlots(std::vector<std::unique_ptr<UnderlaySlot>>& slotsOut, std::vector<UnderlayLayer> layers);
+    void renderStackSlot(UnderlaySlot& slot, int w, int h, bool forExport,
+                         QOpenGLFramebufferObject*& readAccum, QOpenGLFramebufferObject*& writeAccum);
+    std::vector<std::unique_ptr<UnderlaySlot>> m_retiredUnderlays; // GL objects freed with the context current
+    LayerComposite m_topComposite;
+    QOpenGLShaderProgram* layerCompositeShader = nullptr;
+    QOpenGLFramebufferObject* fboAccumA = nullptr;
+    QOpenGLFramebufferObject* fboAccumB = nullptr;
+    bool topLayerPassesThrough(int w, int h) const;
+    GLuint renderCompositeStack(int w, int h, bool forExport);
+    void compositeLayer(GLuint layerTexture, const LayerComposite& composite, int w, int h, int sourceWidth,
+                        int sourceHeight, QOpenGLFramebufferObject*& readAccum, QOpenGLFramebufferObject*& writeAccum);
+    void prepareUnderlayGL(UnderlaySlot& slot, int w, int h, bool forExport);
+    void swapUnderlayState(UnderlaySlot& slot);
+    void releaseUnderlayGL(UnderlaySlot& slot);
+    void releaseRetiredUnderlays();
     void uploadMaskPixels(const std::vector<uint8_t>& pixels, int width, int height, bool flipVertical = false);
     void drawDetectionExportOverlay(QPainter& painter, int targetW, int targetH) const;
 
@@ -352,6 +486,7 @@ private:
     double m_featherDragTop = 0.0;  // view y of the outline top when feather drag began
     void finishMaskPath();
     void renderMaskDirectOverlay(QPainter& painter);
+    void renderSiblingMaskOutlines(QPainter& painter);
     void renderMaskDrawingPreview(QPainter& painter);
     void resetMaskDragState();
     MaskGenerator::Sample editMaskSample() const;

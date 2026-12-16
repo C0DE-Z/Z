@@ -4,7 +4,8 @@
 
 | Concern | Where |
 | --- | --- |
-| Mask data (shape, mode, transform, feather, path keys, targets) | `src/core/project.h` (`ClipMask`), `src/core/maskpath.h` |
+| Mask data (shape, mode, transform, feather, path keys) | `src/core/project.h` (`ClipMask`), `src/core/maskpath.h` |
+| Which masks limit which effect (per effect, inside/outside) | `AppliedEffect::maskRefs` in `src/core/project.h`; helpers in `src/core/effectmasks.h` |
 | Path geometry, path keyframes, vertex editing, freehand simplify | `src/core/maskpath.cpp` |
 | Rasterizing and combining masks (preview **and** export) | `src/engine/maskgenerator.cpp` |
 | Applying masks on the GPU (per effect, decoder effects, clip cut-out) | `GLWidget::renderPipeline` in `src/engine/glwidget.cpp` |
@@ -27,8 +28,36 @@ pushes one snapshot (one per drag, not per mouse move).
 * **Geometry space**: masks are rasterized with the *source* aspect ratio at the
   output height and sampled through texture coordinates, so rotated masks cover
   the same footage in any preview shape or export size.
-* **Applies to**: *All effects*, *Chosen effects* (effect instances), or
-  *Clip (cut out)* — multiplies the layer's alpha after all effects.
+* **Where an effect applies** is stored on the effect (like After Effects' mask
+  references): each effect lists the masks of its clip (or layer) that limit it,
+  each **inside** or **outside**. Inside references combine in mask-list order with
+  their modes; outside references are removed from that area. No references means
+  the whole clip (or, for a layer effect, every clip on the track). One mask can
+  keep one effect inside and another outside.
+* **Active Effects** shows this on every row with an *applies to* dropdown:
+  *Whole clip*, *Inside/Outside* each mask, *Inside/Outside tracked subjects*
+  (when the clip has a scan or the subject mask is on), *Everything on <track>*
+  (moves the effect to the layer) or, for a layer effect, *Only the clip …*
+  (moves it to the selected clip). An effect limited by several masks shows them
+  (“Masks: inside “A”, outside “B””); edit those in the Masks panel or pick one
+  option to replace them. Every change is one undo step.
+* **Masks panel → Applies to** is the same data seen from the mask: *All effects*
+  (every effect of the clip uses it; effects added later inherit it), *Chosen
+  effects* (select them below; each shows inside/outside), or *Clip (cut out)* /
+  *Clip (remove inside)*, which multiply the layer's alpha after all effects and
+  do not limit effects. *Inside mask: Effects on/off* sets every use of the mask;
+  *Mixed* means effects use it on different sides.
+* **Defaults**: a new mask limits every effect of its owner (inside); a duplicated
+  mask is used exactly like the original; deleting a mask frees its effects. A new
+  effect starts with the masks every existing effect uses (all effect masks when it
+  is the first effect). Disabled masks keep their references but limit nothing.
+* **Older projects** stored targets on the mask; they load as the equivalent
+  effect references (no targets = every effect).
+* **Mask colours** (After Effects): every new or duplicated mask gets the next
+  colour of a cycle; change it with **Color** or right-click in the mask list.
+  The colour is the mask's outline in Preview, its chip in the mask list and in
+  each effect's *applies to* dropdown, and its keyframe diamonds on the clip.
+  While a mask is edited, the clip's other masks are outlined in their colours.
 * **Opaque exports** flatten transparency onto black (previously alpha was simply
   dropped, revealing masked-out pixels).
 
@@ -42,12 +71,58 @@ path key with the same point count; keys with different point counts are **held*
 (never blended) and the preview says so. Cutting a clip re-times the right half's
 mask keys so the animation continues.
 
+Clip mask keys, scan samples and tracked positions are stored in **content time**
+(seconds of footage from the clip's in-point), not timeline time. When a clip is
+slowed down, sped up, ramped or reversed, its masks therefore stay on the same
+footage; the timeline draws each key where that footage now plays
+(`ProjectClip::timelineAtContent`). Layer masks belong to a track and stay in
+timeline time.
+
 ## Layer order
 
 Tracks are drawn top-to-bottom in the timeline; the **last video track in the list
 (highest V number) is in front**. The renderer shows the front-most *visible* clip
 at the playhead. Hidden tracks are skipped in preview and export; locked tracks
 reject moves, drops, cuts, deletes and track deletion.
+
+## Automatic masks and guides
+
+The AI panel has four pages. **Scan** loads the model, sets the interval or every-frame option and runs analysis. **Subjects** controls the tracks and class filters. **Mask** determines where GLSL effects run. **Guides** determines the lines and labels drawn on top of the image. The main Masks dock remains available for manual path editing and tracking.
+
+After a new whole-clip scan, **Automatically mask effects after scan** enables a tracked effect mask by default. Use **Mask → Limit effects to tracked subjects** to turn it off or enable it for an older scan. Auto uses the model silhouette where available, otherwise a box. Box and Ellipse ignore the semantic contour; border and tracer styles are for automatic effects, not editable contours. Mask enablement, shape, inversion, padding, feather and border width are stored on the scan. Whole-clip rebakes use the current defaults; marked replacements preserve the existing settings. No subjects means an empty selection, not an unmasked full-frame effect. Which effects the subject mask limits is stored per effect (shown in **Active Effects** as *Inside/Outside tracked subjects*, and in **Detect → Apply to all GLSL effects** / the effect list): turning the subject mask on with no effect using it yet limits every shader effect of the clip, and effects added later inherit it when all the others use it. An effect's own manual masks take precedence; the subject mask applies to it only while none of them do. Decoder-side effects (datamosh, legacy CPU logic) and layer effects cannot use the subject mask.
+
+Tracked-mask geometry (all values in source pixels, so live detection on a reduced preview frame draws the same size as the export):
+
+* **Padding** grows the box, ellipse or silhouette outwards. Geometry comes from the real (padded) box and is then clipped by the frame: a subject at the frame edge is cut by the edge, never squeezed or outlined along it.
+* **Box, Ellipse, Auto**: **feather** ramps inwards from the padded edge, so the effect stays inside the padded shape.
+* **Box border**: **Border width** is the solid band, exactly that many pixels, starting at the padded box edge. **Feather** softens both sides of the band (outside the box and towards its centre) without fading the band itself. **Box border + tracer** adds a line of the same width from the frame's bottom-centre to the bottom of the padded box. Border width is disabled for the other shapes.
+* **Invert** applies the effect to the exact complement of the chosen shape. With no subject on a frame the selection is empty, so normally nothing is affected and inverted the whole frame is.
+* Effects that read the mask themselves (the **Object Mask** plugin) are not composited through it a second time; they receive the Invert state and combine it with their own Invert parameter.
+
+Guides default to **Match mask**. Selecting a separate guide shape does not change the effect mask. Turn off the detection overlay for clean output. A converted editable mask is independent of subsequent guide or automatic mask edits.
+
+On supported Windows x64 builds the model status should say **DirectML GPU ready**. A deployment configured with DirectML now requires verified packages instead of silently compiling with no DirectML when downloads fail. The runtime can still fall back if the GPU or model fails. Scan status reports the backend, measured samples per second, elapsed time and estimated remaining time.
+
+## AI subjects and feature tracking
+
+1. Select a video clip, open **Detect → Scan** and wait for **loaded**. On Windows the download folder is `%LOCALAPPDATA%/Z-Creative/Z/models`; Z also searches application data, `models` beside the executable, added folders and one subfolder level. Use **Add Folder**, **Browse** or **Rescan** for custom ONNX exports. A matching `.names` sibling (one line per ID) is used only when `names` metadata is absent. Numbered classes are not verified names. No download is needed for installed models.
+2. Use a segmentation export such as YOLO26x-seg for silhouettes. YOLOv5x6 detects boxes. Keep **Prefer GPU acceleration** checked for DirectML on supported Windows x64 builds. Watch the actual backend in the scan status. OpenCV OpenCL/CPU is the fallback, and unchecking forces CPU. 640 px is the model input, not the output size. A dense scan cannot recover details below the model's resolution. A model exported with a fixed input size (for example `images [1,3,640,640]`, as YOLO26x-seg and the YOLOv5x6 export are) only runs at that size: **Inference resolution** disables other sizes for it (re-export with `dynamic=True` or a larger `imgsz` to use them). For a dynamic model, if a larger size fails Z retries once at the automatic size, keeps using it and says so in the status instead of failing every sample.
+3. **Detect → Scan → Scan selected clip** samples the source from trim-in up to, but excluding, trim-out. For moving subjects reduce the sample interval (40 ms for 25 fps). The default one second is for coarse review, not rotoscoping. Pause/Resume acts between samples; Cancel discards pending work. A successful rescan replaces the scan, not masks already created. Save after it finishes.
+4. Scrub to a visible sample. In **Current Objects**, select the numbered track and optionally **Rename Track**. Choose **Convert selection to editable mask**. For a segmentation track this writes the available silhouettes across the entire scanned portion, including before the playhead. Sampled gaps produce empty shapes. For a box-only source Z tries a single GrabCut trace, then an editable box. Neither is a segmentation sequence. Review before applying.
+5. In **Masks** use clip scope. Edit the generated path or add transform keys to correct drift. Feather, expansion, opacity, inversion, add/subtract/intersect and per-effect targeting are nondestructive. Example: put a pixelation effect on the clip, then in **Active Effects** set its dropdown to **Inside “<mask>”** to pixelate only the subject or **Outside “<mask>”** to preserve the subject instead; a second effect can use the same mask on the other side. **Clip (cut out)** keeps the inside; **Clip (remove inside)** keeps the outside. Turn off detection overlays when you want only the treatment. Check the intended export frames; no additional AI plugin is required.
+6. For a point, position a small mask center on a distinctive textured feature. On builds with OpenCV use **Track Point →** or **← Track Point** from the playhead. Set an Out or In mark respectively to limit the solve. This follows translation, not deformation. Review the stop message. A usable result creates a new position-keyed copy and disables the original. On drift, reposition the center and track again over just the affected interval. Use a separate mask per point. Pause or cancel under **Detect → Scan**. Reverse tracking decodes backwards and can be slower.
+7. Save the project normally. Track data and editable masks live on their source clip; generated keys are clip-local. Use Undo for a generated mask or point run. Back up a project before opening it in an older editor: older versions may discard empty visibility keys.
+
+See the [AI validation report](../reports/PROJECT_Z_AI_DETECTION_TRACKING_AND_MASKING_REPORT.md) for measured performance, known failures, test conditions and scope.
+
+### Frame-accurate scans and range edits
+
+- **Detect → Scan → Every decoded frame (source PTS)** indexes actual decoded presentation times, including delayed frames, and disables the interval control. Indexing adds a decoding pass; it does not run inference twice. Unchecked keeps the faster interval sampler. Point tracking uses source timestamps in either direction regardless of this setting.
+- After an initial scan, set timeline In and Out marks within the clip. Choose **Rescan In–Out** with the same source and model. Out is exclusive. The editor retains observations outside the interval and tries to match class and overlap at the two seams. New or conflicting identities get new IDs. Check identities, aliases and hidden tracks after a difficult crossing. Baked masks are separate edits: regenerate them to use a changed scan.
+- **List Subjects in Range** lists ID, alias or class, first/last observed timeline seconds and mean confidence. Without a valid mark pair it uses the trimmed clip. Double-click a row to seek, then review the current object. These are observation spans, not proof of continuous visibility. Refresh after changing marks, edits or renames.
+- **Saving:** the new editor reads both old flat sample arrays and paged scans. A new or replaced scan is written as pages of up to 64 observations, embedded in the project. Older versions cannot read these pages. Keep a backup or Save As before using the new build on a project that must still open in an older release.
+- A point solve inserts guard keys to return to the original position outside the solved span. The original mask stays available. Review the boundary manually where the existing curve is strongly eased. This is translation tracking, not a rotation or pose solve.
+- The Model panel now lists declared ONNX graph types and dimensions. Symbolic dimensions are shown as declared, not as measured sizes. Explicit unsupported tasks, input types and incompatible image layouts are rejected before weight import. Matching a signature is not proof of a compatible postprocessor. Do not transfer class choices or identities between unrelated weights.
 
 ## Known limitations
 
@@ -56,8 +131,6 @@ reject moves, drops, cuts, deletes and track deletion.
   work. Adding them needs a per-layer compositing pass in `renderPipeline`.
 * The timeline shows mask keyframes as diamonds on the clip; moving them is done
   with the Masks panel (◀ ▶, ◆ Keyframe, Remove Key), not by dragging in the timeline.
-* Tracking is the existing detection-scan tracker (position/scale keys). There is
-  no forward/backward/frame-step tracker; where the object is lost the mask holds
-  (stepped keys) and the user is told how many spans to check.
+* The legacy **Track Mask** action transfers position/scale only and holds through gaps. **Convert selection to editable mask** instead bakes available outlines and hides missing samples. This is a single outer contour, not a hair matte. Point tracks stop on weak matches; check cuts and occlusions manually.
 * Mask path keys are not editable in the timeline keyframe lane.
 * Single vertex selection only (no marquee multi-select).

@@ -1,4 +1,7 @@
 #include "editor_harness.h"
+#include <QComboBox>
+#include <QKeyEvent>
+#include <cmath>
 
 #include <QListWidget>
 
@@ -86,6 +89,7 @@ void EditorHarness::stopHeartbeat() {
 
 void EditorHarness::handleModalDialogs() {
     if (QWidget* popup = QApplication::activePopupWidget()) {
+        if (popupHandler && popupHandler(popup)) return;
         dialogs << QStringLiteral("Popup: %1").arg(QString::fromLatin1(popup->metaObject()->className()));
         popup->close();
         return;
@@ -135,17 +139,109 @@ QAction* EditorHarness::action(const QString& text) const {
     return nullptr;
 }
 
+// A point on the clip body that is not on a control: video clips near the
+// top (as before), audio clips near the bottom (below the 0 dB volume line,
+// away from the fade handles in the top band).
+int EditorHarness::clipBodyY(int trackIndex, const ProjectClip& clip) const {
+    const QRect rect = w.timelinePanel->clipRect(trackIndex, clip);
+    const bool audio = Project::instance().getTracks()[trackIndex].type == TimelineTrackType::Audio;
+    return audio ? rect.bottom() - 5 : rect.top() + 7;
+}
+
 QPoint EditorHarness::clipPoint(int trackIndex, int clipIndex, double offsetSeconds) const {
     const auto& clip = Project::instance().getTracks()[trackIndex].clips[clipIndex];
     const double offset = offsetSeconds < 0.0 ? clip.sourceDuration * 0.5 : std::min(offsetSeconds, clip.sourceDuration * 0.5);
     const double t = clip.timelineStart + offset;
-    return {w.timelinePanel->timeToX(t), 25 + trackIndex * 35 + 10};
+    return {w.timelinePanel->timeToX(t), clipBodyY(trackIndex, clip)};
 }
 
 QPoint EditorHarness::clipEdgePoint(int trackIndex, int clipIndex, bool rightEdge) const {
     const auto& clip = Project::instance().getTracks()[trackIndex].clips[clipIndex];
     const double t = rightEdge ? clip.timelineStart + clip.sourceDuration : clip.timelineStart;
-    return {w.timelinePanel->timeToX(t) + (rightEdge ? -1 : 1), 25 + trackIndex * 35 + 10};
+    return {w.timelinePanel->timeToX(t) + (rightEdge ? -1 : 1), clipBodyY(trackIndex, clip)};
+}
+
+int EditorHarness::timeX(double timelineTime) const {
+    return w.timelinePanel->timeToX(timelineTime);
+}
+
+QPoint EditorHarness::fadeHandlePoint(int trackIndex, int clipIndex, bool fadeIn) const {
+    const auto& clip = Project::instance().getTracks()[trackIndex].clips[clipIndex];
+    const QRect rect = w.timelinePanel->clipRect(trackIndex, clip);
+    const double pps = w.timelinePanel->pixelsPerSecond;
+    const double length = fadeIn ? std::max(0.0, clip.fadeIn - clip.fadeInOutside) : std::max(0.0, clip.fadeOut - clip.fadeOutOutside);
+    const int offset = static_cast<int>(std::round(length * pps)) + 3;
+    return {fadeIn ? rect.left() + offset : rect.left() + rect.width() - 1 - offset, rect.top() + 4};
+}
+
+int EditorHarness::volumeLineY(int trackIndex, int clipIndex, double db) const {
+    const auto& clip = Project::instance().getTracks()[trackIndex].clips[clipIndex];
+    const QRect lane = w.timelinePanel->volumeLane(w.timelinePanel->clipRect(trackIndex, clip));
+    return static_cast<int>(std::round(w.timelinePanel->laneDbToY(lane, db)));
+}
+
+int EditorHarness::speedLineY(int trackIndex, int clipIndex, double speed) const {
+    const auto& clip = Project::instance().getTracks()[trackIndex].clips[clipIndex];
+    const QRect lane = w.timelinePanel->clipRect(trackIndex, clip).adjusted(0, 3, 0, -3);
+    return static_cast<int>(std::round(w.timelinePanel->speedToY(lane, speed)));
+}
+
+QPoint EditorHarness::headerButtonPoint(int trackIndex, const QString& button) const {
+    const QStringList buttons = w.timelinePanel->headerButtons(trackIndex);
+    const int slot = static_cast<int>(buttons.indexOf(button));
+    if (slot < 0) return {-1, -1};
+    return w.timelinePanel->headerButtonRect(trackIndex, slot).center();
+}
+
+QPoint EditorHarness::headerFaderKnob(int trackIndex) const {
+    const QRect fader = w.timelinePanel->headerFaderRect(trackIndex);
+    const double gain = Project::instance().getTracks()[trackIndex].volume;
+    const double db = gain <= 0.0 ? Timeline::kLineMinDb : std::clamp(20.0 * std::log10(gain), Timeline::kLineMinDb, Timeline::kLineMaxDb);
+    const double f = (db - Timeline::kLineMinDb) / (Timeline::kLineMaxDb - Timeline::kLineMinDb);
+    return {fader.left() + static_cast<int>(std::round(f * fader.width())), fader.center().y()};
+}
+
+QPoint EditorHarness::trackResizePoint(int trackIndex) const {
+    const QRect header = w.timelinePanel->headerRect(trackIndex);
+    return {header.left() + 20, header.top() + header.height()};
+}
+
+QPoint EditorHarness::masterFaderKnob() const {
+    const QRect fader = w.timelinePanel->masterFaderRect();
+    const double gain = Project::instance().getMasterVolume();
+    const double db = gain <= 0.0 ? Timeline::kLineMinDb : std::clamp(20.0 * std::log10(gain), Timeline::kLineMinDb, Timeline::kLineMaxDb);
+    const double f = (db - Timeline::kLineMinDb) / (Timeline::kLineMaxDb - Timeline::kLineMinDb);
+    return {fader.left() + static_cast<int>(std::round(f * fader.width())), fader.center().y()};
+}
+
+float EditorHarness::trackMeterLevel(int trackIndex) const {
+    return trackIndex >= 0 && trackIndex < static_cast<int>(w.timelinePanel->trackMeters.size())
+        ? std::max(w.timelinePanel->trackMeters[static_cast<size_t>(trackIndex)].level,
+                   w.timelinePanel->trackMeters[static_cast<size_t>(trackIndex)].hold)
+        : 0.0f;
+}
+
+float EditorHarness::masterMeterLevel() const {
+    return std::max(w.timelinePanel->masterMeters[0].hold, w.timelinePanel->masterMeters[1].hold);
+}
+
+void EditorHarness::doubleClick(QWidget* target, const QPoint& pos, Qt::KeyboardModifiers modifiers) {
+    const QPoint global = target->mapToGlobal(pos);
+    QMouseEvent press(QEvent::MouseButtonPress, pos, global, Qt::LeftButton, Qt::LeftButton, modifiers);
+    QApplication::sendEvent(target, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, pos, global, Qt::LeftButton, Qt::NoButton, modifiers);
+    QApplication::sendEvent(target, &release);
+    QMouseEvent twice(QEvent::MouseButtonDblClick, pos, global, Qt::LeftButton, Qt::LeftButton, modifiers);
+    QApplication::sendEvent(target, &twice);
+    QMouseEvent release2(QEvent::MouseButtonRelease, pos, global, Qt::LeftButton, Qt::NoButton, modifiers);
+    QApplication::sendEvent(target, &release2);
+}
+
+void EditorHarness::keyPress(QWidget* target, int key, Qt::KeyboardModifiers modifiers) {
+    QKeyEvent press(QEvent::KeyPress, key, modifiers);
+    QApplication::sendEvent(target, &press);
+    QKeyEvent release(QEvent::KeyRelease, key, modifiers);
+    QApplication::sendEvent(target, &release);
 }
 
 QPoint EditorHarness::rulerPoint(double timelineTime) const {
@@ -156,6 +252,13 @@ void EditorHarness::click(QWidget* target, const QPoint& pos) {
     QMouseEvent press(QEvent::MouseButtonPress, pos, target->mapToGlobal(pos), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(target, &press);
     QMouseEvent release(QEvent::MouseButtonRelease, pos, target->mapToGlobal(pos), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(target, &release);
+}
+
+void EditorHarness::rightClick(QWidget* target, const QPoint& pos) {
+    QMouseEvent press(QEvent::MouseButtonPress, pos, target->mapToGlobal(pos), Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+    QApplication::sendEvent(target, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, pos, target->mapToGlobal(pos), Qt::RightButton, Qt::NoButton, Qt::NoModifier);
     QApplication::sendEvent(target, &release);
 }
 
@@ -179,11 +282,52 @@ void EditorHarness::drag(QWidget* target, const QPoint& from, const QPoint& to, 
 }
 
 QString EditorHarness::activeEffectsText() const {
+    // "Name → applies to" for each row, e.g. "Glow → Inside “Rect 1”".
     QStringList names;
     if (w.activeEffectsList) {
-        for (int row = 0; row < w.activeEffectsList->count(); ++row) names << w.activeEffectsList->item(row)->text();
+        for (int row = 0; row < w.activeEffectsList->count(); ++row) {
+            QListWidgetItem* item = w.activeEffectsList->item(row);
+            QString text = item->data(Qt::UserRole + 2).toString();
+            if (auto* combo = effectRegionCombo(row)) text += " → " + combo->currentText();
+            names << text;
+        }
     }
     return names.join(" | ");
+}
+
+void EditorHarness::setClipLabel(const std::string& hex) {
+    w.timelinePanel->setSelectionLabel(hex);
+}
+
+void EditorHarness::selectLabelGroup(int trackIndex, int clipIndex) {
+    w.timelinePanel->selectLabelGroup(trackIndex, clipIndex);
+}
+
+QPoint EditorHarness::markerPoint(const TimelineMarker& marker) const {
+    return w.timelinePanel->markerRect(marker).center();
+}
+
+QPoint EditorHarness::trackNamePoint(int trackIndex) const {
+    return w.timelinePanel->headerNameRect(trackIndex).center();
+}
+
+QComboBox* EditorHarness::effectRegionCombo(int row) const {
+    if (!w.activeEffectsList || row < 0 || row >= w.activeEffectsList->count()) return nullptr;
+    QWidget* rowWidget = w.activeEffectsList->itemWidget(w.activeEffectsList->item(row));
+    return rowWidget ? rowWidget->findChild<QComboBox*>("effectAppliesTo") : nullptr;
+}
+
+bool EditorHarness::chooseEffectRegion(int row, const QString& key) {
+    QComboBox* combo = effectRegionCombo(row);
+    if (!combo) return false;
+    const int index = combo->findData(key);
+    if (index < 0) return false;
+    // As a user pick: activated, then the queued apply.
+    combo->setCurrentIndex(index);
+    emit combo->activated(index);
+    QApplication::processEvents();
+    QApplication::processEvents();
+    return true;
 }
 
 QString EditorHarness::saveStatusText() const {
