@@ -19,7 +19,6 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QProgressDialog>
-#include <cmath>
 
 EditorHarness::EditorHarness(MainWindow& window) : w(window) {
     clock.start();
@@ -139,9 +138,7 @@ QAction* EditorHarness::action(const QString& text) const {
     return nullptr;
 }
 
-// A point on the clip body that is not on a control: video clips near the
-// top (as before), audio clips near the bottom (below the 0 dB volume line,
-// away from the fade handles in the top band).
+// Avoid the trim, fade and automation hit areas.
 int EditorHarness::clipBodyY(int trackIndex, const ProjectClip& clip) const {
     const QRect rect = w.timelinePanel->clipRect(trackIndex, clip);
     const bool audio = Project::instance().getTracks()[trackIndex].type == TimelineTrackType::Audio;
@@ -336,6 +333,7 @@ QString EditorHarness::saveStatusText() const {
 
 void EditorHarness::markSaved() {
     w.savedProjectSnapshot = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
+    ++w.projectCheckRevision;
     w.projectModified = false;
 }
 

@@ -1,5 +1,4 @@
-# Microsoft publishes native binaries and headers in these NuGet packages.
-# Keep the downloads in the build tree. Offline builds can use -DZ_DIRECTML=OFF.
+# Set Z_DIRECTML=OFF for offline builds.
 set(dml_root "${CMAKE_BINARY_DIR}/dml")
 set(Z_DML_PACKAGE_DIR "${dml_root}" CACHE PATH "Cache for verified NuGet archives")
 file(MAKE_DIRECTORY "${Z_DML_PACKAGE_DIR}")

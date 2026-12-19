@@ -1,20 +1,7 @@
 #ifndef LOUDNESS_H
 #define LOUDNESS_H
 
-// Loudness measurement after ITU-R BS.1770-4 and EBU R128 / Tech 3341-3342,
-// for stereo programmes (left and right weighted 1.0; no surround channels).
-//
-//  * K-weighting: the BS.1770 high-shelf and RLB high-pass filters, derived
-//    for the actual sample rate (the standard's coefficients at 48 kHz).
-//  * Integrated loudness: 400 ms blocks with 75 % overlap, absolute gate at
-//    -70 LUFS, relative gate 10 LU below the absolutely gated mean.
-//  * Momentary (400 ms) and short-term (3 s) loudness, and their maxima.
-//  * Loudness range (EBU Tech 3342): short-term values every 100 ms, gated
-//    at -70 LUFS and 20 LU below their mean, 95th minus 10th percentile.
-//  * Sample peak in dBFS. This is not true peak (no oversampling): true
-//    peaks between samples can be up to a few dB higher.
-//
-// Loudness is perceived level and differs from the waveform's amplitude.
+// Stereo BS.1770-4 / EBU R128. Peaks are sample peaks, not true peaks.
 
 #include <cstdint>
 #include <functional>
@@ -89,10 +76,7 @@ struct Result {
     double seconds = 0.0;
 };
 
-// The loudness of the mix of `segments` from `start` for `duration`
-// seconds, rendered by the same mixer as playback and export (track gain,
-// pan, clip automation and fades, speed), with `masterGain` applied.
-// `progress` receives 0..1 and returns false to cancel.
+// Return false from progress to cancel measurement.
 Result measure(const std::vector<AudioTimelineSegment>& segments, double start, double duration, float masterGain,
                const std::function<bool(double)>& progress = {}, const AudioBusConfig* buses = nullptr);
 

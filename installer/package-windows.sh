@@ -14,9 +14,7 @@ if [[ ! -f "$exe" || ! -d "$out" || -n "$(ls -A "$out")" ]]; then
 fi
 out=$(cd "$out" && pwd)
 
-# The MSYS2 environment that built z.exe (e.g. /ucrt64 or /mingw64). An MSYS2
-# shell sets MINGW_PREFIX; when called from a batch file (deploy.bat), use the
-# environment that provides windeployqt6 on PATH.
+# Outside an MSYS2 shell, infer the prefix from windeployqt6.
 prefix="${MINGW_PREFIX:-}"
 if [[ -z "$prefix" ]]; then
     deploy_tool=$(command -v windeployqt6.exe || true)

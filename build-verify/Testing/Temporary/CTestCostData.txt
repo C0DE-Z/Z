@@ -1,6 +1,0 @@
-KeyframeTests 35 0.000953817
-AppStateTests 35 0.00112378
-ProjectTests 35 0.00111579
-MediaImporterTests 34 0.00574279
-DetectorTests 14 0.0116922
----

@@ -13,13 +13,10 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// Windowed sinc for the varispeed resampler: Kaiser (beta 8) over 16 zero
-// crossings per side, tabulated 512 times per crossing and linearly
-// interpolated. Below unit speed the kernel is full band; above it the cutoff
-// drops to 1/speed (wider kernel) so speeding up does not alias.
+// Lower the cutoff at higher speeds to prevent aliasing.
 constexpr int kSincHalfWidth = 16;
 constexpr int kSincOversample = 512;
-constexpr double kMinCutoff = 1.0 / 8.0; // beyond 8x the low-pass stops narrowing
+constexpr double kMinCutoff = 1.0 / 8.0; // i love magic numbers
 
 double besselI0(double x) {
     double sum = 1.0;
@@ -65,8 +62,6 @@ inline float sincAt(const std::vector<float>& table, double crossings) {
 }
 
 } // namespace
-
-// ------------------------------------------------------------ SourceWindow
 
 void SourceWindow::attach(AudioSourceReader* reader, int rate) {
     reader_ = reader;
@@ -114,9 +109,7 @@ bool SourceWindow::ensure(int64_t first, int64_t last, bool backwards) {
         }
         return true;
     }
-    // A jump: refill around the request. Backwards playback refills a chunk
-    // that ends just after the request, so the following requests (earlier
-    // and earlier) stay inside it.
+    // Refill toward earlier samples for reverse playback.
     const int64_t span = last - first;
     const int64_t newBase = std::max<int64_t>(0, backwards ? last - span - chunk : first - margin);
     const int64_t newLast = backwards ? last + margin : last + chunk;
@@ -128,8 +121,6 @@ bool SourceWindow::ensure(int64_t first, int64_t last, bool backwards) {
     return true;
 }
 
-// ------------------------------------------------------------ WSOLA
-
 std::array<float, WsolaStretcher::kGrain> WsolaStretcher::makeWindow() {
     // Periodic Hann: copies spaced half a grain apart sum to exactly 1.
     std::array<float, kGrain> window{};
@@ -140,15 +131,11 @@ std::array<float, WsolaStretcher::kGrain> WsolaStretcher::makeWindow() {
 }
 
 void WsolaStretcher::addGrain(int64_t grainOut, double idealCenter, bool reverse, SourceWindow& source) {
-    // Grains are read in playback direction: forwards from `start`, or
-    // backwards from `start` for reversed clips.
     const int64_t ideal = static_cast<int64_t>(std::llround(reverse ? idealCenter + kGrain / 2.0 : idealCenter - kGrain / 2.0));
     const int direction = reverse ? -1 : 1;
     int64_t start = ideal;
     if (havePrev_) {
-        // Pick the offset whose waveform best continues the previous grain over
-        // the overlap: normalized cross-correlation on a mono mix, coarse
-        // (every 4th offset, every 2nd sample) then refined around the best.
+        // Refine the best coarse match instead of testing every offset at full resolution
         const int64_t natural = prevSource_ + direction * kHop;
         const int64_t lo = std::min(ideal - kSearch, natural) - kGrain;
         const int64_t hi = std::max(ideal + kSearch, natural) + kGrain;
@@ -206,8 +193,7 @@ template <typename IdealSource>
 void WsolaStretcher::render(int64_t outStart, int count, const IdealSource& idealSource, bool reverse,
                             SourceWindow& source, float* out, int64_t origin) {
     if (!started_ || outStart != nextOut_) {
-        // (Re)start on the clip's grain grid, at least half a grain early, so
-        // the first delivered frame already has two overlapping grains.
+    
         started_ = true;
         havePrev_ = false;
         nextGrain_ = origin + floorDiv(outStart - origin, kHop) * kHop - kHop;
@@ -232,8 +218,6 @@ void WsolaStretcher::render(int64_t outStart, int count, const IdealSource& idea
     accumStart_ = end;
     nextOut_ = end;
 }
-
-// ------------------------------------------------------------ ClipVoice
 
 ClipVoice::ClipVoice() : reader_(std::make_unique<AudioSourceReader>()) {
     scratch_.reserve(4096);
@@ -276,10 +260,7 @@ void ClipVoice::renderNormal(const AudioTimelineSegment& segment, int64_t segmen
 }
 
 void ClipVoice::renderVarispeed(const AudioTimelineSegment& segment, int64_t segmentFrame0, int64_t from, int count, float* dst) {
-    // Exact mapped positions on a 16-frame grid that starts at the clip's
-    // first frame (so the result never depends on block boundaries or on
-    // where playback started), linear in between. Each grid cell filters
-    // with a cutoff of 1/speed when faster than normal (anti-aliasing).
+    // Anchor the grid to the clip so seeks and block sizes give the same samples.
     constexpr int kStep = 16;
     const auto positionAt = [&](int64_t frame) {
         return segment.sourceAt(static_cast<double>(frame - segmentFrame0) / rate_) * rate_;
@@ -348,9 +329,7 @@ float ClipVoice::render(const AudioTimelineSegment& segment, int64_t frame0, int
         renderVarispeed(segment, segmentFrame0, from, count, samples);
     }
 
-    // Gain: exact on a 16-frame grid from the clip's first frame, linear in
-    // between (the envelope is smooth; this avoids zipper noise without a
-    // per-sample pow/sin, and is identical however the clip is blocked).
+    // Anchor gain interpolation to the clip so block size cannot change the result.
     constexpr int kGainStep = 16;
     float peak = 0.0f;
     float* dst = out + static_cast<size_t>(from - frame0) * 2;
@@ -360,9 +339,7 @@ float ClipVoice::render(const AudioTimelineSegment& segment, int64_t frame0, int
     int64_t cellStart = segmentFrame0 + floorDiv(from - segmentFrame0, kGainStep) * kGainStep;
     double previous = gainAt(cellStart);
     double next = gainAt(cellStart + kGainStep);
-    // Balance (Premiere's stereo pan), the clip's and then the track's: the
-    // far side is turned down, the near side stays at unity, so centre is
-    // unchanged.
+    // Balance attenuates the far side only, keeping centre at unity.
     const auto balance = [](float pan, float& left, float& right) {
         pan = std::clamp(pan, -1.0f, 1.0f);
         left *= pan > 0.0f ? 1.0f - pan : 1.0f;
@@ -398,8 +375,6 @@ float ClipVoice::render(const AudioTimelineSegment& segment, int64_t frame0, int
     }
     return peak;
 }
-
-// ------------------------------------------------------------ AudioMixer
 
 AudioMixer::AudioMixer(int rate) : rate_(std::max(8000, rate)) {}
 
@@ -443,9 +418,7 @@ void AudioMixer::setBuses(const AudioBusConfig& config) {
 void AudioMixer::render(const std::vector<AudioTimelineSegment>& segments, int64_t startFrame, int frames,
                         float masterGain, float* out, MixMeters* meters) {
     if (meters) *meters = MixMeters{};
-    // Effect state belongs to the audio just before this block: after a
-    // jump (seek, re-render), or when a chain's delay changed (an effect
-    // added or removed), it starts fresh, primed with the audio before it.
+    // Re-prime after a seek or any change in chain latency.
     const auto latency = latencies();
     if (startFrame != expectedFrame_ || latency != primedLatency_) {
         for (auto& chain : trackChains_) chain.reset();
@@ -479,11 +452,7 @@ std::array<int, kMeterTracks + 1> AudioMixer::latencies() const {
     return result;
 }
 
-// Latency compensation. The master chain's output at internal frame p is
-// timeline frame p; its input, the sum of the tracks, must then be timeline
-// p + Lm (Lm: the master chain's delay). A track's chain output must be that
-// frame too, so its clips are rendered at p + Lm + Lt (Lt: the track
-// chain's delay). Without delaying effects both are 0 and p is the timeline.
+// Render ahead by the combined track and master latency.
 void AudioMixer::mix(const std::vector<AudioTimelineSegment>& segments, int64_t position, int frames, float* out,
                      MixMeters* meters, const int64_t* activeFrom, bool runMaster) {
     std::fill(out, out + static_cast<size_t>(frames) * 2, 0.0f);
@@ -541,11 +510,7 @@ void AudioMixer::mix(const std::vector<AudioTimelineSegment>& segments, int64_t 
     if (runMaster && !masterChain_.empty()) masterChain_.process(out, frames);
 }
 
-// Each chain starts early enough to have its latency filled and its warm-up
-// heard by the start frame: the master Lm + Wm before it, a track's chain
-// another Lt + Wt before that (W: warm-up). Tracks join (and their voices
-// start) at their own frame, so a track without effects is not rendered
-// longer than the master needs.
+// Prime the filters before the first audible sample.
 void AudioMixer::preroll(const std::vector<AudioTimelineSegment>& segments, int64_t startFrame) {
     const int64_t masterFrom = startFrame - (masterChain_.empty() ? 0 : masterChain_.warmup());
     std::array<int64_t, kMeterTracks + 1> from;
@@ -600,8 +565,6 @@ void AudioMixer::prune(const std::vector<AudioTimelineSegment>& segments) {
     }));
 }
 
-// ------------------------------------------------------------ Export
-
 bool renderSoundtrack(const std::vector<AudioTimelineSegment>& segments, int rate, int64_t frames, float masterGain,
                       const std::function<bool(const float*, int)>& sink, const AudioBusConfig* buses) {
     std::vector<AudioTimelineSegment> sorted = segments;
@@ -615,7 +578,7 @@ bool renderSoundtrack(const std::vector<AudioTimelineSegment>& segments, int rat
     for (int64_t done = 0; done < frames; done += kExportBlock) {
         const int count = static_cast<int>(std::min<int64_t>(kExportBlock, frames - done));
         mixer.render(sorted, done, count, masterGain, block.data());
-        if (!sink(block.data(), count)) return false;
+        if (mixer.failedCount() || !sink(block.data(), count)) return false;
     }
     return true;
 }

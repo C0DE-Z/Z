@@ -1,21 +1,7 @@
 #ifndef WAVEFORMCACHE_H
 #define WAVEFORMCACHE_H
 
-// Waveform peaks for the timeline, decoded in the background.
-//
-// Each media file is decoded once (AudioSourceReader at the file's own sample
-// rate) into a min/max pyramid: level 0 holds one min/max pair per channel for
-// every 256 frames, each further level summarises 4 buckets of the level
-// below (1024, 4096, 16384, 65536 frames). Drawing asks for the extremes of a
-// source-time range (one pixel column) and reads the coarsest level that is
-// still finer than the range, so the cost per column stays a handful of
-// buckets at any zoom. Values are the file's sample amplitudes (a mono file
-// is one lane at its own level; multichannel files are downmixed to L/R by
-// libswresample). They are amplitudes, not loudness.
-//
-// Peaks are published while decoding: the timeline draws the part that is
-// ready and is told (WaveformCache::updated, on the GUI thread) to repaint.
-// Nothing here runs on the GUI thread except lookups.
+// Peaks are per-channel sample amplitudes in source time. UI lookups never decode.
 
 #include <QObject>
 #include <QString>
@@ -47,9 +33,7 @@ public:
     double readySeconds() const;
     double durationSeconds() const { return complete() ? duration_ : 0.0; }
 
-    // Extremes of channel `channel` (-1: both lanes combined) over source
-    // seconds [from, to], as sample amplitudes (1 = full scale). False when
-    // that part has not been decoded yet (or lies outside the media).
+    // Channel -1 combines both lanes. Times are in source seconds.
     bool range(double from, double to, int channel, float& low, float& high) const;
 
     // Builder interface (the decoding worker only).
@@ -84,9 +68,11 @@ public:
 
     // Peaks of a media file; the first request queues it for decoding.
     // nullptr until decoding has started (or when the file has no audio).
-    std::shared_ptr<const WaveformPeaks> peaks(const std::string& path);
+    std::shared_ptr<const WaveformPeaks> peaks(const std::string& path, bool queueMissing = true);
     // 0..1 while decoding, 1 when done, -1 when the file has no usable audio.
     double progress(const std::string& path) const;
+    // Detach a restored source or all sources; active workers keep their old entries until cancelled.
+    void invalidate(const std::string& path = {});
     // Stops the workers (application exit); later requests are ignored.
     void shutdown();
 
@@ -104,16 +90,16 @@ private:
         std::shared_ptr<WaveformPeaks> peaks;
         double progress = 0.0;
         bool failed = false;
-        bool queued = true;
+        bool cancelled = false;
     };
     void workerLoop();
-    void decode(const std::string& path);
+    void decode(const std::string& path, Entry& entry);
     void notify(const std::string& path);
 
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::condition_variable idle_;
-    std::map<std::string, Entry> entries_;
+    std::map<std::string, std::shared_ptr<Entry>> entries_;
     std::deque<std::string> queue_;
     int busy_ = 0;
     bool stopping_ = false;

@@ -31,9 +31,7 @@ public:
     void resetToDefaults();
 
     QKeySequence getShortcut(const QString& id) const;
-    // The active binding as shown to the user (native text, e.g. "Ctrl+K");
-    // empty when the action has no shortcut. Tooltips and menus use this so
-    // they always match the binding that actually triggers the action.
+    // Use the active native binding for labels. Unbound actions return an empty string.
     QString displayText(const QString& id) const;
     // "text (key)" when bound, otherwise just "text".
     QString withShortcut(const QString& text, const QString& id) const;

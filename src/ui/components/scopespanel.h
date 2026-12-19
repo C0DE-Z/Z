@@ -9,10 +9,7 @@
 class QComboBox;
 class QLabel;
 
-// Lumetri Scopes: the picture on the Program Monitor measured as a luma
-// waveform, an RGB parade, a YUV vectorscope (BT.709 Cb/Cr, with the 75%
-// colour targets and the skin-tone line) or RGB histograms. The frame is the
-// composited output over black, analysed on the CPU from a small readback.
+// Scopes sample a downscaled monitor image composited over black.
 class ScopesPanel : public QWidget {
     Q_OBJECT
 public:

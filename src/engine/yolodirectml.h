@@ -1,7 +1,6 @@
 #pragma once
 
-// Included only in detector.cpp. Keep the Microsoft headers out of the UI
-// and load the runtime on demand so a missing DLL cannot prevent startup.
+// Load DirectML on demand so a missing runtime cannot prevent startup.
 #define ORT_API_MANUAL_INIT
 #include <onnxruntime_cxx_api.h>
 #include <windows.h>

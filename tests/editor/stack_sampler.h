@@ -1,19 +1,6 @@
 #pragma once
 
-// Diagnostic sampling profiler for the editor benchmarks (Windows x64 only).
-//
-// A background thread suspends the UI thread about 1000 times per second,
-// walks its stack with the loaded modules' own unwind tables (.pdata), resumes
-// it and stores the raw return addresses. Nothing is symbolized in process;
-// tests/editor/symbolize_samples.py maps the addresses to functions offline.
-//
-// It is only used to attribute UI stalls (enable with Z_BENCH_SAMPLE=1); the
-// sampling costs a few percent of UI-thread time, so sampled runs are never
-// used for the headline measurements.
-//
-// While the UI thread is suspended the sampler must not allocate or take any
-// lock the UI thread might hold, so module and function lookups use tables
-// captured before sampling starts, and frames go into a stack buffer.
+// Z_BENCH_SAMPLE=1 adds sampling overhead. Never lock or allocate while the UI thread is suspended.
 
 #include <QElapsedTimer>
 #include <QFile>
@@ -213,9 +200,7 @@ private:
         HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         int sinceRefresh = 0;
         while (running.load()) {
-            // Pick up modules loaded since the last refresh (GPU drivers load
-            // late). Done while the UI thread runs: enumeration takes the
-            // loader lock.
+            // Refresh late-loaded modules only while the UI thread is running.
             if (++sinceRefresh >= 500) {
                 sinceRefresh = 0;
                 refreshModules();

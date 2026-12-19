@@ -11,16 +11,16 @@
 #include <vector>
 
 class QLineEdit;
+class QMimeData;
 
-// The Project panel's media bin (Premiere's Project panel): every media file
-// in the project with a thumbnail, its length, size and frame rate, whether
-// the sequence uses it, a search field, and drag to the timeline. A
-// double-click opens the file in the Source Monitor.
 class MediaPool : public QWidget {
     Q_OBJECT
 public:
     // The mime type of a media item dragged from the bin (its id as UTF-8).
     static constexpr const char* kMediaMime = "application/x-z-media";
+
+    // Project bin, empty monitor and timeline accept the same video formats.
+    static QStringList droppedVideos(const QMimeData* data);
 
     struct Entry {
         QString id;
@@ -30,6 +30,7 @@ public:
         QString filePath;     // for the thumbnail
         double thumbnailTime = 0.0;
         bool used = true;     // a clip in the sequence uses it
+        bool offline = false;
     };
 
     explicit MediaPool(QWidget* parent = nullptr);
@@ -46,12 +47,13 @@ signals:
     void mediaSelected(const QString& id);
     // Double-click or Enter: open in the Source Monitor.
     void mediaActivated(const QString& id);
-    void fileDropped(const QString& filePath);
+    void filesDropped(const QStringList& paths);
     void importRequested();
     // Right-click "Remove Unused" (media no clip uses).
     void removeUnusedRequested();
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dragMoveEvent(QDragMoveEvent* event) override;
     void dropEvent(QDropEvent* event) override;

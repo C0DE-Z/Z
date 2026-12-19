@@ -16,8 +16,7 @@ class QPlainTextEdit;
 class QSpinBox;
 class QToolButton;
 
-// Settings of a generated clip in Effect Controls (Premiere's Essential
-// Graphics for text; the color of a color matte; the counting leader). Hidden
+// Generated clip settings in Effect Controls. Hidden
 // for media clips. Emits the whole settings object on every change.
 class GeneratorPanel : public QWidget {
     Q_OBJECT

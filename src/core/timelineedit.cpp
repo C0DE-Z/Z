@@ -2,6 +2,7 @@
 #include "core/effectmasks.h"
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <atomic>
@@ -22,6 +23,64 @@ ClipLocation findClip(const std::vector<TimelineTrack>& tracks, const std::strin
 const ProjectClip* clipById(const std::vector<TimelineTrack>& tracks, const std::string& clipId) {
     const ClipLocation at = findClip(tracks, clipId);
     return at ? &tracks[at.track].clips[at.clip] : nullptr;
+}
+
+std::vector<TransitionCut> transitionCuts(const TimelineTrack& track) {
+    std::vector<TransitionCut> result;
+    if (track.clips.size() < 2) return result;
+    // Position tolerance is for rounding only. A short gap isn't an edit point.
+    constexpr double tolerance = 1e-3;
+    std::vector<const ProjectClip*> byStart;
+    byStart.reserve(track.clips.size());
+    for (const auto& clip : track.clips) byStart.push_back(&clip);
+    const auto earlier = [](auto* a, auto* b) { return a->timelineStart < b->timelineStart; };
+    if (!std::is_sorted(byStart.begin(), byStart.end(), earlier)) {
+        std::stable_sort(byStart.begin(), byStart.end(), earlier);
+    }
+    result.reserve(byStart.size() - 1);
+    for (const auto* left : byStart) {
+        const double end = left->timelineStart + left->sourceDuration;
+        auto next = std::lower_bound(byStart.begin(), byStart.end(), end - tolerance,
+            [](auto* clip, double time) { return clip->timelineStart < time; });
+        const ProjectClip* right = nullptr;
+        for (; next != byStart.end() && (*next)->timelineStart <= end + tolerance; ++next) {
+            if ((*next)->timelineStart <= left->timelineStart) continue;
+            if (!right || std::abs((*next)->timelineStart - end) < std::abs(right->timelineStart - end)) right = *next;
+        }
+        if (right) result.push_back({left, right});
+    }
+    return result;
+}
+
+TransitionCut nearestTransitionCut(const TimelineTrack& track, double time, const ProjectClip* touching) {
+    TransitionCut best;
+    for (const auto& cut : transitionCuts(track)) {
+        if (touching && cut.left != touching && cut.right != touching) continue;
+        if (!best || std::abs(cut.time() - time) < std::abs(best.time() - time)) best = cut;
+    }
+    return best;
+}
+
+std::vector<std::string> audibleClipsIn(const std::vector<TimelineTrack>& tracks, const std::set<std::string>& selection) {
+    const bool dedicatedAudio = std::any_of(tracks.begin(), tracks.end(),
+        [](const TimelineTrack& track) { return track.type == TimelineTrackType::Audio; });
+    std::vector<std::string> ids;
+    for (const auto& track : tracks) {
+        if (dedicatedAudio && track.type != TimelineTrackType::Audio) continue;
+        for (const auto& clip : track.clips) {
+            if (selection.count(clip.id) && clip.generator.empty()) ids.push_back(clip.id);
+        }
+    }
+    return ids;
+}
+
+bool isLinkedPair(const std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
+    if (ids.size() != 2) return false;
+    const auto first = findClip(tracks, *ids.begin());
+    const auto second = findClip(tracks, *ids.rbegin());
+    if (!first || !second || tracks[first.track].type == tracks[second.track].type) return false;
+    const auto& link = tracks[first.track].clips[first.clip].linkId;
+    return !link.empty() && link == tracks[second.track].clips[second.clip].linkId;
 }
 
 ClipIdSet expandLinked(const std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
@@ -87,36 +146,13 @@ double clampMoveDelta(const std::vector<TimelineTrack>& tracks, const ClipIdSet&
 }
 
 void sortTrack(TimelineTrack& track) {
-    std::stable_sort(track.clips.begin(), track.clips.end(), [](const ProjectClip& a, const ProjectClip& b) {
-        return a.timelineStart < b.timelineStart;
-    });
+    const auto earlier = [](const ProjectClip& a, const ProjectClip& b) { return a.timelineStart < b.timelineStart; };
+    if (!std::is_sorted(track.clips.begin(), track.clips.end(), earlier)) {
+        std::stable_sort(track.clips.begin(), track.clips.end(), earlier);
+    }
 }
 
 namespace {
-
-// Indices of the tracks of one type, in timeline order.
-std::vector<int> tracksOfType(const std::vector<TimelineTrack>& tracks, TimelineTrackType type) {
-    std::vector<int> result;
-    for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
-        if (tracks[t].type == type) result.push_back(t);
-    }
-    return result;
-}
-
-int nextTrackId(const std::vector<TimelineTrack>& tracks) {
-    int id = 1;
-    for (const auto& track : tracks) id = std::max(id, track.id + 1);
-    return id;
-}
-
-int appendTrack(std::vector<TimelineTrack>& tracks, TimelineTrackType type) {
-    TimelineTrack track;
-    track.id = nextTrackId(tracks);
-    track.type = type;
-    track.name = (type == TimelineTrackType::Audio ? "Audio " : "Video ") + std::to_string(track.id);
-    tracks.push_back(std::move(track));
-    return static_cast<int>(tracks.size()) - 1;
-}
 
 bool idTaken(const std::vector<TimelineTrack>& tracks, const std::string& id) {
     return static_cast<bool>(findClip(tracks, id));
@@ -163,91 +199,119 @@ std::string uniqueClipId(const std::vector<TimelineTrack>& tracks, const std::st
     }
 }
 
-MoveResult moveClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, double deltaTime, int trackSteps) {
-    MoveResult result;
-    const ClipIdSet existing = existingOnly(tracks, ids);
-    if (existing.empty()) {
-        result.error = "Nothing selected.";
-        return result;
-    }
-    if (anyOnLockedTrack(tracks, existing)) {
-        result.error = "A selected clip is on a locked track.";
-        return result;
-    }
-    const double delta = clampMoveDelta(tracks, existing, deltaTime);
+MoveResult planMove(const std::vector<TimelineTrack>& tracks, const ClipIdSet& ids,
+                    double deltaTime, int trackSteps, std::vector<MoveTarget>& targets) {
+    targets.clear();
+    if (ids.empty() || !std::isfinite(deltaTime)) return {false, "Nothing to move."};
+    struct Band {
+        std::vector<int> rows;
+        int first = -1;
+        int last = -1;
+        int steps = 0;
 
-    // Destination of every clip, checked before anything changes.
-    struct Plan {
-        std::string id;
-        int fromTrack;
-        int toTrack;       // -1: new track of `type`
-        TimelineTrackType type;
-    };
-    std::vector<Plan> plans;
-    const auto videoTracks = tracksOfType(tracks, TimelineTrackType::Video);
-    const auto audioTracks = tracksOfType(tracks, TimelineTrackType::Audio);
+        bool reaches(int distance) const {
+            return first >= 0 && distance >= -first && distance <= static_cast<int>(rows.size()) - first;
+        }
+        int plan(int distance) {
+            if (first < 0) return 0;
+            // Keep a shorter linked band together without creating skipped, empty lanes.
+            const int count = static_cast<int>(rows.size());
+            steps = std::clamp(distance, -first, count - first);
+            return std::max(0, last + steps + 1 - count);
+        }
+    } video, audio;
+    double earliest = std::numeric_limits<double>::max();
     for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
-        for (const auto& clip : tracks[t].clips) {
-            if (!existing.count(clip.id)) continue;
-            const auto& sameType = tracks[t].type == TimelineTrackType::Audio ? audioTracks : videoTracks;
-            const int position = static_cast<int>(std::find(sameType.begin(), sameType.end(), t) - sameType.begin());
-            const int target = position + trackSteps;
-            if (target < 0 || target > static_cast<int>(sameType.size())) {
-                result.error = "There is no track to move the clips to.";
-                return result;
-            }
-            const int toTrack = target == static_cast<int>(sameType.size()) ? -1 : sameType[static_cast<size_t>(target)];
-            if (toTrack >= 0 && tracks[toTrack].locked) {
-                result.error = "The destination track is locked.";
-                return result;
-            }
-            plans.push_back({clip.id, t, toTrack, tracks[t].type});
+        const auto& track = tracks[t];
+        auto& band = track.type == TimelineTrackType::Audio ? audio : video;
+        const int lane = static_cast<int>(band.rows.size());
+        band.rows.push_back(t);
+        for (const auto& clip : track.clips) {
+            if (!ids.count(clip.id)) continue;
+            if (track.locked) return {false, "A selected clip is on a locked track."};
+            if (band.first < 0) band.first = lane;
+            band.last = lane;
+            earliest = std::min(earliest, clip.timelineStart);
+            targets.push_back({clip.id, t, lane, track.type});
         }
     }
-
-    int newVideoTrack = -1;
-    int newAudioTrack = -1;
-    std::vector<std::pair<int, ProjectClip>> moving;
-    for (const Plan& plan : plans) {
-        auto& clips = tracks[plan.fromTrack].clips;
-        const auto it = std::find_if(clips.begin(), clips.end(), [&](const ProjectClip& c) { return c.id == plan.id; });
-        ProjectClip clip = *it;
-        clips.erase(it);
-        shiftClip(clip, std::max(0.0, clip.timelineStart + delta) - clip.timelineStart);
-        int destination = plan.toTrack;
-        if (destination < 0) {
-            int& created = plan.type == TimelineTrackType::Audio ? newAudioTrack : newVideoTrack;
-            if (created < 0) created = appendTrack(tracks, plan.type);
-            destination = created;
-        }
-        moving.emplace_back(destination, std::move(clip));
+    if (targets.size() != ids.size()) return {false, "The selection has changed."};
+    if (!video.reaches(trackSteps) && !audio.reaches(trackSteps)) {
+        return {false, "There is no track to move the clips to."};
     }
-    for (auto& [destination, clip] : moving) tracks[destination].clips.push_back(std::move(clip));
-    // Transitions belong to a track and its clip pair: drop those whose
-    // clips no longer sit next to each other on that track.
-    for (auto& track : tracks) {
-        sortTrack(track);
-        track.transitions.erase(std::remove_if(track.transitions.begin(), track.transitions.end(), [&](const ProjectTransition& tr) {
-            const bool movedPair = existing.count(tr.leftClipId) || existing.count(tr.rightClipId);
-            if (!movedPair) return false;
-            const ProjectClip* left = nullptr;
-            const ProjectClip* right = nullptr;
-            for (const auto& c : track.clips) {
-                if (c.id == tr.leftClipId) left = &c;
-                if (c.id == tr.rightClipId) right = &c;
-            }
-            if (!left || !right) return true;
-            return std::abs(left->timelineStart + left->sourceDuration - right->timelineStart) > 0.35;
-        }), track.transitions.end());
-        for (auto& tr : track.transitions) {
-            if (!existing.count(tr.leftClipId) && !existing.count(tr.rightClipId)) continue;
-            for (const auto& c : track.clips) {
-                if (c.id == tr.rightClipId) tr.cutTime = c.timelineStart;
-            }
+    MoveResult result;
+    result.newVideoTracks = video.plan(trackSteps);
+    result.newAudioTracks = audio.plan(trackSteps);
+    const int audioStart = static_cast<int>(video.rows.size()) + result.newVideoTracks;
+    for (auto& target : targets) {
+        const bool isAudio = target.type == TimelineTrackType::Audio;
+        const auto& band = isAudio ? audio : video;
+        const int lane = target.toTrack + band.steps;
+        if (lane < static_cast<int>(band.rows.size()) && tracks[band.rows[lane]].locked) {
+            return {false, "The destination track is locked."};
         }
+        target.toTrack = lane + (isAudio ? audioStart : 0);
     }
     result.ok = true;
-    result.appliedDelta = delta;
+    result.appliedDelta = std::max(deltaTime, -earliest);
+    return result;
+}
+
+static void prepareMoveTracks(std::vector<TimelineTrack>& tracks, const MoveResult& result) {
+    TrackLayout::group(tracks);
+    for (int i = 0; i < result.newVideoTracks; ++i) TrackLayout::add(tracks, TimelineTrackType::Video);
+    for (int i = 0; i < result.newAudioTracks; ++i) TrackLayout::add(tracks, TimelineTrackType::Audio);
+}
+
+MoveResult moveClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, double deltaTime, int trackSteps) {
+    std::vector<MoveTarget> targets;
+    auto result = planMove(tracks, ids, deltaTime, trackSteps, targets);
+    if (!result.ok) return result;
+    std::vector<int> destinations(tracks.size(), -1);
+    for (const auto& target : targets) destinations[target.fromTrack] = target.toTrack;
+    std::vector<std::pair<int, ProjectClip>> moving;
+    std::vector<std::pair<int, ProjectTransition>> transitions;
+    moving.reserve(targets.size());
+    for (size_t t = 0; t < tracks.size(); ++t) {
+        const int row = destinations[t];
+        if (row < 0) continue;
+        auto& track = tracks[t];
+        const auto take = [row](auto& source, auto& out, auto selected) {
+            auto keep = source.begin();
+            for (auto it = source.begin(); it != source.end(); ++it) {
+                if (selected(*it)) {
+                    out.emplace_back(row, std::move(*it));
+                } else {
+                    if (keep != it) *keep = std::move(*it);
+                    ++keep;
+                }
+            }
+            source.erase(keep, source.end());
+        };
+        take(track.clips, moving, [&](const auto& clip) { return ids.count(clip.id); });
+        take(track.transitions, transitions, [&](const auto& tr) {
+            return ids.count(tr.leftClipId) || ids.count(tr.rightClipId);
+        });
+    }
+    prepareMoveTracks(tracks, result);
+    for (auto& [row, clip] : moving) {
+        shiftClip(clip, result.appliedDelta);
+        tracks[row].clips.push_back(std::move(clip));
+    }
+    for (int row : destinations) {
+        if (row >= 0) sortTrack(tracks[row]);
+    }
+    for (auto& [row, tr] : transitions) {
+        const ProjectClip* left = nullptr;
+        const ProjectClip* right = nullptr;
+        for (const auto& c : tracks[row].clips) {
+            if (c.id == tr.leftClipId) left = &c;
+            if (c.id == tr.rightClipId) right = &c;
+        }
+        if (!left || !right || std::abs(left->timelineStart + left->sourceDuration - right->timelineStart) > 0.35) continue;
+        tr.cutTime = right->timelineStart;
+        tracks[row].transitions.push_back(std::move(tr));
+    }
     return result;
 }
 
@@ -269,13 +333,17 @@ int deleteClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
 
 Clipboard copyClips(const std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
     Clipboard clipboard;
+    int videos = 0, audios = 0;
     for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
+        const int lane = tracks[t].type == TimelineTrackType::Audio ? audios++ : videos++;
         for (const auto& clip : tracks[t].clips) {
             if (!ids.count(clip.id)) continue;
             ClipboardClip entry;
             entry.clip = clip;
             if (entry.clip.mediaId.empty()) entry.clip.mediaId = clip.id;
             entry.trackIndex = t;
+            entry.trackId = tracks[t].id;
+            entry.lane = lane;
             entry.trackType = tracks[t].type;
             clipboard.clips.push_back(std::move(entry));
         }
@@ -295,38 +363,88 @@ Clipboard copyClips(const std::vector<TimelineTrack>& tracks, const ClipIdSet& i
     return clipboard;
 }
 
-ClipIdSet pasteClips(std::vector<TimelineTrack>& tracks, const Clipboard& clipboard, double atTime) {
+bool hasTargets(const std::vector<TimelineTrack>& tracks) {
+    return std::any_of(tracks.begin(), tracks.end(), [](const auto& track) { return track.targeted; });
+}
+
+int firstTarget(const std::vector<TimelineTrack>& tracks, TimelineTrackType type) {
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        if (tracks[i].type == type && tracks[i].targeted) return int(i);
+    }
+    return -1;
+}
+
+bool routeClipboard(const std::vector<TimelineTrack>& tracks, Clipboard& clipboard, std::string& error) {
+    error.clear();
+    if (!hasTargets(tracks)) return true;
+    std::map<int, int> rows;
+    for (const auto type : {TimelineTrackType::Video, TimelineTrackType::Audio}) {
+        std::set<int> sourceRows;
+        for (const auto& entry : clipboard.clips) {
+            if (entry.trackType == type) sourceRows.insert(entry.trackIndex);
+        }
+        auto source = sourceRows.begin();
+        for (size_t row = 0; source != sourceRows.end() && row < tracks.size(); ++row) {
+            const auto& track = tracks[row];
+            if (!track.targeted || track.type != type) continue;
+            if (track.locked) {
+                error = "Can't paste: target '" + track.name + "' is locked.";
+                return false;
+            }
+            rows.emplace(*source++, int(row));
+        }
+        if (source != sourceRows.end()) {
+            error = type == TimelineTrackType::Video ? "Target more video tracks to paste all clips."
+                                                     : "Target more audio tracks to paste all clips.";
+            return false;
+        }
+    }
+    for (auto& entry : clipboard.clips) entry.trackId = tracks[rows.at(entry.trackIndex)].id;
+    return true;
+}
+
+namespace {
+std::map<int, int> pasteDestinations(std::vector<TimelineTrack>& tracks, const Clipboard& clipboard) {
+    TrackLayout::group(tracks);
+    std::map<int, int> rows;
+    for (const auto type : {TimelineTrackType::Video, TimelineTrackType::Audio}) {
+        // Clipboard entries are sorted by time, not by layer.
+        std::map<int, const ClipboardClip*> sources;
+        for (const auto& entry : clipboard.clips) {
+            if (entry.trackType == type) sources.try_emplace(entry.trackIndex, &entry);
+        }
+        const int first = type == TimelineTrackType::Audio ? TrackLayout::videoCount(tracks) : 0;
+        std::vector<std::pair<int, int>> requested;
+        for (const auto& [source, entry] : sources) {
+            int row = TrackLayout::indexOf(tracks, entry->trackId);
+            if (row < 0 || tracks[row].type != type) row = first + entry->lane;
+            requested.emplace_back(row, source);
+        }
+        // Stable destination IDs follow a track reorder. Resolve any locked
+        // or coincident requests in their current stacking order.
+        std::sort(requested.begin(), requested.end());
+        int next = first;
+        for (const auto& [desired, source] : requested) {
+            int row = std::max(desired, next);
+            while (row < static_cast<int>(tracks.size()) && tracks[row].type == type && tracks[row].locked) ++row;
+            if (row >= static_cast<int>(tracks.size()) || tracks[row].type != type) row = TrackLayout::add(tracks, type);
+            rows.emplace(source, row);
+            next = row + 1;
+        }
+    }
+    return rows;
+}
+
+ClipIdSet pasteOnRows(std::vector<TimelineTrack>& tracks, const Clipboard& clipboard, double atTime,
+                      const std::map<int, int>& trackFor, std::string* primary) {
     ClipIdSet pasted;
-    if (clipboard.empty()) return pasted;
     const std::string token = freshToken();
     std::map<std::string, std::string> linkIds;  // old group -> new group
     std::map<std::string, std::string> groupIds; // old clip group -> new clip group
-    std::map<int, int> trackFor;                 // clipboard track -> destination
     std::map<std::string, std::string> newIds;   // copied clip id -> pasted id
     std::map<std::string, int> pastedTrack;      // pasted id -> destination track
     for (const ClipboardClip& entry : clipboard.clips) {
-        int destination = -1;
-        const auto known = trackFor.find(entry.trackIndex);
-        if (known != trackFor.end()) {
-            destination = known->second;
-        } else {
-            // Original track, else the next unlocked track of the same type, else a new one.
-            for (int t = entry.trackIndex; t < static_cast<int>(tracks.size()); ++t) {
-                if (t >= 0 && tracks[t].type == entry.trackType && !tracks[t].locked) {
-                    destination = t;
-                    break;
-                }
-            }
-            if (destination < 0) {
-                TimelineTrack track;
-                track.id = nextTrackId(tracks);
-                track.type = entry.trackType;
-                track.name = (entry.trackType == TimelineTrackType::Audio ? "Audio " : "Video ") + std::to_string(track.id);
-                tracks.push_back(std::move(track));
-                destination = static_cast<int>(tracks.size()) - 1;
-            }
-            trackFor[entry.trackIndex] = destination;
-        }
+        const int destination = trackFor.at(entry.trackIndex);
         ProjectClip clip = entry.clip;
         const std::string suffix = "_p" + token;
         clip.id = uniqueClipId(tracks, entry.clip.id + suffix);
@@ -347,12 +465,13 @@ ClipIdSet pasteClips(std::vector<TimelineTrack>& tracks, const Clipboard& clipbo
         pasted.insert(clip.id);
         tracks[destination].clips.push_back(std::move(clip));
     }
+    if (primary && newIds.count(*primary)) *primary = newIds.at(*primary);
     for (const ClipboardTransition& entry : clipboard.transitions) {
         const auto left = newIds.find(entry.transition.leftClipId);
         const auto right = newIds.find(entry.transition.rightClipId);
         if (left == newIds.end() || right == newIds.end()) continue;
         const int destination = pastedTrack[left->second];
-        if (pastedTrack[right->second] != destination || tracks[destination].type != TimelineTrackType::Video) continue;
+        if (pastedTrack[right->second] != destination) continue;
         ProjectTransition transition = entry.transition;
         transition.id = entry.transition.id + "_p" + token;
         transition.leftClipId = left->second;
@@ -365,15 +484,17 @@ ClipIdSet pasteClips(std::vector<TimelineTrack>& tracks, const Clipboard& clipbo
     normalizeGroups(tracks);
     return pasted;
 }
+} // namespace
+
+ClipIdSet pasteClips(std::vector<TimelineTrack>& tracks, const Clipboard& clipboard, double atTime, std::string* primary) {
+    if (clipboard.empty()) return {};
+    const auto rows = pasteDestinations(tracks, clipboard);
+    return pasteOnRows(tracks, clipboard, atTime, rows, primary);
+}
 
 namespace {
 
-// How far (in timeline seconds) a clip edge may move: [low, high]. Each
-// clip's limits come from its own time map: a forward clip's left edge is
-// its in-point, a reversed clip's left edge shows the end of its source
-// range (see ClipTimeMap). A frame hold has no media limit. With
-// `keepStart` (ripple trims of the left edge) the clip's start doesn't move,
-// so the timeline start is no limit.
+// Reverse swaps the source limits. A frame hold has no media limit.
 void edgeLimits(const ProjectClip& clip, TrimEdge edge, double media, double minDuration, bool keepStart,
                 double& low, double& high) {
     const ClipTimeMap map = clip.timeMap();
@@ -398,13 +519,13 @@ void edgeLimits(const ProjectClip& clip, TrimEdge edge, double media, double min
     }
 }
 
-// Moves the edge of every clip in `ids` by `d` (already within limits):
-// left edges move the start and the in-point together, right edges the
-// out-point. Mask keys follow the footage. Transitions are left to callers.
+// Callers clamp the delta and update transitions.
 void applyEdgeTrim(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, TrimEdge edge, double d) {
+    if (std::abs(d) < 1e-12) return;
     for (auto& track : tracks) {
         for (auto& clip : track.clips) {
             if (!ids.count(clip.id)) continue;
+            clip.pinGeneratorTiming();
             const ClipTimeMap map = clip.timeMap();
             double newSourceStart = clip.sourceStart;
             if (edge == TrimEdge::Left) {
@@ -418,8 +539,6 @@ void applyEdgeTrim(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, Tri
                 // Reversed: the right edge shows the in-point.
                 if (map.reversed()) newSourceStart = map.sourceAt(map.duration() + d);
             }
-            // Mask keys run on content time (footage from the in-point): keep
-            // them on the same footage when the in-point moves.
             const double shift = newSourceStart - clip.sourceStart;
             clip.sourceStart = newSourceStart;
             if (std::abs(shift) > 1e-12) retimeClipContent(clip, shift);
@@ -470,6 +589,19 @@ TrimResult trimClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, T
     return result;
 }
 
+ClipIdSet duplicateAtDrop(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids,
+                          double deltaTime, int trackSteps, std::string& primary) {
+    std::vector<MoveTarget> targets;
+    const auto plan = planMove(tracks, ids, deltaTime, trackSteps, targets);
+    if (!plan.ok || (trackSteps == 0 && std::abs(plan.appliedDelta) < 1e-9)) return {};
+    auto clipboard = copyClips(tracks, ids);
+    prepareMoveTracks(tracks, plan);
+    std::map<int, int> destinations;
+    for (const auto& target : targets) destinations[target.fromTrack] = tracks[target.toTrack].id;
+    for (auto& entry : clipboard.clips) entry.trackId = destinations.at(entry.trackIndex);
+    return pasteClips(tracks, clipboard, clipboard.earliestStart + plan.appliedDelta, &primary);
+}
+
 ClipIdSet duplicateClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
     const Clipboard clipboard = copyClips(tracks, ids);
     if (clipboard.empty()) return {};
@@ -484,180 +616,204 @@ ClipIdSet pasteInsertClips(std::vector<TimelineTrack>& tracks, const Clipboard& 
     for (const auto& entry : clipboard.clips) {
         length = std::max(length, entry.clip.timelineStart + entry.clip.sourceDuration - clipboard.earliestStart);
     }
-    // Where the clips will land: a paste on a copy (destinations depend on
-    // track types and locks, not on what is already there).
-    std::vector<TimelineTrack> trial = tracks;
-    const ClipIdSet trialIds = pasteClips(trial, clipboard, atTime);
     std::set<int> room;
-    for (int t = 0; t < static_cast<int>(trial.size()) && t < static_cast<int>(tracks.size()); ++t) {
-        const auto& clips = trial[static_cast<size_t>(t)].clips;
-        if (std::any_of(clips.begin(), clips.end(), [&](const ProjectClip& c) { return trialIds.count(c.id) > 0; })) room.insert(t);
-    }
+    const auto rows = pasteDestinations(tracks, clipboard);
+    for (const auto& entry : rows) room.insert(entry.second);
     for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
         const TimelineTrack& track = tracks[static_cast<size_t>(t)];
         if (track.syncLocked && !track.locked) room.insert(t);
     }
     if (length > 1e-9) insertTime(tracks, atTime, length, room);
-    return pasteClips(tracks, clipboard, atTime);
+    return pasteOnRows(tracks, clipboard, atTime, rows, nullptr);
 }
+
+namespace {
+constexpr double kEditEps = 1e-6;
+
+struct SpeedChange {
+    ClipSpeed speed;
+    double duration;
+    double shift = 0.0;
+};
+using SpeedPlan = std::map<std::string, SpeedChange>;
+
+// Include unchanged link partners when measuring the old and new group edges.
+// The event positions must all refer to the unedited timeline.
+void planSpeedRipple(const std::vector<TimelineTrack>& tracks, SpeedPlan& plan) {
+    struct Boundary {
+        std::set<size_t> rows;
+        double before = 0.0;
+        double after = 0.0;
+    };
+    std::map<std::string, Boundary> boundaries;
+    const auto group = [](const ProjectClip& clip) {
+        return clip.linkId.empty() ? "clip:" + clip.id : "link:" + clip.linkId;
+    };
+    for (size_t row = 0; row < tracks.size(); ++row) {
+        for (const auto& clip : tracks[row].clips) {
+            const auto change = plan.find(clip.id);
+            if (change == plan.end() && clip.linkId.empty()) continue;
+            auto& boundary = boundaries[group(clip)];
+            boundary.rows.insert(row);
+            boundary.before = std::max(boundary.before, clip.timelineStart + clip.sourceDuration);
+            const double duration = change == plan.end() ? clip.sourceDuration : change->second.duration;
+            boundary.after = std::max(boundary.after, clip.timelineStart + duration);
+        }
+    }
+    // Each row gets one cumulative displacement at a cut, even when two
+    // overlapping clips end there. Query it using the original clip starts.
+    std::vector<std::map<double, double>> shifts(tracks.size());
+    for (const auto& [id, boundary] : boundaries) {
+        const double delta = boundary.after - boundary.before;
+        if (std::abs(delta) < kEditEps) continue;
+        for (size_t row : boundary.rows) {
+            auto [edge, inserted] = shifts[row].try_emplace(boundary.before, delta);
+            if (!inserted) edge->second = std::max(edge->second, delta);
+        }
+    }
+    std::map<std::string, double> linkedShifts;
+    for (size_t row = 0; row < tracks.size(); ++row) {
+        auto& edges = shifts[row];
+        if (edges.empty()) continue;
+        double total = 0.0;
+        for (auto& [time, delta] : edges) {
+            total += delta;
+            delta = total;
+        }
+        for (const auto& clip : tracks[row].clips) {
+            const auto next = edges.upper_bound(clip.timelineStart + kEditEps);
+            if (next == edges.begin()) continue;
+            const double shift = std::prev(next)->second;
+            if (clip.linkId.empty()) {
+                if (std::abs(shift) >= kEditEps) {
+                    plan.try_emplace(clip.id, clip.speed, clip.sourceDuration).first->second.shift += shift;
+                }
+            } else {
+                // Shared followers need room for the longest edited row, not
+                // the sum of the parallel edits. Unedited rows don't vote.
+                auto [it, inserted] = linkedShifts.try_emplace(clip.linkId, shift);
+                if (!inserted) it->second = std::max(it->second, shift);
+            }
+        }
+    }
+    if (linkedShifts.empty()) return;
+    for (const auto& track : tracks) {
+        for (const auto& clip : track.clips) {
+            const auto it = linkedShifts.find(clip.linkId);
+            if (it == linkedShifts.end() || std::abs(it->second) < kEditEps) continue;
+            plan.try_emplace(clip.id, clip.speed, clip.sourceDuration).first->second.shift += it->second;
+        }
+    }
+}
+
+// Existing overlaps are legal. Cuts that were separate must not cross one another.
+bool speedEditFits(const TimelineTrack& track, const SpeedPlan& plan) {
+    struct Edge { double oldTime, newTime; };
+    std::vector<Edge> starts, ends;
+    starts.reserve(track.clips.size());
+    ends.reserve(track.clips.size());
+    for (const auto& clip : track.clips) {
+        const auto it = plan.find(clip.id);
+        const double start = clip.timelineStart + (it == plan.end() ? 0.0 : it->second.shift);
+        if (start < -kEditEps) return false;
+        const double duration = it == plan.end() ? clip.sourceDuration : it->second.duration;
+        starts.push_back({clip.timelineStart, start});
+        ends.push_back({clip.timelineStart + clip.sourceDuration, start + duration});
+    }
+    const auto earlier = [](const Edge& a, const Edge& b) { return a.oldTime < b.oldTime; };
+    std::sort(starts.begin(), starts.end(), earlier);
+    std::sort(ends.begin(), ends.end(), earlier);
+    auto end = ends.begin();
+    double latest = 0.0;
+    for (const auto& start : starts) {
+        while (end != ends.end() && end->oldTime <= start.oldTime + kEditEps) {
+            latest = std::max(latest, end->newTime);
+            ++end;
+        }
+        if (latest > start.newTime + kEditEps) return false;
+    }
+    return true;
+}
+
+void applySpeedChange(ProjectClip& clip, const SpeedChange& change) {
+    if (clip.speed != change.speed || clip.sourceDuration != change.duration) {
+        const ClipTimeMap oldMap = clip.timeMap();
+        if (change.speed.hold) clip.pinGeneratorTiming();
+        clip.speed = change.speed;
+        clip.sourceDuration = change.duration;
+        const ClipTimeMap newMap = clip.timeMap();
+        if (clip.useClipEffects) {
+            for (auto& effect : clip.effects) {
+                for (auto& parameter : effect.parameters) {
+                    auto& keys = parameter.curve.getKeyframes();
+                    for (auto& key : keys) {
+                        const double local = key.time - clip.timelineStart;
+                        if (local >= -kEditEps && local <= oldMap.duration() + kEditEps) {
+                            key.time = clip.timelineStart + newMap.localAt(oldMap.sourceAt(local));
+                        }
+                    }
+                    std::sort(keys.begin(), keys.end());
+                }
+            }
+        }
+        clip.fadeIn = std::min(clip.fadeIn, clip.sourceDuration + clip.fadeInOutside);
+        clip.fadeOut = std::min(clip.fadeOut, clip.sourceDuration + clip.fadeOutOutside);
+    }
+    shiftClip(clip, std::max(change.shift, -clip.timelineStart));
+}
+
+SpeedResult editSpeeds(std::vector<TimelineTrack>& tracks, const std::map<std::string, ClipSpeed>& speeds,
+                       bool ripple, double minDuration, double startShift) {
+    SpeedPlan plan;
+    for (const auto& track : tracks) {
+        for (const auto& clip : track.clips) {
+            const auto it = speeds.find(clip.id);
+            if (it == speeds.end()) continue;
+            if (track.locked) return {false, "A clip to retime is on a locked track."};
+            const ClipSpeed speed = ClipTime::sanitized(it->second);
+            // A hold plays no footage and keeps its timeline length.
+            const double duration = (speed.hold || clip.speed.hold) ? clip.sourceDuration
+                : ClipTime::durationForSpan(clip.sourceStart, clip.sourceSpan(), speed);
+            if (!std::isfinite(duration) || duration < minDuration - 1e-9) {
+                return {false, "That speed would make a clip shorter than one frame."};
+            }
+            plan.emplace(clip.id, SpeedChange{speed, std::max(duration, minDuration), startShift});
+        }
+    }
+    if (plan.empty()) return {false, "No clip to retime."};
+    if (ripple) planSpeedRipple(tracks, plan);
+    for (const auto& track : tracks) {
+        const auto affected = [&](const ProjectClip& clip) { return plan.contains(clip.id); };
+        if (std::none_of(track.clips.begin(), track.clips.end(), affected)) continue;
+        if (track.locked) return {false, "Ripple would move a clip on a locked track. Unlock it or turn off Ripple."};
+        if (!speedEditFits(track, plan)) {
+            return {false, ripple ? "There is not enough room for the linked clips to ripple. Make space first."
+                                  : "The speed change would overlap another clip. Turn on Ripple or make room first."};
+        }
+    }
+    for (auto& track : tracks) {
+        bool changed = false;
+        std::map<std::string, double> newEnds;
+        for (auto& clip : track.clips) {
+            const auto it = plan.find(clip.id);
+            if (it == plan.end()) continue;
+            changed = true;
+            applySpeedChange(clip, it->second);
+            if (!track.transitions.empty()) newEnds.emplace(clip.id, clip.timelineStart + clip.sourceDuration);
+        }
+        for (auto& transition : track.transitions) {
+            const auto end = newEnds.find(transition.leftClipId);
+            if (end != newEnds.end()) transition.cutTime = end->second;
+        }
+        if (changed) sortTrack(track);
+    }
+    return {true, {}};
+}
+} // namespace
 
 SpeedResult setClipSpeeds(std::vector<TimelineTrack>& tracks, const std::map<std::string, ClipSpeed>& speeds,
                           bool ripple, double minDuration) {
-    SpeedResult result;
-    ClipIdSet ids;
-    for (const auto& [id, speed] : speeds) {
-        if (clipById(tracks, id)) ids.insert(id);
-    }
-    if (ids.empty()) {
-        result.error = "No clip to retime.";
-        return result;
-    }
-    if (anyOnLockedTrack(tracks, ids)) {
-        result.error = "A clip to retime is on a locked track.";
-        return result;
-    }
-    constexpr double kEps = 1e-6;
-
-    // One edit per link group (or single clip), processed from the latest to
-    // the earliest so each ripple sees final positions of everything after it.
-    struct Edit {
-        std::vector<std::string> clipIds;
-        double oldStart = 0.0;
-        double oldEnd = 0.0;
-    };
-    std::map<std::string, Edit> byGroup;
-    for (const std::string& id : ids) {
-        const ProjectClip* clip = clipById(tracks, id);
-        Edit& edit = byGroup[clip->linkId.empty() ? "clip:" + clip->id : "link:" + clip->linkId];
-        if (edit.clipIds.empty()) {
-            edit.oldStart = clip->timelineStart;
-            edit.oldEnd = clip->timelineStart + clip->sourceDuration;
-        }
-        edit.clipIds.push_back(id);
-        edit.oldStart = std::min(edit.oldStart, clip->timelineStart);
-        edit.oldEnd = std::max(edit.oldEnd, clip->timelineStart + clip->sourceDuration);
-    }
-    std::vector<Edit> edits;
-    for (auto& [key, edit] : byGroup) edits.push_back(std::move(edit));
-    // Link partners that keep their speed are part of the edit too: their end
-    // (unchanged) limits the ripple, so a later linked pair can't be pulled
-    // into them.
-    for (Edit& edit : edits) {
-        const ClipIdSet group(edit.clipIds.begin(), edit.clipIds.end());
-        for (const std::string& id : expandLinked(tracks, group)) {
-            if (group.count(id)) continue;
-            const ProjectClip* partner = clipById(tracks, id);
-            edit.oldStart = std::min(edit.oldStart, partner->timelineStart);
-            edit.oldEnd = std::max(edit.oldEnd, partner->timelineStart + partner->sourceDuration);
-        }
-    }
-    std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.oldStart > b.oldStart; });
-
-    // New durations first, so a rejected edit leaves everything unchanged.
-    std::map<std::string, double> newDurations;
-    for (const std::string& id : ids) {
-        const ProjectClip* clip = clipById(tracks, id);
-        const ClipSpeed speed = ClipTime::sanitized(speeds.at(id));
-        const double span = clip->timeMap().sourceSpan();
-        // A frame hold plays no footage: turning a clip into a hold, or a
-        // hold back into moving footage, keeps its length.
-        const double duration = (speed.hold || clip->speed.hold)
-            ? clip->sourceDuration : ClipTime::durationForSpan(clip->sourceStart, span, speed);
-        if (!(duration >= minDuration)) {
-            result.error = "That speed would make a clip shorter than one frame.";
-            return result;
-        }
-        newDurations[id] = duration;
-    }
-    if (!ripple) {
-        for (const auto& track : tracks) {
-            for (const auto& clip : track.clips) {
-                if (!ids.count(clip.id)) continue;
-                const double newEnd = clip.timelineStart + newDurations[clip.id];
-                for (const auto& other : track.clips) {
-                    if (other.id == clip.id || ids.count(other.id)) continue;
-                    if (other.timelineStart >= clip.timelineStart + clip.sourceDuration - kEps &&
-                        other.timelineStart < newEnd - kEps) {
-                        result.error = "The slower clip would overlap the next clip. Turn on ripple or make room first.";
-                        return result;
-                    }
-                }
-            }
-        }
-    }
-
-    for (const Edit& edit : edits) {
-        std::set<int> editTracks;
-        double delta = -std::numeric_limits<double>::max();
-        for (const std::string& id : expandLinked(tracks, ClipIdSet(edit.clipIds.begin(), edit.clipIds.end()))) {
-            if (std::find(edit.clipIds.begin(), edit.clipIds.end(), id) != edit.clipIds.end()) continue;
-            delta = std::max(delta, 0.0); // an unchanged partner keeps its length
-            editTracks.insert(findClip(tracks, id).track);
-        }
-        for (const std::string& id : edit.clipIds) {
-            const ClipLocation at = findClip(tracks, id);
-            ProjectClip& clip = tracks[at.track].clips[at.clip];
-            const ClipTimeMap oldMap = clip.timeMap();
-            const double oldDuration = clip.sourceDuration;
-            clip.speed = ClipTime::sanitized(speeds.at(id));
-            clip.sourceDuration = newDurations[id];
-            const ClipTimeMap newMap = clip.timeMap();
-            // The clip's own effect keys run on timeline time: keep each on
-            // the footage it was set on.
-            const auto remap = [&](double timelineTime) {
-                const double local = timelineTime - clip.timelineStart;
-                return clip.timelineStart + newMap.localAt(oldMap.sourceAt(local));
-            };
-            if (clip.useClipEffects) {
-                for (auto& effect : clip.effects) {
-                    for (auto& parameter : effect.parameters) {
-                        auto& keys = parameter.curve.getKeyframes();
-                        for (auto& key : keys) {
-                            if (key.time >= clip.timelineStart - kEps && key.time <= clip.timelineStart + oldDuration + kEps) {
-                                key.time = remap(key.time);
-                            }
-                        }
-                        std::sort(keys.begin(), keys.end());
-                    }
-                }
-            }
-            // Fades keep their length but never exceed the new clip.
-            clip.fadeIn = std::min(clip.fadeIn, clip.sourceDuration + clip.fadeInOutside);
-            clip.fadeOut = std::min(clip.fadeOut, clip.sourceDuration + clip.fadeOutOutside);
-            delta = std::max(delta, clip.sourceDuration - oldDuration);
-            editTracks.insert(at.track);
-            // A transition at this clip's right edge follows it.
-            for (auto& transition : tracks[at.track].transitions) {
-                if (transition.leftClipId == id) transition.cutTime += clip.sourceDuration - oldDuration;
-            }
-        }
-        if (!ripple || std::abs(delta) < kEps) continue;
-        // Everything after the edit on its tracks, plus link partners of those
-        // clips on other tracks, moves by the same delta.
-        ClipIdSet later;
-        for (int t : editTracks) {
-            for (const auto& clip : tracks[t].clips) {
-                if (!ids.count(clip.id) && clip.timelineStart >= edit.oldEnd - kEps) later.insert(clip.id);
-            }
-        }
-        later = expandLinked(tracks, later);
-        for (const std::string& id : edit.clipIds) later.erase(id);
-        for (auto& track : tracks) {
-            for (auto& clip : track.clips) {
-                if (!later.count(clip.id)) continue;
-                shiftClip(clip, std::max(0.0, clip.timelineStart + delta) - clip.timelineStart);
-            }
-        }
-        // Transitions between two moved clips move with them.
-        for (auto& track : tracks) {
-            for (auto& transition : track.transitions) {
-                if (later.count(transition.rightClipId) && later.count(transition.leftClipId)) transition.cutTime += delta;
-            }
-        }
-    }
-    for (auto& track : tracks) sortTrack(track);
-    result.ok = true;
-    return result;
+    return editSpeeds(tracks, speeds, ripple, minDuration, 0.0);
 }
 
 bool canLink(const std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
@@ -676,10 +832,11 @@ bool canLink(const std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
         }
     }
     const bool alreadyOneGroup = !anyUnlinked && groups.size() == 1;
-    return count >= 2 && video && audio && !alreadyOneGroup;
+    return count >= 2 && video && audio && !alreadyOneGroup && !anyOnLockedTrack(tracks, expandLinked(tracks, ids));
 }
 
 bool canUnlink(const std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
+    if (anyOnLockedTrack(tracks, expandLinked(tracks, ids))) return false;
     for (const auto& track : tracks) {
         for (const auto& clip : track.clips) {
             if (ids.count(clip.id) && !clip.linkId.empty()) return true;
@@ -702,6 +859,7 @@ std::string linkClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) 
 
 void unlinkClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids) {
     const ClipIdSet all = expandLinked(tracks, ids);
+    if (anyOnLockedTrack(tracks, all)) return;
     for (auto& track : tracks) {
         for (auto& clip : track.clips) {
             if (all.count(clip.id)) clip.linkId.clear();
@@ -723,12 +881,10 @@ void normalizeLinks(std::vector<TimelineTrack>& tracks) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Ripple and range edits
 
 namespace {
 
-constexpr double kEditEps = 1e-6;
 // Clip edges closer than this to a range end are not split (see
 // splitClipsAt), so they count as on the range end.
 constexpr double kRangeEps = 0.0011;
@@ -761,9 +917,7 @@ void closeOnTrack(TimelineTrack& track, double from, double length) {
     sortTrack(track);
 }
 
-// A transition sits on the cut between two adjacent clips of its track.
-// After clips were split, removed or shifted, point it at the clips that now
-// meet at its cut; drop it when no two clips meet there any more.
+// Keep transitions only at cuts that still join two clips.
 void repairTransitions(TimelineTrack& track) {
     constexpr double kTolerance = 0.35;
     track.transitions.erase(std::remove_if(track.transitions.begin(), track.transitions.end(), [&](ProjectTransition& tr) {
@@ -884,6 +1038,23 @@ bool gapAt(const std::vector<TimelineTrack>& tracks, int trackIndex, double time
     return true;
 }
 
+double adjacentGap(const TimelineTrack& track, double time, int direction) {
+    std::vector<std::pair<double, double>> spans;
+    spans.reserve(track.clips.size());
+    for (const auto& clip : track.clips) spans.emplace_back(clip.timelineStart, clipEnd(clip));
+    if (!std::is_sorted(spans.begin(), spans.end())) std::sort(spans.begin(), spans.end());
+    double edge = 0.0;
+    double found = std::numeric_limits<double>::quiet_NaN();
+    for (const auto& [start, end] : spans) {
+        if (start >= edge + kEditEps) {
+            if (direction > 0 && edge > time + kEditEps) return edge;
+            if (direction < 0 && edge < time - kEditEps) found = edge;
+        }
+        edge = std::max(edge, end);
+    }
+    return found;
+}
+
 RippleResult rippleDeleteGap(std::vector<TimelineTrack>& tracks, int trackIndex, double gapStart, double gapEnd) {
     RippleResult result;
     if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || gapEnd - gapStart < kEditEps) {
@@ -987,12 +1158,15 @@ RippleResult rippleTrimToTime(std::vector<TimelineTrack>& tracks, const ClipIdSe
     return trimStart ? extractRange(tracks, edge, time, ownTracks) : extractRange(tracks, time, edge, ownTracks);
 }
 
-int addEdit(std::vector<TimelineTrack>& tracks, double time, const std::function<bool(int trackIndex)>& include) {
+int addEdit(std::vector<TimelineTrack>& tracks, double time,
+            const std::function<bool(int trackIndex)>& include, SplitIds* rightIds) {
     std::vector<bool> accepted(tracks.size(), false);
     for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
         accepted[static_cast<size_t>(t)] = !tracks[static_cast<size_t>(t)].locked && (!include || include(t));
     }
-    const auto created = splitClipsAt(tracks, time, [&accepted](int t) { return accepted[static_cast<size_t>(t)]; });
+    const auto created = splitClipsAt(tracks, time, [&accepted](int t) {
+        return accepted[static_cast<size_t>(t)];
+    }, rightIds);
     for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
         if (accepted[static_cast<size_t>(t)]) repairTransitions(tracks[static_cast<size_t>(t)]);
     }
@@ -1056,8 +1230,40 @@ void ownEffects(ProjectClip& clip, const TimelineTrack& track) {
 }
 } // namespace
 
+void appendEffectStack(std::vector<AppliedEffect>& destination, std::vector<ClipMask>& masks,
+                       const std::vector<AppliedEffect>& source, const std::vector<ClipMask>& shapes,
+                       double keyShift, bool allMasks) {
+    const auto token = freshToken();
+    std::set<std::string> used;
+    for (const auto& effect : source) {
+        for (const auto& ref : effect.maskRefs) used.insert(ref.maskId);
+    }
+    std::map<std::string, std::string> maskIds;
+    for (const auto& shape : shapes) {
+        if (!allMasks && !used.contains(shape.id)) continue;
+        auto copy = shape;
+        copy.id = "mask_" + token + "_" + std::to_string(masks.size());
+        maskIds[shape.id] = copy.id;
+        masks.push_back(std::move(copy));
+    }
+    for (const auto& effect : source) {
+        auto copy = effect;
+        copy.instanceId = "fx_" + token + "_" + std::to_string(destination.size());
+        for (auto& parameter : copy.parameters) {
+            for (auto& key : parameter.curve.getKeyframes()) key.time += keyShift;
+        }
+        std::erase_if(copy.maskRefs, [&](const EffectMaskRef& ref) {
+            return ref.maskId != EffectMasks::kTrackedSubjects && !maskIds.contains(ref.maskId);
+        });
+        for (auto& ref : copy.maskRefs) {
+            if (const auto mapped = maskIds.find(ref.maskId); mapped != maskIds.end()) ref.maskId = mapped->second;
+        }
+        destination.push_back(std::move(copy));
+    }
+}
+
 RippleResult pasteAttributes(std::vector<TimelineTrack>& tracks, const ProjectClip& source,
-                             const ClipIdSet& targets, const ClipAttributes& what) {
+                             const ClipIdSet& targets, const ClipAttributes& what, double minDuration) {
     RippleResult result;
     ClipIdSet existing = existingOnly(tracks, targets);
     existing.erase(source.id);
@@ -1073,21 +1279,9 @@ RippleResult pasteAttributes(std::vector<TimelineTrack>& tracks, const ProjectCl
         result.error = "A selected clip is on a locked track. Unlock the track to edit it.";
         return result;
     }
-    const std::vector<AppliedEffect> sourceEffects = effectiveEffects(tracks, source);
-    // Masks to copy: all of them, or (effects only) the ones the effects use.
-    std::set<std::string> masksToCopy;
-    for (const ClipMask& mask : source.masks) {
-        bool used = what.masks;
-        if (!used && what.effects) {
-            for (const AppliedEffect& effect : sourceEffects) used = used || EffectMasks::findRef(effect, mask.id);
-        }
-        if (used) masksToCopy.insert(mask.id);
-    }
-
+    const auto sourceEffects = what.effects ? effectiveEffects(tracks, source) : std::vector<AppliedEffect>{};
     std::vector<TimelineTrack> work = tracks;
-    // Speed first: it changes the clips' durations (and ripples later clips),
-    // and the pasted keyframes then land at the same place relative to the
-    // clip as on the source.
+    // Retime first so pasted keys use the final clip start.
     if (what.speed) {
         std::map<std::string, ClipSpeed> speeds;
         for (auto& track : work) {
@@ -1099,48 +1293,19 @@ RippleResult pasteAttributes(std::vector<TimelineTrack>& tracks, const ProjectCl
                 clip.preservePitch = source.preservePitch;
             }
         }
-        const SpeedResult retimed = setClipSpeeds(work, speeds, true);
+        const SpeedResult retimed = setClipSpeeds(work, speeds, true, minDuration);
         if (!retimed.ok) {
             result.error = retimed.error;
             return result;
         }
     }
-    const std::string token = freshToken();
-    int serial = 0;
     for (auto& track : work) {
         for (auto& clip : track.clips) {
             if (!existing.count(clip.id)) continue;
-            const std::string suffix = "_pa" + token + "_" + std::to_string(serial++);
-            std::map<std::string, std::string> maskIds;
-            for (const ClipMask& mask : source.masks) {
-                if (!masksToCopy.count(mask.id)) continue;
-                ClipMask copy = mask;
-                copy.id = mask.id + suffix;
-                maskIds[mask.id] = copy.id;
-                clip.masks.push_back(std::move(copy));
-            }
-            if (what.effects) {
-                ownEffects(clip, track);
-                // Effect keyframes run on timeline time: keep them at the same
-                // place relative to the clip start.
-                const double keyShift = clip.timelineStart - source.timelineStart;
-                for (const AppliedEffect& effect : sourceEffects) {
-                    AppliedEffect copy = effect;
-                    copy.instanceId += suffix;
-                    for (auto& parameter : copy.parameters) {
-                        for (auto& key : parameter.curve.getKeyframes()) key.time += keyShift;
-                    }
-                    std::vector<EffectMaskRef> refs;
-                    for (const EffectMaskRef& ref : copy.maskRefs) {
-                        if (ref.maskId == EffectMasks::kTrackedSubjects) {
-                            refs.push_back(ref);
-                        } else if (const auto mapped = maskIds.find(ref.maskId); mapped != maskIds.end()) {
-                            refs.push_back({mapped->second, ref.outside});
-                        }
-                    }
-                    copy.maskRefs = std::move(refs);
-                    clip.effects.push_back(std::move(copy));
-                }
+            if (what.effects) ownEffects(clip, track);
+            if (what.effects || what.masks) {
+                appendEffectStack(clip.effects, clip.masks, sourceEffects, source.masks,
+                                  clip.timelineStart - source.timelineStart, what.masks);
             }
             if (what.motion || what.opacity) {
                 // Content-time keys: the same place relative to the in-point.
@@ -1174,7 +1339,8 @@ RippleResult pasteAttributes(std::vector<TimelineTrack>& tracks, const ProjectCl
     return result;
 }
 
-RippleResult removeAttributes(std::vector<TimelineTrack>& tracks, const ClipIdSet& targets, const ClipAttributes& what) {
+RippleResult removeAttributes(std::vector<TimelineTrack>& tracks, const ClipIdSet& targets,
+                              const ClipAttributes& what, double minDuration) {
     RippleResult result;
     const ClipIdSet existing = existingOnly(tracks, targets);
     if (existing.empty()) {
@@ -1228,7 +1394,7 @@ RippleResult removeAttributes(std::vector<TimelineTrack>& tracks, const ClipIdSe
         }
     }
     if (!speeds.empty()) {
-        const SpeedResult retimed = setClipSpeeds(work, speeds, true);
+        const SpeedResult retimed = setClipSpeeds(work, speeds, true, minDuration);
         if (!retimed.ok) {
             result.error = retimed.error;
             return result;
@@ -1239,7 +1405,6 @@ RippleResult removeAttributes(std::vector<TimelineTrack>& tracks, const ClipIdSe
     return result;
 }
 
-// ---------------------------------------------------------------------------
 // Trim tools, frame holds and groups
 
 namespace {
@@ -1387,9 +1552,7 @@ TrimResult slipClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, d
     TrimResult result;
     const ClipIdSet existing = existingOnly(tracks, ids);
     if (!validTrimSet(tracks, existing, result)) return result;
-    // Footage moved per timeline second dragged: the clip's speed (1 for a
-    // ramp, whose points move with the footage, and for a hold); dragging
-    // right shows earlier footage (later for a reversed clip).
+    // Ramps and holds slip at unit speed. Reverse swaps the drag direction.
     const auto rate = [](const ProjectClip& clip) {
         const ClipTimeMap map = clip.timeMap();
         const double v = (map.hold() || map.isRamp()) ? 1.0 : map.constantSpeed();
@@ -1423,6 +1586,8 @@ TrimResult slipClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, d
         for (auto& clip : track.clips) {
             if (!existing.count(clip.id)) continue;
             const double shift = rate(clip) * d;
+            if (std::abs(shift) < 1e-12) continue;
+            clip.pinGeneratorTiming();
             clip.sourceStart += shift;
             for (auto& point : clip.speed.points) point.sourceTime += shift;
             retimeClipContent(clip, shift);
@@ -1579,11 +1744,9 @@ TrimResult rateStretch(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids,
             speed.speed *= factor;
             for (SpeedPoint& point : speed.points) point.speed *= factor;
             speeds[clip.id] = speed;
-            // The right edge stays put: the clip starts where its new length ends there.
-            if (!right) shiftClip(clip, applied);
         }
     }
-    const SpeedResult changed = setClipSpeeds(tracks, speeds, false, minDuration);
+    const SpeedResult changed = editSpeeds(tracks, speeds, false, minDuration, right ? 0.0 : applied);
     if (!changed.ok) {
         result.error = changed.error;
         return result;
@@ -1670,6 +1833,78 @@ RippleResult overwriteClips(std::vector<TimelineTrack>& tracks, double time, con
     return result;
 }
 
+RippleResult replaceSource(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, const MediaItem& media,
+                           double in, double out) {
+    RippleResult result;
+    if (media.id.empty() || media.filePath.empty() || !std::isfinite(media.duration) || media.duration <= 0.0 ||
+        !std::isfinite(in) || !std::isfinite(out) || in < 0.0 || out > media.duration + kEditEps || out <= in) {
+        result.error = "Set a valid In and Out in the Source Monitor.";
+        return result;
+    }
+    const auto targets = expandLinked(tracks, ids);
+    if (ids.empty() || !std::includes(targets.begin(), targets.end(), ids.begin(), ids.end())) {
+        result.error = "Select a timeline clip to replace.";
+        return result;
+    }
+    std::vector<ProjectClip*> clips;
+    double earliest = std::numeric_limits<double>::infinity();
+    double last = 0.0;
+    for (auto& track : tracks) {
+        for (auto& clip : track.clips) {
+            if (!targets.contains(clip.id)) continue;
+            if (track.locked) {
+                result.error = "Unlock the selected clip and its linked tracks before replacing.";
+                return result;
+            }
+            if (!clip.generator.empty() || (track.type == TimelineTrackType::Video ? !media.hasVideo : !media.hasAudio)) {
+                result.error = "The replacement must contain all selected video and audio streams.";
+                return result;
+            }
+            if (!clips.empty() && (clip.linkId.empty() || clip.linkId != clips.front()->linkId ||
+                                   clip.filePath != clips.front()->filePath)) {
+                result.error = "Replace one clip or one linked source at a time.";
+                return result;
+            }
+            if (!clip.detectionScan.isEmpty()) {
+                result.error = "This clip has a saved subject scan. Clear it before changing footage.";
+                return result;
+            }
+            if (std::any_of(track.transitions.begin(), track.transitions.end(), [&](const ProjectTransition& transition) {
+                return transition.leftClipId == clip.id || transition.rightClipId == clip.id;
+            })) {
+                result.error = "Remove transitions touching the clip before changing footage.";
+                return result;
+            }
+            earliest = std::min(earliest, clip.sourceStart);
+            last = std::max(last, clip.timeMap().sourceEnd());
+            clips.push_back(&clip);
+        }
+    }
+    if (last - earliest > out - in + kEditEps || std::any_of(clips.begin(), clips.end(), [&](const ProjectClip* c) {
+        return c->speed.hold && in + (c->sourceStart - earliest) >= out;
+    })) {
+        result.error = "The marked source is too short for the current duration and speed.";
+        return result;
+    }
+    const double shift = in - earliest;
+    if (std::abs(shift) < 1e-9 && std::all_of(clips.begin(), clips.end(), [&](const ProjectClip* c) {
+        return c->mediaId == media.id && c->filePath == media.filePath && c->datamoshProxyPath == media.datamoshProxyPath;
+    })) {
+        result.error = "The selected footage and source In are already in use.";
+        return result;
+    }
+    for (auto* clip : clips) {
+        clip->mediaId = media.id;
+        clip->filePath = media.filePath;
+        clip->datamoshProxyPath = media.datamoshProxyPath;
+        clip->sourceStart = in + (clip->sourceStart - earliest);
+        for (auto& point : clip->speed.points) point.sourceTime += shift;
+        for (auto& key : clip->gainKeys) key.sourceTime += shift;
+    }
+    result.ok = true;
+    return result;
+}
+
 namespace {
 // A frame hold needs an unlocked video clip under `time`.
 ProjectClip* holdTarget(std::vector<TimelineTrack>& tracks, const std::string& clipId, double time, RippleResult& result,
@@ -1690,14 +1925,11 @@ ProjectClip* holdTarget(std::vector<TimelineTrack>& tracks, const std::string& c
 }
 
 void makeHold(ProjectClip& clip, double heldSource) {
+    clip.pinGeneratorTiming();
     const double shift = heldSource - clip.sourceStart;
     clip.sourceStart = heldSource;
-    if (std::abs(shift) > 1e-12) {
-        retimeClipContent(clip, shift);
-        for (auto& effect : clip.effects) effect.startOffset = std::max(0.0, effect.startOffset - shift);
-    }
-    clip.speed = ClipSpeed{};
-    clip.speed.hold = true;
+    retimeClipContent(clip, shift);
+    clip.speed = ClipSpeed{1.0, {}, clip.speed.reverse, true};
     clip.gainKeys.clear();
     clip.fadeIn = clip.fadeOut = 0.0;
     clip.fadeInOutside = clip.fadeOutOutside = 0.0;
@@ -1713,7 +1945,8 @@ RippleResult addFrameHold(std::vector<TimelineTrack>& tracks, const std::string&
     std::string holdId = clip->id;
     if (time > clip->timelineStart + kRangeEps) {
         // Only this clip is cut: its linked audio keeps playing.
-        const auto created = splitClipsAt(tracks, time, [trackIndex](int t) { return t == trackIndex; });
+        const auto created = splitClipsAt(tracks, time, [trackIndex](int t) { return t == trackIndex; }, nullptr,
+            [&holdId](const ProjectClip& candidate) { return candidate.id == holdId; });
         if (created.empty()) {
             result.error = "The clip could not be cut there.";
             return result;
@@ -1738,24 +1971,25 @@ RippleResult insertFrameHold(std::vector<TimelineTrack>& tracks, const std::stri
     ProjectClip* clip = holdTarget(tracks, clipId, time, result, trackIndex);
     if (!clip) return result;
     ProjectClip hold = *clip;
+    hold.pinGeneratorTiming();
     const double heldSource = clip->sourceAtTimeline(time);
     std::set<int> trackSet{trackIndex};
     for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
         if (!tracks[static_cast<size_t>(t)].locked && tracks[static_cast<size_t>(t)].syncLocked) trackSet.insert(t);
     }
     insertTime(tracks, time, length, trackSet);
-    hold.id = uniqueClipId(tracks, clipId + "_hold");
+    hold.id = uniqueClipId(tracks, hold.id + "_hold");
     const std::string holdId = hold.id;
     hold.linkId.clear();
     hold.timelineStart = time;
     hold.sourceDuration = length;
-    for (auto& effect : hold.effects) effect.instanceId += "_hold";
-    makeHold(hold, heldSource);
     TimelineTrack& track = tracks[static_cast<size_t>(trackIndex)];
     if (!hold.useClipEffects) {
-        hold.effects = track.effects;
+        if (hold.effects.empty()) hold.effects = track.effects;
         hold.useClipEffects = true;
     }
+    for (auto& effect : hold.effects) effect.instanceId += "_hold";
+    makeHold(hold, heldSource);
     track.clips.push_back(std::move(hold));
     sortTrack(track);
     result.ok = true;

@@ -141,8 +141,7 @@ private:
     Biquad filter;
 };
 
-// Feed-forward compressor: a stereo-linked peak level follower (attack and
-// release in the linear domain), a hard-knee gain computer in dB, make-up.
+// Follow stereo peaks in linear amplitude; compute hard-knee gain in dB.
 class Compressor : public Processor {
 public:
     Compressor(const AudioEffect& effect, int rate) : rate(rate) { update(effect); }
@@ -179,9 +178,7 @@ private:
     double level = 0.0;
 };
 
-// Look-ahead peak limiter: the gain needed by every sample still in the
-// 2 ms delay line is known before that sample is output, approached with a
-// short attack, and released smoothly; a final clamp makes the ceiling exact.
+// Clamp after the gain envelope to enforce a hard ceiling.
 class Limiter : public Processor {
 public:
     Limiter(const AudioEffect& effect, int rate)
@@ -255,7 +252,7 @@ private:
     double releaseCoefficient = 0.0;
 };
 
-// Echo: the dry sound plus repeats every delay time, each lowered by the feedback.
+// stolen ahhh delay effect
 class Delay : public Processor {
 public:
     Delay(const AudioEffect& effect, int rate) : rate(rate) {
@@ -301,9 +298,7 @@ private:
     int tail = 0;
 };
 
-// Freeverb (Jezar at Dreampoint, public domain): eight parallel lowpass-
-// feedback comb filters and four series allpass filters per channel, the
-// right channel's delays spread by 23 samples; tunings scaled from 44.1 kHz.
+// Credit to Freeverb i cant code this shit bro
 class Reverb : public Processor {
 public:
     Reverb(const AudioEffect& effect, int rate) : rate(rate) {
@@ -412,8 +407,7 @@ private:
     int tail = 0;
 };
 
-// In-place radix-2 complex FFT on separate real and imaginary arrays.
-// Forward: X[k] = sum x[n] e^(-2 pi i k n / N); the inverse leaves out 1/N.
+// In-place radix-2 FFT. The inverse is unnormalized.
 class Fft {
 public:
     explicit Fft(int size)
@@ -469,27 +463,7 @@ private:
     std::vector<double> sines;
 };
 
-// DeNoise: adaptive spectral noise reduction, no noise print.
-// Short-time Fourier transform with Hann windows of about 43 ms (2048 frames
-// at 48 kHz), 75 % overlap and Hann synthesis (weighted overlap-add, exact
-// reconstruction at unity gain). Left and right share one complex FFT (left
-// real, right imaginary) and one real gain per bin applied to both mirrored
-// bins, so each channel stays real and the stereo image is kept.
-// Noise power per bin and channel: the minimum of the smoothed power over the
-// adaptation time (eight sub-windows; minimum statistics after R. Martin,
-// 2001) times 2.5, because the minimum of a fluctuating estimate sits below
-// its mean. Per channel, so a mono recording on both channels and a stereo
-// one with independent noise are judged alike. The smoothing starts as a
-// running mean and the minimum is tracked once it has settled (a single
-// raw periodogram dips far below the noise). Analysis frames that touch
-// digital silence (a gap before or after a clip, the empty buffer after a
-// reset) leave the estimate unchanged: their partial power would drag the
-// minimum far below the noise.
-// Gain: the Wiener gain of the decision-directed a-priori SNR (Ephraim and
-// Malah, 1984), which keeps the residual noise from warbling ("musical
-// noise"), never below the reduction floor. While the estimate forms (the
-// first half of the adaptation time with sound) the floor eases in.
-// The output lags the input by one window; the mixer compensates that.
+// Mirror FFT gains to keep both channels real. Compensate one window of delay in the mixer.
 class DeNoise : public Processor {
 public:
     DeNoise(const AudioEffect& effect, int rate)

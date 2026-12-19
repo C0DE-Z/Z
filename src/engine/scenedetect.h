@@ -1,14 +1,7 @@
 #ifndef SCENEDETECT_H
 #define SCENEDETECT_H
 
-// Scene Edit Detection (Premiere's Clip > Scene Edit Detection): finds the
-// hard cuts in a stretch of footage so an edited, flattened video can be cut
-// back into its shots. Every frame of the range is decoded in order (small,
-// on its own software decoder) and compared with the one before it by colour
-// histogram and by a coarse luma picture. A cut is a jump that is large in
-// absolute terms and against the recent frame-to-frame changes, so camera
-// motion and flicker do not count; a minimum gap keeps flashes from cutting
-// twice.
+// The minimum gap prevents flashes from triggering two cuts.
 
 #include <functional>
 #include <string>

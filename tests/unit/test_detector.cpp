@@ -84,8 +84,7 @@ bool testMaskGeometry() {
     return true;
 }
 
-// Border width, feathering and boxes that leave the frame (usually because of
-// padding) are computed from the real box, then clipped by the frame.
+// Clip after padding so the frame edge does not become a border.
 bool testMaskGeometryEdges() {
     const auto at = [](const std::vector<uint8_t>& mask, int x, int y) { return int(mask[size_t(y) * 64u + size_t(x)]); };
     const DetectionBox centre{.label = "person", .confidence = 0.9f, .x = 0.25f, .y = 0.25f, .w = 0.25f, .h = 0.25f};
@@ -134,8 +133,7 @@ bool testMaskGeometryEdges() {
     return true;
 }
 
-// The silhouette matte (scanline fill + distance transform) against a direct
-// per-pixel reference: point-in-polygon and distance to every outline segment.
+// Compare against a direct per-pixel polygon and edge distance reference.
 bool testSilhouetteMatchesReference() {
     constexpr int kSize = 200;
     DetectionBox subject{.label = "person", .confidence = 0.9f, .x = 0.2f, .y = 0.15f, .w = 0.6f, .h = 0.7f};
@@ -204,6 +202,103 @@ bool testSilhouetteMatchesReference() {
         if (!expect(worst <= tolerance, "edge within 1.5 px of the reference (exact when hard-edged)")) return false;
     }
     std::cout << "[PASS] testSilhouetteMatchesReference\n";
+    return true;
+}
+
+bool testSubjectTracking() {
+    SubjectTracker tracker;
+    const auto person = [](float x, float score = 0.91f, bool contour = true) {
+        DetectionBox b;
+        b.label = "person";
+        b.x = x;
+        b.y = 0.2f;
+        b.w = 0.14f;
+        b.h = 0.42f;
+        b.confidence = score;
+        b.outlineIsSemantic = contour;
+        if (contour) b.outline = {{x + 0.07f, 0.20f}, {x, 0.62f}, {x + 0.14f, 0.62f}};
+        return b;
+    };
+    const auto step = [&](double time, std::vector<DetectionBox> boxes, bool assist = true) {
+        DecodedVideoFrame frame;
+        frame.timestamp = time;
+        tracker.update(boxes, frame, 0.25f, assist);
+        return boxes;
+    };
+    if (!expect(step(0.0, {person(0.2f, 0.16f)}).empty(), "weak evidence must not start a track")) return false;
+    const auto start = step(0.00, {person(0.21f), person(0.49f)});
+    if (!expect(start.size() == 2 && start[0].trackId != start[1].trackId, "unique track IDs")) return false;
+    const int rightward = start[0].trackId, leftward = start[1].trackId;
+    step(0.05, {person(0.39f), person(0.31f)});
+    const auto crossed = step(0.10, {person(0.29f), person(0.41f)});
+    if (!expect(crossed.size() == 2 && crossed[0].trackId == leftward && crossed[1].trackId == rightward,
+                "crossing trajectories follow velocity, not row order or last box")) return false;
+    const auto weak = step(0.15, {person(0.51f, 0.15f, false), person(0.90f, 0.18f)});
+    if (!expect(weak.size() == 1 && weak.front().trackId == rightward && weak.front().recovered &&
+                weak.front().estimatedOutline && weak.front().outline.size() == 3 &&
+                std::abs(weak.front().outline[0].x - 0.58f) < 1e-5,
+                "recover the weak match and move its previous silhouette with the person")) return false;
+    if (!expect(step(0.18, {}).empty(), "live tracking must not invent an unobserved person")) return false;
+    const auto after = step(0.23, {person(0.67f)});
+    if (!expect(after.size() == 1 && after.front().trackId == rightward && !after.front().estimatedOutline,
+                "reappearance resumes the same ID and real outline")) return false;
+    tracker.reset(true);
+    const auto cut = step(0.24, {person(0.67f)});
+    if (!expect(cut.size() == 1 && cut[0].trackId != rightward, "cut does not reuse identity")) return false;
+    if (!expect(step(0.25, {person(0.67f, 0.18f)}, false).empty(), "strict mode ignores weak candidates")) return false;
+    if (!expect(step(0.72, {person(0.67f, 0.18f)}).empty(), "weak matches expire by source time")) return false;
+    const auto expired = step(0.73, {person(0.67f, 0.9f, false)});
+    if (!expect(expired.size() == 1 && expired[0].outline.empty(), "stale contours expire")) return false;
+    tracker.reset();
+    step(1.0, {person(0.1f)});
+    const auto priority = step(1.04, {person(0.1f, 0.18f), person(0.13f, 0.81f)});
+    if (!expect(priority.size() == 1 && priority[0].trackId == 1 && !priority[0].recovered,
+                "strong detections claim the track first")) return false;
+    for (int i = 1; i <= SubjectTracker::maxGapSamples; ++i) {
+        if (!expect(step(1.04 + 0.01 * i, {person(0.13f, 0.18f)}).size() == 1, "short weak run retained")) return false;
+    }
+    if (!expect(step(1.11, {person(0.13f, 0.18f)}).empty(), "no indefinite weak tracks")) return false;
+    tracker.reset();
+    const auto closePair = [&](double time, bool swap) {
+        DecodedVideoFrame frame;
+        frame.timestamp = time;
+        frame.width = frame.height = 100;
+        frame.rgbData.resize(30000);
+        for (int y = 0; y < 100; ++y) {
+            for (int x = 0; x < 100; ++x) {
+                const bool red = (x < 38) != swap;
+                frame.rgbData[(100 * y + x) * 3 + (red ? 0 : 2)] = 240;
+            }
+        }
+        std::vector<DetectionBox> subjects{person(0.23f), person(0.39f)};
+        tracker.update(subjects, frame, 0.25f, true);
+        return subjects;
+    };
+    const auto initial = closePair(0.0, false);
+    for (int i = 1; i <= 19; ++i) step(i / 60.0, {});
+    const auto reunited = closePair(20.0 / 60.0, true);
+    if (!expect(reunited.size() == 2 && reunited[1].trackId == initial[0].trackId &&
+                reunited[0].trackId == initial[1].trackId,
+                "shirt colours retain IDs after crossing while hidden for 19 frames")) return false;
+    const auto again = closePair(2.0, true);
+    if (!expect(again.size() == 2 && again[0].trackId > 2, "an expired track is not revived by colour")) return false;
+    tracker.reset();
+    std::vector<DetectionBox> crowd;
+    for (int i = 0; i < 240; ++i) {
+        auto b = person((i % 20) * 0.05f);
+        b.y = (i / 20) * 0.08f;
+        b.w = 0.03f;
+        b.h = 0.06f;
+        crowd.push_back(b);
+    }
+    step(0, crowd);
+    std::reverse(crowd.begin(), crowd.end());
+    const auto crowdAgain = step(0.04, crowd);
+    if (!expect(crowdAgain.size() == crowd.size(), "no editor cap on tracked people")) return false;
+    for (int i = 0; i < 240; ++i) {
+        if (!expect(crowdAgain[i].trackId == 240 - i, "crowded frame retains IDs")) return false;
+    }
+    std::cout << "[PASS] testSubjectTracking\n";
     return true;
 }
 
@@ -399,6 +494,67 @@ bool testOptionalYoloModel(
             if (!expect(foundExpectedLabel, "reference image should contain the expected label: " + std::string(expectedLabel))) return false;
         }
 
+        if (expectedLabel && SubjectTracker::isPerson(expectedLabel)) {
+            detector.setPreferOpenCL(true);
+            const auto count = [](const auto& boxes) {
+                return std::count_if(boxes.begin(), boxes.end(), [](const auto& b) {
+                    return SubjectTracker::isPerson(b.label);
+                });
+            };
+            detector.reset();
+            const auto full = detector.detectFrame(referenceFrame);
+            detector.reset();
+            const auto detail = detector.detectFrame(referenceFrame, false, true);
+            std::cout << "[DETAIL] " << detector.status() << " · full " << count(full)
+                      << " people, detail " << count(detail) << '\n';
+            if (!expect(count(detail) >= count(full) && detector.status().find("people detail") != std::string::npos,
+                        "detail passes preserve full-frame detections")) return false;
+            for (const auto& b : detail) {
+                if (!expect(b.x >= 0 && b.y >= 0 && b.x + b.w <= 1.001 && b.y + b.h <= 1.001,
+                            "box projected into frame")) return false;
+                for (const auto& p : b.outline) {
+                    if (!expect(p.x >= 0 && p.y >= 0 && p.x <= 1 && p.y <= 1, "outline projected into frame")) return false;
+                }
+            }
+            auto reversed = referenceFrame;
+            for (int y = 0; y < reversed.height; ++y) {
+                const size_t row = size_t(reversed.width) * 3;
+                std::copy_n(referenceFrame.rgbData.data() + y * row, row,
+                            reversed.rgbData.data() + (reversed.height - 1 - y) * row);
+            }
+            detector.reset();
+            const auto mirrored = detector.detectFrame(reversed, true, true);
+            if (!expect(mirrored.size() == detail.size(), "same detections in bottom-up video")) return false;
+            for (size_t i = 0; i < detail.size(); ++i) {
+                if (!expect(mirrored[i].label == detail[i].label && std::abs(mirrored[i].x - detail[i].x) < 0.01 &&
+                    std::abs(1 - mirrored[i].y - mirrored[i].h - detail[i].y) < 0.01, "crop coordinates survive flip")) return false;
+            }
+            if (std::getenv("Z_SCAN_REFERENCE")) {
+                QImage original(QString::fromUtf8(imagePath));
+                for (int height : {90, 144, 216}) {
+                    auto patch = original.scaledToHeight(height, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB888);
+                    DecodedVideoFrame wide;
+                    wide.width = 1920;
+                    wide.height = 1080;
+                    wide.rgbData.assign(size_t(wide.width) * wide.height * 3, 114);
+                    for (int y = 0; y < height; ++y) {
+                        std::copy_n(patch.constScanLine(y), patch.width() * 3,
+                            wide.rgbData.data() + ((420 + y) * wide.width + 1550) * 3);
+                    }
+                    detector.reset();
+                    const auto raw = detector.detectFrame(wide);
+                    detector.reset();
+                    const auto tiled = detector.detectFrame(wide, false, true);
+                    std::cout << "[DETAIL] inset " << height << "px: " << count(raw) << " -> " << count(tiled) << " people\n";
+                    if (!expect(count(tiled) >= count(raw), "no person lost to a detail crop")) return false;
+                    for (const auto& b : tiled) {
+                        if (!SubjectTracker::isPerson(b.label)) continue;
+                        if (!expect(b.x > 0.78 && b.y > 0.35 && b.x < 0.92 && b.y < 0.62,
+                                    "small people projected to the correct side of the frame")) return false;
+                    }
+                }
+            }
+        }
         std::cout << "[INFO] YOLO labels:";
         for (const auto& box : detections) std::cout << ' ' << box.label;
         std::cout << '\n';
@@ -518,13 +674,11 @@ bool testModelMetadata() {
 int main(int argc, char* argv[]) {
     std::cout << "=== Running Detector Unit Tests ===\n";
     const bool passed = testMaskGeometry() && testMaskGeometryEdges() && testSilhouetteMatchesReference() &&
-        testFallbackTracksAndTrails() && testModelMetadata() && testYoloInputSizePolicy();
-#ifdef Z_HAS_OPENCV_DNN
+        testSubjectTracking() && testFallbackTracksAndTrails() && testModelMetadata() && testYoloInputSizePolicy();
     if (!passed) return 1;
+#ifdef Z_HAS_OPENCV_DNN
     if (!testMissingYoloModelReportsActionableError()) return 1;
-    // Optional arguments: model, image, expected label, expected automatic
-    // input, explicit probe input, then recovery input after a failed probe.
-    // Pass "-" to skip the image or label while giving later arguments.
+    // Pass "-" to skip the image or expected label when testing input sizes.
     const auto optionalArg = [argc, argv](int index) -> const char* {
         return argc > index && std::string(argv[index]) != "-" ? argv[index] : nullptr;
     };
@@ -537,7 +691,6 @@ int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
 #endif
-    if (!passed) return 1;
     std::cout << "=== All Detector Tests Passed ===\n";
     return 0;
 }

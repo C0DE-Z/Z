@@ -40,8 +40,7 @@ float distanceToSegment(Vec2 p, Vec2 a, Vec2 b, float* outT) {
     return length(p - (a + ab * t));
 }
 
-// Same ease as AnimationCurve's Bezier mode with flat (default) handles
-// (a path key has no neighbour-based slope: Auto Bezier eases the same way).
+// Path keys lack scalar slopes, so Auto Bezier uses flat handles.
 double easeFor(InterpolationMode mode, double t) {
     switch (mode) {
         case InterpolationMode::Step:
@@ -160,45 +159,56 @@ bool hasKeyframeAt(const std::vector<MaskPathKeyframe>& keys, double time, doubl
     });
 }
 
+namespace {
+template<class Key>
+size_t shiftToInPoint(std::vector<Key>& keys, double shift) {
+    size_t before = 0;
+    for (auto& key : keys) {
+        key.time -= shift;
+        if (std::abs(key.time) < 1e-10) key.time = 0.0;
+        if (key.time < 0.0) ++before;
+    }
+    return before;
+}
+} // namespace
+
 void retime(std::vector<MaskPathKeyframe>& keys, const std::vector<MaskPoint>& base, double newStart) {
-    if (keys.empty()) return;
-    const bool hadEarlier = keys.front().time < newStart - kKeyTolerance;
-    const std::vector<MaskPoint> boundary = evaluate(keys, base, newStart);
-    InterpolationMode boundaryMode = keys.front().mode;
-    for (const auto& key : keys) {
-        if (key.time < newStart - kKeyTolerance) boundaryMode = key.mode;
+    const size_t before = shiftToInPoint(keys, newStart);
+    if (before == 0) return;
+    if (before < keys.size() && keys[before].time == 0.0) {
+        keys.erase(keys.begin(), keys.begin() + before);
+        return;
     }
-    std::vector<MaskPathKeyframe> shifted;
-    for (auto key : keys) {
-        key.time -= newStart;
-        if (key.time >= -kKeyTolerance) {
-            key.time = std::max(0.0, key.time);
-            shifted.push_back(std::move(key));
-        }
+    keys.erase(keys.begin(), keys.begin() + (before - 1));
+    auto& first = keys.front();
+    // Eased segments need their original endpoints, not a second ease-in at the cut.
+    if (keys.size() == 1 || (keys[1].time >= kKeyTolerance &&
+            (first.mode == InterpolationMode::Linear || first.mode == InterpolationMode::Step))) {
+        first.points = evaluate(keys, base, 0.0);
+        first.time = 0.0;
     }
-    keys = std::move(shifted);
-    if (hadEarlier) setKeyframe(keys, 0.0, boundary, boundaryMode);
 }
 
 void retime(AnimationCurve& curve, double newStart) {
     auto& keys = curve.getKeyframes();
-    if (keys.empty()) return;
-    const bool hadEarlier = keys.front().time < newStart - kKeyTolerance;
-    const double boundaryValue = curve.evaluate(newStart);
-    InterpolationMode boundaryMode = keys.front().mode;
-    for (const auto& key : keys) {
-        if (key.time < newStart - kKeyTolerance) boundaryMode = key.mode;
+    const size_t before = shiftToInPoint(keys, newStart);
+    if (before == 0) return;
+    const auto next = keys.begin() + before;
+    if (next == keys.end()) {
+        keys.erase(keys.begin(), next - 1);
+        keys.front().time = 0.0;
+    } else if (next->time == 0.0 && next->mode != InterpolationMode::AutoBezier) {
+        keys.erase(keys.begin(), next);
+    } else if (next->time >= kKeyTolerance && next->mode != InterpolationMode::AutoBezier &&
+               (next - 1)->mode == InterpolationMode::Linear && curve.incomingMode(before) == InterpolationMode::Linear) {
+        const double boundary = curve.evaluate(0.0);
+        keys.erase(keys.begin(), next - 1);
+        keys.front().time = 0.0;
+        keys.front().value = boundary;
+    } else if (before > 2) {
+        // Automatic slopes use a neighbour on each side of the segment.
+        keys.erase(keys.begin(), next - 2);
     }
-    std::vector<Keyframe> shifted;
-    for (auto key : keys) {
-        key.time -= newStart;
-        if (key.time >= -kKeyTolerance) {
-            key.time = std::max(0.0, key.time);
-            shifted.push_back(key);
-        }
-    }
-    keys = std::move(shifted);
-    if (hadEarlier) curve.insertKeyframe(0.0, boundaryValue, boundaryMode);
 }
 
 int nearestSegment(const std::vector<MaskPoint>& points, bool closed, float x, float y,

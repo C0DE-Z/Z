@@ -1,7 +1,6 @@
-// Project media for the main window: the Project panel's bin, the Source
-// Monitor and the source edits (Insert, Overwrite, drags from the bin).
-
 #include "mainwindow.h"
+#include "ui/dialoglayout.h"
+#include "media/mediaimporter.h"
 #include "core/appstate.h"
 #include "core/shortcutmanager.h"
 #include "core/timecode.h"
@@ -9,6 +8,9 @@
 #include "core/edl.h"
 #include "core/labels.h"
 #include "engine/videoengine.h"
+#include "engine/thumbnailcache.h"
+#include "engine/waveformcache.h"
+#include "engine/videodecoder.h"
 #include "engine/audioengine.h"
 #include "core/audiotimeline.h"
 #include "engine/generators.h"
@@ -21,6 +23,8 @@
 #include "ui/components/sourcemonitor.h"
 
 #include <QApplication>
+#include <QScopeGuard>
+#include <exception>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -47,6 +51,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <set>
 #include <atomic>
 #include <chrono>
@@ -62,6 +67,7 @@ QImage pictureOf(const DecodedVideoFrame& frame, QSize maxSize) {
         return {};
     }
     QImage image(frame.width, frame.height, QImage::Format_RGB888);
+    if (image.isNull()) return {};
     const size_t rowBytes = static_cast<size_t>(frame.width) * 3;
     for (int y = 0; y < frame.height; ++y) {
         std::copy_n(frame.rgbData.data() + static_cast<size_t>(frame.height - 1 - y) * rowBytes, rowBytes, image.scanLine(y));
@@ -70,6 +76,24 @@ QImage pictureOf(const DecodedVideoFrame& frame, QSize maxSize) {
         image = image.scaled(maxSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
     return image;
+}
+
+SourceMonitor::FrameProvider sourceReader(const std::string& path) {
+    struct Reader {
+        VideoDecoder decoder;
+        bool ready = false;
+    };
+    return [path, state = std::make_shared<Reader>()](double time, QSize size, const std::function<bool()>& cancelled) -> QImage {
+        auto& decoder = state->decoder;
+        if (!state->ready) state->ready = decoder.openFile(path, false);
+        if (!state->ready || cancelled()) return {};
+        const int scale = std::min(decoder.getWidth() / std::max(1, size.width()),
+                                   decoder.getHeight() / std::max(1, size.height()));
+        decoder.setPlaybackQuality(scale >= 4 ? 4 : scale >= 2 ? 2 : 1);
+        DecodedVideoFrame frame;
+        if (!decoder.decodeFrameAt(time, frame, cancelled) || cancelled()) return {};
+        return pictureOf(frame, size);
+    };
 }
 
 std::set<std::string> usedMediaIds() {
@@ -117,8 +141,6 @@ Result runWithProgress(QWidget* parent, const QString& title, const QString& lab
 
 } // namespace
 
-// ------------------------------------------------------------ Project panel
-
 bool MainWindow::refreshMediaMetadata() {
     bool changed = false;
     auto& engine = VideoEngine::instance();
@@ -126,6 +148,7 @@ bool MainWindow::refreshMediaMetadata() {
         int width = 0;
         int height = 0;
         if (!engine.getVideoSize(item.id, width, height)) continue; // not loaded
+        if (offlineMedia.contains(item.filePath)) continue;
         const double duration = engine.getDuration(item.id);
         const double fps = engine.getFps(item.id);
         const bool audio = engine.hasAudioStream(item.id);
@@ -140,6 +163,117 @@ bool MainWindow::refreshMediaMetadata() {
         }
     }
     return changed;
+}
+
+void MainWindow::cancelDatamoshProxy() {
+    if (!proxyJob) return;
+    auto job = std::move(proxyJob);
+    job->cancelled.store(true);
+    if (job->progress) {
+        job->progress->hide();
+        job->progress->deleteLater();
+    }
+}
+
+void MainWindow::createDatamoshProxyAsync(const ProjectClip& clip) {
+    if (proxyJob || clip.filePath.empty()) return;
+    const auto& id = clip.mediaId.empty() ? clip.id : clip.mediaId;
+    if (pausedProxies.contains(id)) return;
+    auto job = std::make_shared<ProxyJob>();
+    job->mediaId = id;
+    job->source = QString::fromStdString(clip.filePath);
+    proxyJob = job;
+    auto* progress = new QProgressDialog("Preparing video for Datamosh…", "Cancel", 0, 100, this);
+    progress->setObjectName("datamoshProgress");
+    progress->setWindowTitle("Preparing Datamosh");
+    progress->setMinimumDuration(350);
+    progress->setAutoClose(false);
+    progress->setAutoReset(false);
+    progress->setValue(0);
+    job->progress = progress;
+    connect(progress, &QProgressDialog::canceled, this, [this, job] {
+        if (proxyJob != job) return;
+        pausedProxies.insert(job->mediaId);
+        cancelDatamoshProxy();
+        statusBar()->showMessage("Datamosh canceled. The original video is unchanged. Apply the effect again to retry.", 7000);
+    });
+
+    const QPointer<MainWindow> window(this);
+    codecTransitionPool.start([window, job] {
+        if (job->cancelled.load()) return;
+        const auto report = [job](double value) {
+            const int percent = std::clamp(qRound(value * 100), 0, 100);
+            QMetaObject::invokeMethod(qApp, [job, percent] {
+                if (!job->cancelled.load() && job->progress) job->progress->setValue(percent);
+            }, Qt::QueuedConnection);
+        };
+        QString path;
+        VideoEngine::PreparedVideo video;
+        try {
+            job->cacheKey = MediaImporter::datamoshProxyPathForSource(job->source);
+            path = MediaImporter::transcodeToDatamoshProxy(job->source, report, &job->cancelled);
+            if (!job->cancelled.load() && !path.isEmpty()) {
+                video = VideoEngine::prepareVideo(job->source.toStdString(), path.toStdString());
+            }
+        } catch (const std::exception& error) {
+            qWarning() << "Datamosh preparation failed:" << error.what();
+        }
+        if (job->cancelled.load()) return;
+        QMetaObject::invokeMethod(qApp, [window, job, path, video = std::move(video)]() mutable {
+            if (window && window->proxyJob == job && !job->cancelled.load()) {
+                window->finishDatamoshProxy(job, path, std::move(video));
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::finishDatamoshProxy(const std::shared_ptr<ProxyJob>& job, const QString& path,
+                                     VideoEngine::PreparedVideo video) {
+    proxyJob.reset();
+    if (job->progress) {
+        job->progress->hide();
+        job->progress->deleteLater();
+    }
+    const auto source = job->source.toStdString();
+    const auto matches = [&](const ProjectClip& clip) {
+        return (clip.mediaId.empty() ? clip.id : clip.mediaId) == job->mediaId && clip.filePath == source;
+    };
+    const auto needsProxy = [](const AppliedEffect& effect) {
+        return effect.enabled && (effect.pluginId == "datamosh" || effect.pluginId == "datamosh_bloom");
+    };
+    auto& project = Project::instance();
+    bool inUse = false;
+    for (const auto& track : project.getTracks()) {
+        const bool layer = std::any_of(track.layerEffects.begin(), track.layerEffects.end(), needsProxy);
+        for (const auto& clip : track.clips) {
+            if (matches(clip) && (layer || std::any_of(clip.effects.begin(), clip.effects.end(), needsProxy))) {
+                inUse = true;
+                break;
+            }
+        }
+        if (inUse) break;
+    }
+    if (!inUse) {
+        if (!isPlaying) onTimelineScrubbed(currentPlayhead);
+        return;
+    }
+    if (!video.main || !video.packets || job->cacheKey != MediaImporter::datamoshProxyPathForSource(job->source)) {
+        pausedProxies.insert(job->mediaId);
+        statusBar()->showMessage("Datamosh unavailable. Check the source and disk space, then apply the effect again.", 8000);
+        return;
+    }
+    clearStackPreviews();
+    VideoEngine::instance().installVideo(job->mediaId, std::move(video));
+    const auto proxy = path.toStdString();
+    for (auto& track : project.getTracks()) {
+        for (auto& clip : track.clips) {
+            if (matches(clip)) clip.datamoshProxyPath = proxy;
+        }
+    }
+    auto* media = project.findMedia(job->mediaId);
+    if (media && media->filePath == source) media->datamoshProxyPath = proxy;
+    statusBar()->showMessage("Datamosh ready.", 3000);
+    onTimelineScrubbed(currentPlayhead);
 }
 
 void MainWindow::refreshProjectPanel() {
@@ -157,7 +291,9 @@ void MainWindow::refreshProjectPanel() {
         entry.name = QString::fromStdString(item.name);
         entry.filePath = QString::fromStdString(item.filePath);
         entry.used = used.count(item.id) > 0;
+        entry.offline = offlineMedia.contains(item.filePath);
         QStringList details;
+        if (entry.offline) details << "Offline";
         const double fps = item.fps > 0.0 ? item.fps : 30.0;
         if (item.duration > 0.0) details << Timecode::format(item.duration, fps, timecodeFormat);
         if (item.width > 0) details << QString("%1x%2").arg(item.width).arg(item.height);
@@ -167,25 +303,10 @@ void MainWindow::refreshProjectPanel() {
         entry.details = details.join(QStringLiteral(" · "));
         entry.thumbnailTime = item.duration > 0.0 ? std::min(item.duration * 0.25, 2.0) : 0.0;
         entry.tooltip = QString("%1\n%2\n%3").arg(entry.name, QDir::toNativeSeparators(entry.filePath), entry.details);
+        if (entry.offline) entry.tooltip += "\nRestore the original file, then double-click to retry.";
         entries.push_back(std::move(entry));
     }
     mediaPool->setEntries(entries);
-}
-
-void MainWindow::registerImportedMedia(const std::string& id, const QString& originalPath, const QString& filePath) {
-    MediaItem* item = Project::instance().findMedia(id);
-    if (!item) {
-        MediaItem added;
-        added.id = id;
-        added.name = QFileInfo(originalPath).completeBaseName().toStdString();
-        if (added.name.empty()) added.name = id;
-        Project::instance().media().push_back(std::move(added));
-        item = &Project::instance().media().back();
-    }
-    item->filePath = filePath.toStdString();
-    refreshMediaMetadata();
-    refreshProjectPanel();
-    if (mediaPool) mediaPool->selectMedia(QString::fromStdString(id));
 }
 
 void MainWindow::removeUnusedMedia() {
@@ -206,18 +327,34 @@ void MainWindow::removeUnusedMedia() {
 }
 
 bool MainWindow::ensureMediaLoaded(const std::string& id) {
+    const MediaItem* item = Project::instance().findMedia(id);
+    if (!item || item->filePath.empty()) return false;
+    const QFileInfo source(QString::fromStdString(item->filePath));
+    auto& engine = VideoEngine::instance();
     int width = 0;
     int height = 0;
-    if (VideoEngine::instance().getVideoSize(id, width, height)) return true;
-    const MediaItem* item = Project::instance().findMedia(id);
-    if (!item || item->filePath.empty() || !QFileInfo::exists(QString::fromStdString(item->filePath))) return false;
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    const bool loaded = VideoEngine::instance().loadVideo(id, item->filePath, item->datamoshProxyPath);
-    QApplication::restoreOverrideCursor();
-    return loaded;
+    bool available = false;
+    if (source.isFile() && source.isReadable()) {
+        if (!offlineMedia.contains(item->filePath) && engine.getVideoSize(id, width, height)) return true;
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const auto resetCursor = qScopeGuard([] { QApplication::restoreOverrideCursor(); });
+        try {
+            available = engine.loadVideo(id, item->filePath, item->datamoshProxyPath) &&
+                        engine.getVideoSize(id, width, height);
+        } catch (const std::exception& error) {
+            qWarning() << "Could not load source" << source.filePath() << error.what();
+        }
+    }
+    const bool changed = available ? offlineMedia.erase(item->filePath) != 0 : offlineMedia.insert(item->filePath).second;
+    if (changed) {
+        clearStackPreviews();
+        ThumbnailCache::instance().invalidate(source.filePath());
+        WaveformCache::instance().invalidate(item->filePath);
+        AudioEngine::instance().invalidateSources();
+        refreshProjectPanel();
+    }
+    return available;
 }
-
-// ------------------------------------------------------------ Source Monitor
 
 void MainWindow::createSourceMonitorPanel(QDockWidget* tabWith) {
     auto* dock = new QDockWidget("Source Monitor", this);
@@ -225,9 +362,6 @@ void MainWindow::createSourceMonitorPanel(QDockWidget* tabWith) {
     dock->setAllowedAreas(Qt::AllDockWidgetAreas);
     panelDocks.append(dock);
     sourceMonitor = new SourceMonitor(dock);
-    sourceMonitor->setFrameProvider([this](const std::string& mediaId, double time, QSize maxSize) {
-        return sourceFrame(mediaId, time, maxSize);
-    });
     sourceMonitor->setTimecodeStyle(timecodeFormat);
     // Source playback borrows the audio engine: the media alone, from the
     // monitor's playhead; the sequence's soundtrack comes back afterwards.
@@ -257,7 +391,7 @@ void MainWindow::createSourceMonitorPanel(QDockWidget* tabWith) {
             audio.setPlayheadTime(currentPlayhead);
         },
         [] { return AudioEngine::instance().getPlayheadTime(); });
-    dock->setWidget(sourceMonitor);
+    dock->setWidget(DialogLayout::scrollPage(sourceMonitor, "sourceMonitorScroll"));
     addDockWidget(Qt::RightDockWidgetArea, dock);
     if (tabWith) {
         tabifyDockWidget(tabWith, dock);
@@ -265,7 +399,7 @@ void MainWindow::createSourceMonitorPanel(QDockWidget* tabWith) {
     }
     sourceMonitorDock = dock;
     connect(sourceMonitor, &SourceMonitor::marksChanged, this, [this](double in, double out) {
-        // Saved with the media item (not an undo step, as in Premiere's bin).
+        // Saved with the media item, outside the undo history.
         if (MediaItem* item = Project::instance().findMedia(sourceMonitor->mediaId())) {
             item->markIn = in;
             item->markOut = out;
@@ -276,27 +410,20 @@ void MainWindow::createSourceMonitorPanel(QDockWidget* tabWith) {
     connect(sourceMonitor, &SourceMonitor::overwriteRequested, this, [this] { sourceEdit(false); });
 }
 
-QImage MainWindow::sourceFrame(const std::string& mediaId, double time, QSize maxSize) {
-    DecodedVideoFrame frame;
-    if (!VideoEngine::instance().getFrame(mediaId, std::max(0.0, time), frame)) return {};
-    return pictureOf(frame, maxSize);
-}
-
 void MainWindow::openInSourceMonitor(const QString& mediaId) {
     if (!sourceMonitor) return;
     const std::string id = mediaId.toStdString();
     const MediaItem* item = Project::instance().findMedia(id);
     if (!item) return;
     if (!ensureMediaLoaded(id)) {
-        statusBar()->showMessage(QString("Can't open '%1': the file is missing or unreadable (%2).")
-                                     .arg(QString::fromStdString(item->name), QDir::toNativeSeparators(QString::fromStdString(item->filePath))),
-                                 6000);
+        qWarning() << "[Source] Missing or unreadable:" << QString::fromStdString(item->filePath);
+        statusBar()->showMessage("Can't open this source. Restore the file shown in its tooltip and double-click to retry.", 7000);
         return;
     }
     if (refreshMediaMetadata()) refreshProjectPanel();
     item = Project::instance().findMedia(id);
     sourceMonitor->setMedia(id, QString::fromStdString(item->name), item->duration, item->fps, item->markIn, item->markOut,
-                            item->hasAudio);
+                            item->hasAudio, sourceReader(item->filePath));
     if (sourceMonitorDock) {
         sourceMonitorDock->show();
         sourceMonitorDock->raise();
@@ -305,8 +432,6 @@ void MainWindow::openInSourceMonitor(const QString& mediaId) {
     statusBar()->showMessage(QString("%1 in the Source Monitor: mark In (I) and Out (O), then Insert (,) or Overwrite (.).")
                                  .arg(QString::fromStdString(item->name)), 4000);
 }
-
-// ------------------------------------------------------------ source edits
 
 void MainWindow::sourceEdit(bool insert) {
     if (!sourceMonitor || !sourceMonitor->hasMedia()) {
@@ -317,6 +442,46 @@ void MainWindow::sourceEdit(bool insert) {
     const int track = trackControl ? trackControl->getSelectedTrack() : -1;
     placeMedia(sourceMonitor->mediaId(), sourceMonitor->rangeStart(), sourceMonitor->rangeEnd(), track, currentPlayhead,
                insert, true);
+}
+
+void MainWindow::replaceFromSource() {
+    if (!sourceMonitor || !sourceMonitor->hasMedia()) {
+        statusBar()->showMessage("Double-click replacement footage in Project, then mark the source In and Out.", 4500);
+        return;
+    }
+    if (detectionScanInProgress) {
+        statusBar()->showMessage("Finish or cancel the active scan before replacing footage.", 4000);
+        return;
+    }
+    const auto id = sourceMonitor->mediaId();
+    const auto* media = Project::instance().findMedia(id);
+    if (!media || !ensureMediaLoaded(id)) {
+        statusBar()->showMessage("The replacement footage is offline.", 4000);
+        return;
+    }
+    const auto selection = currentSelection();
+    auto edited = Project::instance().getTracks();
+    const auto result = TimelineEdit::replaceSource(edited, selection, *media, sourceMonitor->rangeStart(), sourceMonitor->rangeEnd());
+    if (!result.ok) {
+        statusBar()->showMessage(QString::fromStdString(result.error), 4500);
+        return;
+    }
+    const auto primary = timelinePanel->primaryClip();
+    const auto targets = TimelineEdit::expandLinked(edited, selection);
+    const auto name = QString::fromStdString(media->name);
+    AppState::instance().pushUndoState("Replace from Source Monitor");
+    Project::instance().getTracks() = std::move(edited);
+    if (targets.contains(latestDetectionFrameClipId.toStdString()) || targets.contains(detectionSourceClipId.toStdString())) {
+        latestDetectionFrame.reset();
+        latestDetectionFrameClipId.clear();
+        latestDetectionFrameSourceTime = -1.0;
+        clearDetections();
+    }
+    refreshAutoSequenceSize();
+    afterTimelineEdit();
+    refreshProjectPanel();
+    applySelection(selection, primary);
+    statusBar()->showMessage(QString("Replaced %1 clip(s) with %2. Timing unchanged.").arg(targets.size()).arg(name), 4000);
 }
 
 bool MainWindow::placeMedia(const std::string& mediaId, double in, double out, int targetTrack, double time, bool insert,
@@ -344,35 +509,40 @@ bool MainWindow::placeMedia(const std::string& mediaId, double in, double out, i
         return index >= 0 && index < static_cast<int>(edited.size()) && edited[static_cast<size_t>(index)].type == type &&
                !edited[static_cast<size_t>(index)].locked;
     };
-    // Video: the target track when it is an unlocked video track, else the
-    // first unlocked one. Audio: the target when it is an unlocked audio
-    // track, else the first unlocked one. New tracks when there are none.
+    // Prefer the target, then an unlocked track of the same type, then a new track.
     int videoTrack = -1;
     int audioTrack = -1;
-    if (item->hasVideo) {
+    const bool targeted = movePlayhead && TimelineEdit::hasTargets(edited);
+    const bool newLanes = !targeted && targetTrack >= static_cast<int>(edited.size());
+    if (targeted) {
+        if (item->hasVideo) videoTrack = TimelineEdit::firstTarget(edited, TimelineTrackType::Video);
+        if (item->hasAudio) audioTrack = TimelineEdit::firstTarget(edited, TimelineTrackType::Audio);
+        if (videoTrack < 0 && audioTrack < 0) {
+            statusBar()->showMessage("No targeted track matches this source. Click a V or A label first.", 4000);
+            return false;
+        }
+        if ((videoTrack >= 0 && edited[videoTrack].locked) || (audioTrack >= 0 && edited[audioTrack].locked)) {
+            statusBar()->showMessage("A destination is locked. Unlock it or change the targeted tracks.", 4000);
+            return false;
+        }
+    }
+    if (!targeted && item->hasVideo && !newLanes) {
         if (usable(targetTrack, TimelineTrackType::Video)) videoTrack = targetTrack;
         for (int t = 0; videoTrack < 0 && t < static_cast<int>(edited.size()); ++t) {
             if (usable(t, TimelineTrackType::Video)) videoTrack = t;
         }
     }
-    if (item->hasAudio) {
+    if (!targeted && item->hasAudio && !newLanes) {
         if (usable(targetTrack, TimelineTrackType::Audio)) audioTrack = targetTrack;
         for (int t = 0; audioTrack < 0 && t < static_cast<int>(edited.size()); ++t) {
             if (usable(t, TimelineTrackType::Audio)) audioTrack = t;
         }
     }
-    const auto newTrack = [&](TimelineTrackType type) {
-        TimelineTrack added;
-        int id = 1;
-        for (const auto& t : edited) id = std::max(id, t.id + 1);
-        added.id = id;
-        added.type = type;
-        added.name = (type == TimelineTrackType::Audio ? "Audio " : "Video ") + std::to_string(id);
-        edited.push_back(std::move(added));
-        return static_cast<int>(edited.size()) - 1;
-    };
-    if (item->hasVideo && videoTrack < 0) videoTrack = newTrack(TimelineTrackType::Video);
-    if (item->hasAudio && audioTrack < 0) audioTrack = newTrack(TimelineTrackType::Audio);
+    if (!targeted && item->hasVideo && videoTrack < 0) {
+        videoTrack = TrackLayout::add(edited, TimelineTrackType::Video);
+        if (audioTrack >= videoTrack) ++audioTrack;
+    }
+    if (!targeted && item->hasAudio && audioTrack < 0) audioTrack = TrackLayout::add(edited, TimelineTrackType::Audio);
 
     ProjectClip base;
     base.mediaId = item->id;
@@ -412,7 +582,7 @@ bool MainWindow::placeMedia(const std::string& mediaId, double in, double out, i
     afterTimelineEdit();
     refreshProjectPanel();
     applySelection(ids, placed.front().clip.id);
-    // Premiere moves the playhead to the end of the new clip, ready for the next edit.
+    if (newLanes && timelinePanel) timelinePanel->revealTrack(placed.front().track);
     onTimelineScrubbed(movePlayhead ? time + (out - in) : currentPlayhead);
     statusBar()->showMessage(QString("%1: %2 (%3) at %4.")
                                  .arg(stepName, QString::fromStdString(item->name),
@@ -421,22 +591,22 @@ bool MainWindow::placeMedia(const std::string& mediaId, double in, double out, i
     return true;
 }
 
-// ------------------------------------------------------------ match frame
-
 void MainWindow::matchFrame() {
     if (!sourceMonitor) return;
     auto& tracks = Project::instance().getTracks();
     const auto spans = [&](const ProjectClip& c) {
         return c.enabled && currentPlayhead >= c.timelineStart - 1e-9 && currentPlayhead < c.timelineStart + c.sourceDuration - 1e-9;
     };
-    // The selected clip when it is under the playhead, else the top video
-    // clip there (then audio), as Premiere's targeted tracks do.
+    const bool targeted = TimelineEdit::hasTargets(tracks);
     const ProjectClip* clip = nullptr;
-    if (const ProjectClip* selected = currentClip(); selected && spans(*selected) && selected->generator.empty()) clip = selected;
+    if (!targeted) {
+        const ProjectClip* selected = currentClip();
+        if (selected && spans(*selected) && selected->generator.empty()) clip = selected;
+    }
     for (int pass = 0; pass < 2 && !clip; ++pass) {
         const TimelineTrackType type = pass == 0 ? TimelineTrackType::Video : TimelineTrackType::Audio;
         for (auto it = tracks.rbegin(); it != tracks.rend() && !clip; ++it) {
-            if (it->type != type || it->hidden) continue;
+            if (it->type != type || it->hidden || (targeted && !it->targeted)) continue;
             for (const auto& c : it->clips) {
                 if (spans(c) && c.generator.empty() && !c.filePath.empty()) {
                     clip = &c;
@@ -454,7 +624,7 @@ void MainWindow::matchFrame() {
         Project::instance().addMissingMediaFromClips();
         refreshProjectPanel();
     }
-    const double frame = std::max(0.0, clip->sourceAtTimeline(currentPlayhead));
+    const double frame = pictureSourceTime(*clip, currentPlayhead);
     const double a = clip->sourceAtTimeline(clip->timelineStart);
     const double b = clip->sourceAtTimeline(clip->timelineStart + clip->sourceDuration);
     const double in = std::max(0.0, std::min(a, b));
@@ -469,8 +639,6 @@ void MainWindow::matchFrame() {
                                  .arg(QString::fromStdString(clip->name),
                                       Timecode::format(frame, sourceMonitor->fps(), timecodeFormat)), 3000);
 }
-
-// ------------------------------------------------------------ video options
 
 void MainWindow::scaleSelectionToFrame(bool fill) {
     auto& tracks = Project::instance().getTracks();
@@ -512,8 +680,6 @@ void MainWindow::scaleSelectionToFrame(bool fill) {
     statusBar()->showMessage(QString(fill ? "Filled the frame (%1 clip%2)." : "Fitted to the frame (%1 clip%2).")
                                  .arg(targets.size()).arg(targets.size() == 1 ? "" : "s"), 3000);
 }
-
-// ------------------------------------------------------------ scene edit detection
 
 void MainWindow::sceneEditDetection() {
     const ProjectClip* clip = currentClip();
@@ -639,8 +805,6 @@ bool MainWindow::runSceneDetection(const std::string& clipId, bool applyCuts, bo
     return true;
 }
 
-// ------------------------------------------------------------ warp stabilizer
-
 void MainWindow::stabilizeClip() {
     const ProjectClip* clip = currentClip();
     const TimelineTrack* track = nullptr;
@@ -764,9 +928,7 @@ bool MainWindow::runStabilizer(const std::string& clipId, const Stabilizer::Opti
     transform.values[ClipTransform::Rotation] = 0.0;
     transform.values[ClipTransform::Scale] = 100.0 * result.autoScale;
     transform.values[ClipTransform::ScaleWidth] = 100.0 * result.autoScale;
-    // One held keyframe per frame: each frame keeps its own correction for
-    // its whole duration. Keys sit 0.2 ms before the frame, as the decoder
-    // already shows the frame from then (its frame-boundary tolerance).
+    // Match the decoder's frame-boundary tolerance so corrections start with their frames.
     const double lead = 0.0002;
     const auto key = [&](ClipTransform::Property p, double content, double value) {
         transform.curves[p].insertKeyframe(std::max(0.0, content - lead), value, InterpolationMode::Step);
@@ -791,10 +953,7 @@ bool MainWindow::runStabilizer(const std::string& clipId, const Stabilizer::Opti
     return true;
 }
 
-// ------------------------------------------------------------ captions
-
 QJsonObject MainWindow::captionStyle(const QString& text) const {
-    // Premiere's default caption look: white text on a dark box, low in the frame.
     QJsonObject settings = Generators::defaultSettings(Generators::kText);
     settings["text"] = text;
     settings["size"] = 54;
@@ -825,12 +984,8 @@ bool MainWindow::importCaptionsFile(const QString& path, QString* message) {
     }
     AppState::instance().pushUndoState("Import Captions");
     auto& tracks = Project::instance().getTracks();
-    TimelineTrack captions;
-    int id = 1;
-    for (const auto& t : tracks) id = std::max(id, t.id + 1);
-    captions.id = id;
-    captions.type = TimelineTrackType::Video;
-    captions.name = "Captions";
+    const int row = TrackLayout::add(tracks, TimelineTrackType::Video, "Captions");
+    auto& captions = tracks[row];
     for (size_t i = 0; i < cues.size(); ++i) {
         const Captions::Cue& cue = cues[i];
         // Overlapping cues: the earlier one ends where the next begins.
@@ -849,7 +1004,6 @@ bool MainWindow::importCaptionsFile(const QString& path, QString* message) {
         captions.clips.push_back(std::move(clip));
     }
     const size_t placed = captions.clips.size();
-    tracks.push_back(std::move(captions));
     afterTimelineEdit();
     say(QString("Imported %1 caption%2 from %3 onto a new Captions track.%4")
             .arg(placed).arg(placed == 1 ? "" : "s").arg(QFileInfo(path).fileName(), warning.isEmpty() ? QString() : " " + warning));
@@ -916,8 +1070,6 @@ void MainWindow::exportCaptions() {
     statusBar()->showMessage(message, 6000);
 }
 
-// ------------------------------------------------------------ LUTs
-
 bool MainWindow::setEffectLut(const std::string& instanceId, const QString& path, QString* message) {
     const auto say = [message](const QString& text) {
         if (message) *message = text;
@@ -938,7 +1090,6 @@ bool MainWindow::setEffectLut(const std::string& instanceId, const QString& path
     AppState::instance().pushUndoState("Choose LUT");
     it->resource = QFileInfo(path).absoluteFilePath().toStdString();
     refreshActiveEffectsList();
-    syncEffectStackToRenderer();
     onTimelineScrubbed(currentPlayhead);
     say(QString("LUT: %1 (%2x%2x%2).").arg(QFileInfo(path).fileName()).arg(cube.size));
     return true;
@@ -954,8 +1105,6 @@ void MainWindow::chooseLutFile(const std::string& instanceId) {
     setEffectLut(instanceId, path, &message);
     statusBar()->showMessage(message, 5000);
 }
-
-// ------------------------------------------------------------ Loudness
 
 bool MainWindow::measureSequenceLoudness(QString* message) {
     const auto say = [message](const QString& text) {
@@ -1016,8 +1165,6 @@ bool MainWindow::measureSequenceLoudness(QString* message) {
     return true;
 }
 
-// ------------------------------------------------------------ EDL
-
 bool MainWindow::exportEdlFile(const QString& path, QString* message) {
     const auto say = [message](const QString& text) {
         if (message) *message = text;
@@ -1055,8 +1202,6 @@ void MainWindow::exportEdl() {
     exportEdlFile(path, &message);
     statusBar()->showMessage(message, 8000);
 }
-
-// ------------------------------------------------------------ Auto ducking
 
 bool MainWindow::runAutoDuck(const std::vector<std::string>& musicClipIds, const std::vector<int>& dialogueTracks,
                              const AutoDuck::Options& options, QString* message) {
@@ -1260,102 +1405,7 @@ void MainWindow::autoDuckDialog() {
     statusBar()->showMessage(text, 6000);
 }
 
-// ------------------------------------------------------------ Audio channels & clip pan
-
-namespace {
-// The clips that carry sound in a selection: those on audio tracks (or the
-// video clips of a project without audio tracks).
-std::vector<std::string> audibleClipsIn(const std::vector<TimelineTrack>& tracks, const std::set<std::string>& selection) {
-    const bool dedicatedAudio = std::any_of(tracks.begin(), tracks.end(),
-        [](const TimelineTrack& track) { return track.type == TimelineTrackType::Audio; });
-    std::vector<std::string> ids;
-    for (const auto& track : tracks) {
-        if (dedicatedAudio && track.type != TimelineTrackType::Audio) continue;
-        for (const auto& clip : track.clips) {
-            if (selection.count(clip.id) && clip.generator.empty()) ids.push_back(clip.id);
-        }
-    }
-    return ids;
-}
-} // namespace
-
-bool MainWindow::setClipAudioChannels(const std::set<std::string>& clipIds, AudioChannelMode mode, double pan, QString* message) {
-    const auto say = [message](const QString& text) {
-        if (message) *message = text;
-    };
-    auto& tracks = Project::instance().getTracks();
-    const std::vector<std::string> targets = audibleClipsIn(tracks, clipIds);
-    if (targets.empty()) {
-        say("Select audio clips to change their channels or pan.");
-        return false;
-    }
-    if (TimelineEdit::anyOnLockedTrack(tracks, {targets.begin(), targets.end()})) {
-        say("A selected clip is on a locked track. Unlock the track to edit it.");
-        return false;
-    }
-    pan = std::isfinite(pan) ? std::clamp(pan, -1.0, 1.0) : 0.0;
-    AppState::instance().pushUndoState("Audio channels");
-    for (const std::string& id : targets) {
-        const auto at = TimelineEdit::findClip(tracks, id);
-        if (!at) continue;
-        ProjectClip& clip = tracks[static_cast<size_t>(at.track)].clips[static_cast<size_t>(at.clip)];
-        clip.audioChannels = mode;
-        clip.pan = pan;
-    }
-    afterTimelineEdit();
-    const QString modeText = mode == AudioChannelMode::LeftToBoth ? "left channel on both sides"
-                           : mode == AudioChannelMode::RightToBoth ? "right channel on both sides"
-                           : mode == AudioChannelMode::Swap ? "channels swapped"
-                           : mode == AudioChannelMode::Mono ? "mono" : "stereo as recorded";
-    const QString panText = std::abs(pan) < 1e-9 ? QString("centre")
-                          : QString("%1%2").arg(pan < 0.0 ? "L" : "R").arg(std::lround(std::abs(pan) * 100.0));
-    say(QString("%1 clip%2: %3, pan %4.").arg(targets.size()).arg(targets.size() == 1 ? "" : "s").arg(modeText, panText));
-    return true;
-}
-
-void MainWindow::audioChannelsDialog() {
-    const auto& tracks = Project::instance().getTracks();
-    const std::set<std::string> selection = currentSelection();
-    const std::vector<std::string> targets = audibleClipsIn(tracks, selection);
-    if (targets.empty()) {
-        statusBar()->showMessage("Select audio clips to change their channels or pan.", 3000);
-        return;
-    }
-    const ProjectClip* first = TimelineEdit::clipById(tracks, targets.front());
-    QDialog dialog(this);
-    dialog.setObjectName("audioChannelsDialog");
-    dialog.setWindowTitle(targets.size() == 1 ? QString("Audio Channels & Pan") : QString("Audio Channels & Pan (%1 clips)").arg(targets.size()));
-    auto* form = new QFormLayout(&dialog);
-    auto* mode = new QComboBox(&dialog);
-    mode->setObjectName("audioChannelsMode");
-    mode->addItem("Stereo (as recorded)", static_cast<int>(AudioChannelMode::Stereo));
-    mode->addItem("Fill Right with Left (left channel on both)", static_cast<int>(AudioChannelMode::LeftToBoth));
-    mode->addItem("Fill Left with Right (right channel on both)", static_cast<int>(AudioChannelMode::RightToBoth));
-    mode->addItem("Swap Channels", static_cast<int>(AudioChannelMode::Swap));
-    mode->addItem("Mono (sum of both)", static_cast<int>(AudioChannelMode::Mono));
-    mode->setToolTip("For a microphone recorded on one channel (e.g. a lavalier on the left), put it on both sides.");
-    mode->setCurrentIndex(std::max(0, mode->findData(static_cast<int>(first ? first->audioChannels : AudioChannelMode::Stereo))));
-    form->addRow("Channels", mode);
-    auto* pan = new QDoubleSpinBox(&dialog);
-    pan->setObjectName("audioChannelsPan");
-    pan->setRange(-100.0, 100.0);
-    pan->setDecimals(0);
-    pan->setSingleStep(5.0);
-    pan->setSuffix(" (L-100 .. R100)");
-    pan->setValue(first ? first->pan * 100.0 : 0.0);
-    pan->setToolTip("The clip's own balance, applied before the track's pan.");
-    form->addRow("Pan", pan);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    form->addRow(buttons);
-    if (dialog.exec() != QDialog::Accepted) return;
-    QString message;
-    setClipAudioChannels(selection, static_cast<AudioChannelMode>(mode->currentData().toInt()), pan->value() / 100.0, &message);
-    statusBar()->showMessage(message, 4000);
-}
-
-// ------------------------------------------------------------ Markers (CSV)
+// Markers (CSV)
 
 bool MainWindow::exportMarkersFile(const QString& path, QString* message) {
     const auto say = [message](const QString& text) {
@@ -1403,14 +1453,12 @@ void MainWindow::exportMarkers() {
     statusBar()->showMessage(message, 5000);
 }
 
-// ------------------------------------------------------------ Remove silence
-
 bool MainWindow::removeSilence(const std::set<std::string>& clipIds, const Silence::Options& options, QString* message) {
     const auto say = [message](const QString& text) {
         if (message) *message = text;
     };
     auto& tracks = Project::instance().getTracks();
-    const std::vector<std::string> targets = audibleClipsIn(tracks, clipIds);
+    const std::vector<std::string> targets = TimelineEdit::audibleClipsIn(tracks, clipIds);
     if (targets.empty()) {
         say("Select the audio clips to remove silence from.");
         return false;
@@ -1496,7 +1544,7 @@ bool MainWindow::removeSilence(const std::set<std::string>& clipIds, const Silen
 
 void MainWindow::removeSilenceDialog() {
     const std::set<std::string> selection = currentSelection();
-    if (audibleClipsIn(Project::instance().getTracks(), selection).empty()) {
+    if (TimelineEdit::audibleClipsIn(Project::instance().getTracks(), selection).empty()) {
         statusBar()->showMessage("Select the audio clips to remove silence from.", 3000);
         return;
     }

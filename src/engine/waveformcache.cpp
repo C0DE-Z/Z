@@ -20,8 +20,6 @@ int16_t quantize(float value) {
 }
 } // namespace
 
-// ------------------------------------------------------------ WaveformPeaks
-
 WaveformPeaks::WaveformPeaks(int rate, int channels, int64_t capacityFrames)
     : rate_(std::max(1, rate)), channels_(channels == 1 ? 1 : 2) {
     int64_t buckets = std::max<int64_t>(1, (capacityFrames + kBaseBucket - 1) / kBaseBucket);
@@ -167,8 +165,6 @@ bool WaveformPeaks::range(double from, double to, int channel, float& low, float
     return true;
 }
 
-// ------------------------------------------------------------ WaveformCache
-
 WaveformCache& WaveformCache::instance() {
     static WaveformCache cache;
     return cache;
@@ -199,13 +195,13 @@ void WaveformCache::shutdown() {
     idle_.notify_all();
 }
 
-std::shared_ptr<const WaveformPeaks> WaveformCache::peaks(const std::string& path) {
+std::shared_ptr<const WaveformPeaks> WaveformCache::peaks(const std::string& path, bool queueMissing) {
     if (path.empty()) return nullptr;
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = entries_.find(path);
-    if (found != entries_.end()) return found->second.peaks;
-    if (stopping_) return nullptr;
-    entries_[path] = Entry{};
+    if (found != entries_.end()) return found->second->peaks;
+    if (!queueMissing || stopping_) return nullptr;
+    entries_[path] = std::make_shared<Entry>();
     queue_.push_back(path);
     wake_.notify_one();
     return nullptr;
@@ -215,7 +211,21 @@ double WaveformCache::progress(const std::string& path) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = entries_.find(path);
     if (found == entries_.end()) return 0.0;
-    return found->second.failed ? -1.0 : found->second.progress;
+    return found->second->failed ? -1.0 : found->second->progress;
+}
+
+void WaveformCache::invalidate(const std::string& path) {
+    std::lock_guard lock(mutex_);
+    if (path.empty()) {
+        for (auto& [_, entry] : entries_) entry->cancelled = true;
+        entries_.clear();
+        queue_.clear();
+    } else if (auto it = entries_.find(path); it != entries_.end()) {
+        it->second->cancelled = true;
+        entries_.erase(it);
+        std::erase(queue_, path);
+    }
+    idle_.notify_all();
 }
 
 bool WaveformCache::waitIdle(int timeoutMs) {
@@ -228,15 +238,17 @@ bool WaveformCache::waitIdle(int timeoutMs) {
 void WaveformCache::workerLoop() {
     for (;;) {
         std::string path;
+        std::shared_ptr<Entry> entry;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
             if (stopping_) return;
             path = queue_.front();
             queue_.pop_front();
+            entry = entries_.at(path);
             ++busy_;
         }
-        decode(path);
+        decode(path, *entry);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             --busy_;
@@ -250,29 +262,27 @@ void WaveformCache::notify(const std::string& path) {
     QMetaObject::invokeMethod(this, [this, name] { emit updated(name); }, Qt::QueuedConnection);
 }
 
-void WaveformCache::decode(const std::string& path) {
-    const auto stopping = [this] {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return stopping_;
+void WaveformCache::decode(const std::string& path, Entry& entry) {
+    const auto stopping = [&] {
+        std::lock_guard lock(mutex_);
+        return stopping_ || entry.cancelled;
     };
-    AudioSourceReader probe;
-    if (!probe.open(path, 48000)) {
+    const auto fail = [&] {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            Entry& entry = entries_[path];
+            std::lock_guard lock(mutex_);
+            if (stopping_ || entry.cancelled) return;
             entry.failed = true;
-            entry.queued = false;
         }
         notify(path);
-        return;
-    }
+    };
+    AudioSourceReader probe;
+    if (!probe.open(path, 48000)) return fail();
     // Decode at the file's own rate: the peaks are its samples, not a resampled copy.
     const int rate = std::clamp(probe.sourceSampleRate(), 8000, 384000);
     const int channels = probe.sourceChannels() == 1 ? 1 : 2;
     const double duration = probe.durationSeconds();
     const float monoScale = channels == 1 ? kMonoCompensation : 1.0f;
-    // Capacity from the container duration (+2% and a second of slack). When
-    // that proves too small (or is unknown) decoding restarts with more room.
+    // Retry with more capacity if the container underestimates duration.
     int64_t capacity = duration > 0.0 ? static_cast<int64_t>(duration * rate * 1.02) + rate : static_cast<int64_t>(rate) * 600;
     const auto started = std::chrono::steady_clock::now();
     for (int attempt = 0; attempt < 6; ++attempt) {
@@ -281,7 +291,8 @@ void WaveformCache::decode(const std::string& path) {
         auto peaks = std::make_shared<WaveformPeaks>(rate, channels, capacity);
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            entries_[path].peaks = peaks;
+            if (stopping_ || entry.cancelled) return;
+            entry.peaks = peaks;
         }
         std::vector<float> buffer(8192 * 2);
         auto lastNotify = std::chrono::steady_clock::now();
@@ -300,7 +311,7 @@ void WaveformCache::decode(const std::string& path) {
                 lastNotify = now;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    entries_[path].progress = duration > 0.0 ? std::min(0.99, peaks->readySeconds() / duration) : 0.5;
+                    entry.progress = duration > 0.0 ? std::min(0.99, peaks->readySeconds() / duration) : 0.5;
                 }
                 notify(path);
             }
@@ -312,9 +323,8 @@ void WaveformCache::decode(const std::string& path) {
         peaks->finish();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            Entry& entry = entries_[path];
+            if (stopping_ || entry.cancelled) return;
             entry.progress = 1.0;
-            entry.queued = false;
         }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         qInfo().noquote() << QString("[Waveform] %1: %2 s of audio (%3 Hz, %4) in %5 s")
@@ -324,11 +334,5 @@ void WaveformCache::decode(const std::string& path) {
         notify(path);
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        Entry& entry = entries_[path];
-        entry.failed = true;
-        entry.queued = false;
-    }
-    notify(path);
+    fail();
 }

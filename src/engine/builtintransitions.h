@@ -1,11 +1,6 @@
 #pragma once
 
-// Transitions implemented by manipulating compressed video rather than with a
-// fragment shader. They are listed with the shader transitions (PluginManager
-// adds them to its plugin list with codecTransition = true) and rendered by
-// media/datamoshtransition.cpp into a cached clip used by preview and export.
-//
-// Ids are stored in project files: never change an existing id.
+// Project files store these codec transition IDs.
 
 #include <string>
 #include <vector>
@@ -61,9 +56,7 @@ inline bool isCodecTransition(const std::string& id) {
     return find(id) != nullptr;
 }
 
-// Shader plugins that were replaced. "datamosh_transition" was a pixel
-// displacement shader labelled as datamosh; projects using it open with
-// Datamosh Melt (see Project::fromJson).
+// Legacy datamosh_transition projects load as Datamosh Melt.
 inline bool isRetiredPluginId(const std::string& id) {
     return id == "datamosh_transition";
 }

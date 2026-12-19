@@ -2,6 +2,7 @@
 #define GLWIDGET_H
 
 #include <QOpenGLWidget>
+#include <QByteArray>
 #include <QTimer>
 #include "engine/colourspace.h"
 #include <limits>
@@ -20,7 +21,7 @@
 #include <mutex>
 #include <vector>
 #include <cstdint>
-#include <deque>
+#include "utils/profiler.h"
 #include <unordered_map>
 #include <array>
 #include <memory>
@@ -46,8 +47,7 @@ enum class DetectionColorMode {
     Fixed
 };
 
-// Whole-clip detections are sampled sparsely. This controls how the preview
-// travels between those samples without changing the underlying tracks.
+// Interpolate sparse detections without changing stored tracks.
 enum class DetectionTrackMotion {
     Stepped,
     Smooth,
@@ -101,31 +101,48 @@ public:
                                 const std::string& transitionPluginId,
                                 const std::vector<std::pair<std::string, float>>& transitionParameters = {});
     void clearFrame();
+    // Previews store the composited picture only. Guides stay live, and
+    // export still evaluates the original layers through renderPipeline.
+    bool renderStackPreview(QSize size, QByteArray& rgba);
+    void showStackPreview(QByteArray rgba, QSize size, double sourcePts, double time);
+    bool showingStackPreview() const { return !m_stackPixels.isEmpty(); }
+    void invalidatePluginShaders();
 
     void setPlaybackTime(double time);
 
     // Effects from index layerEffectStart on belong to the layer (track);
     // they are limited by layer masks instead of clip masks.
-    void setActiveEffects(const std::vector<AppliedEffect>& effects, size_t layerEffectStart = SIZE_MAX);
-    // Effects baked into the decoded frame (datamosh, CPU bitwise), with
-    // their mask references; from index layerEffectStart on they belong to
-    // the layer. The first one limited by a mask gates the baked frame.
+    void setActiveEffects(const std::vector<AppliedEffect>& effects, size_t layerEffectStart = SIZE_MAX,
+                          const std::string& sourceId = {});
+    // The first applicable mask gates the baked frame. Layer effects start at layerEffectStart.
     void setDecoderEffects(const std::vector<AppliedEffect>& effects, size_t layerEffectStart = SIZE_MAX) {
         m_decoderEffects = effects;
         m_decoderLayerEffectStart = layerEffectStart;
     }
-    // Compositing (Premiere's Motion, Opacity and blend modes over several
-    // video tracks). Each layer renders through its own effects, masks and
-    // feedback history; it is then fitted into the frame keeping its aspect
-    // ratio, transformed, and blended over the layers below it.
+    // Each layer keeps independent feedback history before compositing.
     struct LayerComposite {
         ClipTransform::Sample transform;
+        bool premultiplied = false;
+        bool secondPremultiplied = false;
+        bool sourceMayHaveAlpha = true;
         // The footage's own size, for its aspect ratio (0: fill the frame).
         int sourceWidth = 0;
         int sourceHeight = 0;
+        QSizeF fittedSize(QSize canvas) const;
+        bool fillsCanvas(QSize canvas) const;
+    };
+    struct SubjectMask {
+        bool enabled = false, inverted = false;
+        int width = 0, height = 0;
+        float feather = 0, stroke = 0, padding = 0;
+        DetectionShape shape = DetectionShape::Segmentation;
+        std::vector<DetectionBox> boxes;
+        bool operator==(const SubjectMask&) const = default;
     };
     struct UnderlayLayer {
-        std::string key; // stable per layer (its track): keeps its textures and feedback
+        SubjectMask subjects;
+        std::string key;
+        std::string sourceId;
         LayerComposite composite;
         std::shared_ptr<const DecodedVideoFrame> frame;
         bool transition = false;
@@ -153,16 +170,15 @@ public:
     // Layers above the top one (adjustment layers), bottom first.
     void setOverlays(std::vector<UnderlayLayer> layers);
     size_t overlayCount() const { return m_overlays.size(); }
+    void setTimelineDragActive(bool active);
     void setTopComposite(const LayerComposite& composite);
     size_t underlayCount() const { return m_underlays.size(); }
     const LayerComposite& topComposite() const { return m_topComposite; }
 
     void setShowOverlay(bool show);
-    // Largest size the preview pipeline renders at (invalid: the widget's
-    // size). The Program monitor sets the source size when zoomed past 100%,
-    // so effects never run at more pixels than the footage has; the result
-    // is scaled up for display.
+    // An invalid resolution cap uses the widget size.
     void setPreviewRenderLimit(const QSize& limit);
+    void setPreviewDivisor(int divisor);
     QSize previewRenderSize() const;
     void setAsyncTextureUploads(bool enabled);
     bool asyncTextureUploads() const { return m_asyncTextureUploads; }
@@ -194,18 +210,9 @@ public:
     // Counts finished preview paints (new pictures for the scopes).
     quint64 presentedFrames() const { return m_presentedFrames; }
     bool renderExportFrame(int targetW, int targetH, std::vector<uint8_t>& outRgbaBuffer);
-    // Renders and converts to planar YUV 4:2:0 (I420, BT.601 limited range)
-    // on the GPU, flattened onto black, top-down rows. Size must be even.
-    // Returns false when the frame needs a CPU overlay (detections) or the
-    // conversion is unavailable; callers then use renderExportFrame.
+    // I420 requires even dimensions. On failure, fall back to renderExportFrame.
     bool renderExportFrameYuv420(int targetW, int targetH, std::vector<uint8_t>& outYuv);
-    // Pipelined variant for sequential export: renders this frame and starts
-    // its readback into a pixel-pack buffer, then returns the *previous*
-    // frame's pixels (hasOutput=false on the first call). The GPU copy of
-    // frame N overlaps the CPU work for frame N+1. Call
-    // finishExportYuv420Pipeline() after the last frame (or before switching
-    // to another readback path) to collect the pending frame, and
-    // resetExportYuv420Pipeline() to drop it (e.g. on cancel).
+    // Readback returns the previous frame. Drain before switching paths or finishing; reset on cancel.
     bool renderExportFrameYuv420Pipelined(int targetW, int targetH, std::vector<uint8_t>& outYuv, bool& hasOutput);
     bool finishExportYuv420Pipeline(std::vector<uint8_t>& outYuv, bool& hasOutput);
     void resetExportYuv420Pipeline();
@@ -213,18 +220,13 @@ public:
     // ends; the next export starts from cleared targets).
     void releaseExportTargets();
     bool exportNeedsCpuOverlay() const { return m_showDetections && !detections.empty(); }
-    // Shows "Loading frame…" (after a short delay, so quick decodes never
-    // flash it) while the frame for the current playhead is being decoded in
-    // the background and the preview still shows an earlier frame.
+    // Delay the loading indicator to avoid flashing on fast decodes.
     void setFrameLoading(bool loading);
     bool frameLoadingShown() const;
     // Matrix used by the YUV export conversions (default BT.601).
     void setExportYuvMatrix(YuvMatrix matrix) { m_exportYuvMatrix = matrix; }
     YuvMatrix exportYuvMatrix() const { return m_exportYuvMatrix; }
 
-    // Interactive mask editing. The widget keeps its own copy of the edited
-    // mask (refreshed by setClipMasks), so project reloads such as undo can
-    // never leave it pointing at freed memory.
     void setActiveEditMask(const ClipMask* mask);
     // Polygon: click corners. Bezier (Pen): click for corners, drag for smooth
     // points. freehand: drag a stroke. Rectangle/Ellipse: drag a box.
@@ -233,7 +235,11 @@ public:
     bool isDrawingMask() const { return m_maskDrawing; }
     const ClipMask* activeEditMask() const { return m_editMask ? &*m_editMask : nullptr; }
     int selectedMaskVertex() const { return m_selectedPointIndex; }
-    void setEditMaskClipTime(double localTime) { m_editMaskClipTime = localTime; update(); }
+    void setEditMaskClipTime(double localTime) {
+        if (localTime == m_editMaskClipTime) return;
+        m_editMaskClipTime = localTime;
+        if (m_editMask || m_maskDrawing) update();
+    }
 
 signals:
     // Whole-path edits: vertex/handle moves, insert, delete, corner/smooth.
@@ -253,17 +259,14 @@ signals:
 
 public:
 
-    // Diagnostics hook: called after every on-screen preview paint with the
-    // source timestamp of the frame on screen (NaN when none) and the timeline
-    // time the paint was rendered for. Used by the editor benchmarks to check
-    // frame identity and pacing; unset (no cost) in normal use.
+    // Report the displayed source timestamp (NaN if absent) and the requested timeline time.
     using PresentObserver = std::function<void(double sourceTimestamp, double timelineTime)>;
     void setPresentObserver(PresentObserver observer) { m_presentObserver = std::move(observer); }
     double displayedSourceTimestamp() const { return m_displayedSourceTimestamp; }
 
     double getCurrentFps() const { return currentFps; }
     double getLastRenderTimeMs() const { return m_lastRenderTimeMs; }
-    double getAvgRenderTimeMs() const { return m_avgRenderTimeMs; }
+    double getAvgRenderTimeMs() const { return m_renderTimeHistory.average(); }
     int getLastFrameWidth() const { return lastFrameWidth; }
     int getLastFrameHeight() const { return lastFrameHeight; }
 
@@ -296,19 +299,40 @@ private:
     };
     std::map<std::string, LutTexture> m_luts;
     const LutTexture* lutTexture(const std::string& path);
+    bool m_timelineDrag = false;
+    bool m_paintDeferred = false;
     QSize m_previewRenderLimit;
+    int m_previewDivisor = 1;
     PresentObserver m_presentObserver;
     YuvMatrix m_exportYuvMatrix = YuvMatrix::Bt601;
     void setYuvExportUniforms();
     double m_displayedSourceTimestamp = std::numeric_limits<double>::quiet_NaN();
     DecodedVideoFrame currentFrame;
     std::shared_ptr<const DecodedVideoFrame> sharedCurrentFrame;
+    struct SourceHistory {
+        struct Smear {
+            std::vector<uint8_t> prior;
+            std::vector<uint8_t> current;
+        };
+        std::map<std::string, Smear> smears;
+        std::shared_ptr<const DecodedVideoFrame> last;
+        std::shared_ptr<const DecodedVideoFrame> previous;
+        std::string sourceId;
+        double time = 0;
+    };
+    std::array<SourceHistory, 2> m_sourceHistory;
+    std::string m_sourceId;
+    bool m_uploadedLogic = false;
+    void prepareSourceEffects(const DecodedVideoFrame& frame, bool cpuLogic, bool usePreviousTexture);
+    void applyTemporalLogic(std::vector<uint8_t>& pixels, const DecodedVideoFrame& frame,
+                            const std::vector<uint8_t>& previous);
+    const std::vector<uint8_t>& selectionRaster(uint64_t signature, int width, int height,
+        const std::vector<MaskGenerator::Use>& uses, double time, double pixelScale);
     QElapsedTimer fpsTimer;
     int frameCount = 0;
     double currentFps = 0.0;
     double m_lastRenderTimeMs = 0.0;
-    double m_avgRenderTimeMs = 0.0;
-    std::deque<double> m_renderTimeHistory;
+    FrameTimeWindow<30> m_renderTimeHistory;
     bool showOverlay = true;
     QLabel* overlayLabel = nullptr;
     QLabel* loadingLabel = nullptr;
@@ -339,10 +363,8 @@ private:
     int lastMaskWidth = 0;
     int lastMaskHeight = 0;
     bool hasMaskTexture = false;
-    bool m_detectionMaskHasCoverage = false;
     bool m_maskEnabled = false;
     bool m_maskInverted = false;
-    bool maskDirty = false;
     std::vector<uint8_t> pendingMask;
     int pendingMaskW = 0;
     int pendingMaskH = 0;
@@ -366,11 +388,7 @@ private:
     QOpenGLFramebufferObject* fboFeedback = nullptr;
     QOpenGLFramebufferObject* fboMask = nullptr;
     QOpenGLFramebufferObject* exportFbo = nullptr;
-    // The preview (widget size) and an export (export size) each keep their
-    // own set of the targets above; the inactive set is parked here. Sharing
-    // one set made every preview repaint during an export reallocate - and
-    // clear - the targets, including the feedback history that feedback
-    // effects read, so exported frames depended on UI repaint timing.
+    // Keep feedback textures separate so preview repaints cannot change export history.
     struct PipelineTargets {
         QOpenGLFramebufferObject* ping = nullptr;
         QOpenGLFramebufferObject* pong = nullptr;
@@ -383,7 +401,14 @@ private:
     PipelineTargets parkedTargets;
     bool exportTargetsActive = false;
     void usePipelineTargets(bool forExport);
+    bool readCompositeRgba(int targetW, int targetH, void* pixels);
+    void paintStackPreview();
     GLuint renderedTexture = 0;
+    GLuint m_stackTexture = 0;
+    QSize m_stackSize;
+    QSize m_stackUploaded;
+    QByteArray m_stackPixels;
+    bool m_stackDirty = false;
 
     QOpenGLShaderProgram* passthroughShader = nullptr;
     QOpenGLShaderProgram* transparencyGridShader = nullptr;
@@ -406,15 +431,7 @@ private:
     struct UnderlaySlot {
         UnderlayLayer layer;
         bool hasNewFrame = true;
-        // Swapped with the widget's per-layer members while the slot renders.
-        std::shared_ptr<const DecodedVideoFrame> sharedFrame;
         DecodedVideoFrame plainFrame;
-        bool isTransitioning = false;
-        DecodedVideoFrame transitionFrame1;
-        DecodedVideoFrame transitionFrame2;
-        double transitionProgress = 0.0;
-        std::vector<std::pair<std::string, float>> transitionUniforms;
-        std::string transitionPlugin;
         GLuint videoTexture = 0;
         GLuint videoTexture2 = 0;
         GLuint baseTexture = 0;
@@ -422,16 +439,9 @@ private:
         int lastFrameWidth = 0;
         int lastFrameHeight = 0;
         bool lastFrameHasAlpha = false;
-        std::vector<AppliedEffect> decoderEffects;
-        size_t decoderLayerEffectStart = SIZE_MAX;
-        std::vector<AppliedEffect> effects;
-        size_t layerEffectStart = SIZE_MAX;
-        std::vector<ClipMask> clipMasks;
-        double clipMaskTime = 0.0;
-        std::vector<ClipMask> layerMasks;
-        double layerMaskTime = 0.0;
-        double effectTime = 0.0;
-        bool detectionMaskEnabled = false;
+        std::vector<uint8_t> subjectPixels;
+        std::array<SourceHistory, 2> sourceHistory;
+        bool uploadedLogic = false;
         QOpenGLFramebufferObject* feedback[2] = {nullptr, nullptr}; // preview, export
         QOpenGLFramebufferObject* currentFeedback = nullptr;
     };
@@ -456,7 +466,6 @@ private:
     void uploadMaskPixels(const std::vector<uint8_t>& pixels, int width, int height, bool flipVertical = false);
     void drawDetectionExportOverlay(QPainter& painter, int targetW, int targetH) const;
 
-    // Mask editing state
     std::optional<ClipMask> m_editMask;
     double m_editMaskClipTime = 0.0;
     int m_hoveredPointIndex = -1;
@@ -504,9 +513,9 @@ private:
     void initShaders();
     void allocateFBOs(int w, int h);
     void renderQuad();
+    QObject pluginPrograms{this};
     void compileCustomPluginShader(ShaderPlugin& plugin);
-    void uploadMaskIfNeeded();
-    void uploadPrimaryVideoTexture(const DecodedVideoFrame& frame);
+    void uploadPrimaryVideoTexture(const DecodedVideoFrame& frame, const uint8_t* processed = nullptr);
     GLint uniformLocation(GLuint program, const char* name);
     std::unordered_map<GLuint, std::unordered_map<std::string, GLint>> uniformLocations;
 };

@@ -1,16 +1,12 @@
 #pragma once
 
-// In-process driver for the real Z main window, used by the editor tests
-// (ctest) and the editing-experience benchmarks. It is a friend of
-// MainWindow and Timeline, so it calls the same slots and actions that the
-// UI uses; there are no test-only code paths in the editor itself apart from
-// the paint observer on GLWidget.
-
 #include "core/project.h"
 #include "engine/videoengine.h"
 #include "ui/mainwindow.h"
 
 #include <QElapsedTimer>
+#include <QProgressDialog>
+#include <QLabel>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -36,6 +32,8 @@ public:
     ~EditorHarness();
 
     MainWindow& window() { return w; }
+    bool restorePanels(const QByteArray& state) { return w.restoreLayout(state, w.panelNames()); }
+    void editWorkspace() { w.applyWorkspacePreset("Editing"); }
     qint64 nowNs() const { return clock.nsecsElapsed(); }
 
     // Event loop helpers.
@@ -73,9 +71,6 @@ public:
     bool saveProjectTo(const QString& path);
     QAction* action(const QString& text) const;
 
-    // Timeline geometry for synthetic input.
-    // Point inside a clip, away from its edges (cut points carry a
-    // transition button that opens a menu).
     QPoint clipPoint(int trackIndex, int clipIndex, double offsetSeconds = -1.0) const;
     QPoint rulerPoint(double timelineTime) const;
     QPoint clipEdgePoint(int trackIndex, int clipIndex, bool rightEdge) const;
@@ -99,6 +94,15 @@ public:
     void drag(QWidget* target, const QPoint& from, const QPoint& to, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
     void clickWith(QWidget* target, const QPoint& pos, Qt::KeyboardModifiers modifiers);
     void editCommand(const QString& command) { w.runEditCommand(command); }
+    QString dragHint() const { return w.timelinePanel->dragLabel; }
+    double snappedTime() const { return w.timelinePanel->dragSnapTime; }
+    void goToEdit(int direction) { w.goToEditPoint(direction); }
+    void matchFrame() { w.matchFrame(); }
+    auto stackRanges() const { return w.timelinePanel->stackRanges; }
+    bool pendingPreview() const { return w.previewPending || w.editPreviewQueued; }
+    QString prepareExport(double time, QSize canvas = {}) {
+        return w.prepareExportFrame(time, [] { return false; }, canvas);
+    }
     void extendEdit() { w.extendSelectedEdit(); }
     bool exportMarkers(const QString& path, QString* message) { return w.exportMarkersFile(path, message); }
     bool removeSilence(const std::set<std::string>& clips, const Silence::Options& options, QString* message) {
@@ -116,6 +120,8 @@ public:
     // Forwarders to MainWindow internals (EditorHarness is its friend).
     void scrub(double time) { w.onTimelineScrubbed(time); }
     void togglePlayback() { w.togglePlayback(); }
+    void clockTick() { w.onPlaybackTimer(); }
+    void pacingSample(int advance, double fps, double ms) { w.samplePreviewPacing(advance, fps, ms); }
     bool isPlaying() const { return w.isPlaying; }
     double playhead() const { return w.currentPlayhead; }
     class GLWidget* gl() const { return w.glWidget; }
@@ -133,7 +139,7 @@ public:
     void markRange(double start, double end) { w.markIn = start; w.markOut = end; }
     void refreshEffects() {
         w.refreshActiveEffectsList();
-        w.syncEffectStackToRenderer();
+        w.onTimelineScrubbed(w.currentPlayhead);
     }
     void parameterChanged(const QString& effectId, const QString& param, double value) {
         w.onParameterChanged(effectId, param, value);
@@ -143,12 +149,11 @@ public:
     void applyEffect(const QString& effectId) { w.onEffectSelected(effectId); }
     // The packet datamosh engine was asked for (proxy job started or done).
     bool datamoshPacketSourceRequested(const std::string& mediaId) const {
-        return w.datamoshProxyInProgress.contains(mediaId) || VideoEngine::instance().hasDatamoshPacketSource(mediaId);
+        return (w.proxyJob && w.proxyJob->mediaId == mediaId) || VideoEngine::instance().hasDatamoshPacketSource(mediaId);
     }
+    bool proxyBusy() const { return w.proxyJob != nullptr; }
+    bool codecsIdle() const { return !w.proxyJob && w.codecTransitionPool.activeThreadCount() == 0; }
     QString activeEffectsText() const;
-    // The "applies to" dropdown of an Active Effects row, and picking one of
-    // its options by key ("whole", "in:<mask id>", "out:<mask id>",
-    // "tracked:in", "layer", "clip", ...) as the user would.
     class QComboBox* effectRegionCombo(int row) const;
     bool chooseEffectRegion(int row, const QString& key);
     bool projectModified() { w.updateProjectModifiedState(); return w.projectModified; }
@@ -161,12 +166,15 @@ public:
     RecoveryManager* recovery() { return w.recovery.get(); }
     void runAutosave() { w.runAutosave(QStringLiteral("test")); }
     quint64 editCounter() const { return w.editCounter; }
+    void deliverLateAutosave(quint64 counter) { w.onAutosaveFinished(true, {}, counter, 4321.25); }
     quint64 autosavedEditCounter() const { return w.autosavedEditCounter; }
-    double lastAutosaveSerializeMs() const { return w.lastAutosaveSerializeMs; }
+    double lastAutosaveCaptureMs() const { return w.lastAutosaveCaptureMs; }
     double lastAutosaveWriteMs() const { return w.lastAutosaveWriteMs; }
     QString saveStatusText() const;
     void setMarks(double in, double out) { w.markIn = in; w.markOut = out; }
     void exportVideo() { w.exportVideo(); }
+    void removeSelectedEffect() { w.removeSelectedEffect(); }
+    QString stackPreset(const QString& path, bool save) { return w.stackPresetFile(path, save); }
     void cutAtPlayhead() { w.cutClipAtPlayhead(); }
     void deleteSelectedClip() { w.deleteSelectedClip(); }
     void selectTrack(int index) { w.selectTrackIndex(index); }
@@ -199,7 +207,6 @@ public:
     QPoint markerPoint(const TimelineMarker& marker) const;
     QPoint trackNamePoint(int trackIndex) const;
     void keyframeMask() { w.keyframeSelectedMaskTransform(); }
-    // Premiere editing basics.
     void rippleDeleteGap(int trackIndex, double gapStart, double gapEnd) { w.rippleDeleteGap(trackIndex, gapStart, gapEnd); }
     bool exportFrameTo(const QString& path, QString* error = nullptr) { return w.exportFrameTo(path, error); }
     QString activeClipId() const { return w.activeClipId; }
@@ -246,7 +253,7 @@ public:
     bool placeMedia(const std::string& mediaId, double in, double out, int track, double time, bool insert) {
         return w.placeMedia(mediaId, in, out, track, time, insert, false);
     }
-    void importMedia(const QString& path) { w.importMediaFile(path); }
+    void importMedia(const QString& path) { w.importMediaFiles({path}); }
     bool importBusy() const { return w.importInProgress; }
     void closeWindow() { w.close(); }
     // Tracked effect mask (Detect → Mask): true once the mask for the latest
@@ -257,6 +264,15 @@ public:
     const std::vector<DetectionBox>& trackedSubjects() const { return w.currentDetections; }
     size_t rawDetectionCount() const { return w.rawCurrentDetections.size(); }
     bool showingScan() const { return w.displayingScan; }
+    void useTestModelFolder(const QString& path) { w.modelDownloadFolder = path; }
+    bool modelDownloadActive() const { return w.modelDownloadInProgress; }
+    QProgressDialog* modelProgressDialog() const { return w.modelDownloadProgress.data(); }
+    QString detectionStatus() const { return w.detectionStatusLabel->text(); }
+    QString activeModel() const { return w.loadedYoloModelPath; }
+    static QJsonArray serializedScanSample(const DetectionWorkerResult& sample) { return MainWindow::encodeSample(sample); }
+    static std::vector<DetectionBox> readScanBoxes(const QJsonArray& sample) {
+        return MainWindow::decodeSample(sample).detections;
+    }
     // Source time the current detections were applied for (-1: none).
     double detectionSourceTime() const { return w.lastDetectionPlayhead; }
     QSize detectionFrameSize() const { return QSize(w.currentDetectionFrameWidth, w.currentDetectionFrameHeight); }

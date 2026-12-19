@@ -14,7 +14,7 @@ enum class InterpolationMode {
     AutoBezier  // a smooth speed through the keyframe, set from its neighbours
 };
 
-// Premiere's Temporal Interpolation commands (keyframe context menu).
+// Temporal Interpolation commands (keyframe context menu).
 enum class KeyframeInterpolation {
     Linear,      // in and out
     Bezier,      // in and out, flat handles: eases into and out of the keyframe
@@ -30,9 +30,7 @@ struct Keyframe {
     double value = 0.0;
     // Outgoing interpolation: how the value travels to the next keyframe.
     InterpolationMode mode = InterpolationMode::Linear;
-    // Incoming interpolation (from the previous keyframe). Unset, as in
-    // keyframes from before Z had it, it follows the previous keyframe's
-    // outgoing mode, which then shaped the whole segment.
+    // An unset incoming mode inherits the previous key's outgoing mode.
     bool hasInMode = false;
     InterpolationMode inMode = InterpolationMode::Linear;
     // Bezier handles; the slope at the keyframe is Y / |X| (value per second).

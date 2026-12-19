@@ -1,9 +1,7 @@
-// The optimised CPU effects (lookup tables, threading, vectorised loops) must
-// stay byte-identical to the original straightforward implementations, which
-// are kept here as the reference.
+// Keep the scalar reference independent of the optimized paths.
 #include "engine/cpueffects.h"
 #include <algorithm>
-#include <cassert>
+#include "test_checks.h"
 #include <cstdint>
 #include <iostream>
 #include <random>
@@ -98,7 +96,7 @@ int main() {
                 auto actual = current;
                 referenceSmear(expected, previous, strength, 0.1, 0.25, luma);
                 CpuEffects::blendWithPreviousFrame(actual, previous, strength, 0.1, 0.25, luma);
-                assert(expected == actual);
+                Z_REQUIRE(expected == actual);
             }
         }
         for (const Op op : {Op::Xor, Op::Or, Op::And, Op::Xnor, Op::Nand}) {
@@ -108,7 +106,7 @@ int main() {
                     auto actual = current;
                     referenceBitwise(op, expected, previous, value, intensity);
                     optimisedBitwise(op, actual, previous, value, intensity);
-                    assert(expected == actual);
+                    Z_REQUIRE(expected == actual);
                 }
             }
         }

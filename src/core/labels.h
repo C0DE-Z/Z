@@ -1,11 +1,7 @@
 #ifndef LABELS_H
 #define LABELS_H
 
-// Label colours for tracks, clips and markers (Premiere Pro's sixteen
-// labels) and mask colours (After Effects cycles a colour per new mask).
-// Colours are stored in the project as "#RRGGBB", so a custom colour
-// survives; the names are what menus show. An empty colour means the
-// default (the track type's colour, or the default mask colour).
+// Save RGB values, not palette names. An empty value selects the default.
 
 #include <array>
 #include <cctype>
@@ -18,7 +14,6 @@ struct Label {
     const char* hex;
 };
 
-// Premiere Pro's default label colours, in its order.
 inline constexpr std::array<Label, 16> kPalette = {{
     {"Violet", "#A690E0"},
     {"Iris", "#729ACC"},
@@ -38,8 +33,7 @@ inline constexpr std::array<Label, 16> kPalette = {{
     {"Yellow", "#E2E264"},
 }};
 
-// New masks take the next of these, as with After Effects' "Cycle Mask
-// Colors": bright, distinct colours that read on most footage.
+// Cycle colours so neighbouring masks are easy to distinguish.
 inline constexpr std::array<const char*, 8> kMaskCycle = {
     "#E2E264", "#2FBFDE", "#E384E3", "#EDA63B", "#29D698", "#F76FA4", "#A690E0", "#51B858"};
 
@@ -47,7 +41,7 @@ inline constexpr std::array<const char*, 8> kMaskCycle = {
 inline constexpr const char* kDefaultVideo = "#FF4F91";
 inline constexpr const char* kDefaultAudio = "#2DBEBF";
 inline constexpr const char* kDefaultMask = "#E855F4";
-inline constexpr const char* kDefaultMarker = "#51B858"; // Premiere's markers are green
+inline constexpr const char* kDefaultMarker = "#51B858";
 
 // "#RRGGBB" in upper case, or empty when `text` is not a colour.
 inline std::string normalized(const std::string& text) {

@@ -1,17 +1,7 @@
 #ifndef CLIPTRANSFORM_H
 #define CLIPTRANSFORM_H
 
-// Premiere's Motion and Opacity for a video clip: where its picture sits in
-// the sequence frame and how it combines with the tracks below it.
-//
-// Geometry: the picture is first fitted into the sequence frame keeping its
-// aspect ratio (Scale 100% = fit), then scaled about its anchor point,
-// rotated (clockwise, degrees) and placed with the anchor at Position.
-// Position is a fraction of the frame (0.5, 0.5 = centre) and Anchor a
-// fraction of the picture, so the same values work at any preview or export
-// size. Keyframes use the clip's content time (footage seconds from the
-// in-point), like masks, so they stay on the footage when the clip is
-// trimmed, split or retimed.
+// Position is relative to the frame, Anchor to the image. Keys use seconds from the in-point.
 
 #include "core/keyframe.h"
 #include "core/keyframejson.h"
@@ -52,7 +42,7 @@ namespace Blend {
 struct Info {
     BlendMode mode;
     const char* key;   // project file
-    const char* name;  // menus (Premiere's names)
+    const char* name;
     bool groupStart;   // separator before it in menus
 };
 
@@ -131,6 +121,7 @@ struct ClipTransform {
         BlendMode blend = BlendMode::Normal;
         bool isIdentity() const {
             return std::abs(positionX - 0.5) < 1e-9 && std::abs(positionY - 0.5) < 1e-9 &&
+                   std::abs(anchorX - 0.5) < 1e-9 && std::abs(anchorY - 0.5) < 1e-9 &&
                    std::abs(scaleX - 1.0) < 1e-9 && std::abs(scaleY - 1.0) < 1e-9 && std::abs(rotation) < 1e-9 &&
                    std::abs(opacity - 1.0) < 1e-9 && blend == BlendMode::Normal;
         }
@@ -219,8 +210,7 @@ struct ClipTransform {
         }
     }
 
-    // Moves every key by `delta` content seconds (a split's right half starts
-    // later in the footage: its keys move back by the split offset).
+    // After a split, shift right-half keys back by the split offset.
     void shiftKeys(double delta) {
         for (auto& curve : curves) {
             for (auto& key : curve.getKeyframes()) key.time += delta;

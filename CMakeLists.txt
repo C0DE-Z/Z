@@ -21,17 +21,13 @@ set(CMAKE_AUTOUIC ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-# 1. Platform configuration
 include(Platform)
 
-# 2. Third-party dependencies
 include(Dependencies)
 
-# Object detection is optional: the editor keeps its lightweight region detector
-# when an OpenCV DNN build (and a YOLO ONNX model) is not available.
+# Keep region detection available without OpenCV DNN.
 find_package(OpenCV QUIET COMPONENTS core dnn imgproc)
-# OpenCV 5 moved contourArea/approxPolyDP/arcLength into the geometry module
-# and goodFeaturesToTrack (Warp Stabilizer) into the features module.
+# OpenCV 5 moved contour geometry and feature tracking into separate modules.
 if(OpenCV_FOUND AND TARGET opencv_geometry)
     list(APPEND OpenCV_LIBS opencv_geometry)
 endif()
@@ -39,7 +35,6 @@ if(OpenCV_FOUND AND TARGET opencv_features)
     list(APPEND OpenCV_LIBS opencv_features)
 endif()
 
-# 3. Source File Definitions
 set(Z_SOURCES
     src/main.cpp
     src/core/keyframe.cpp
@@ -65,6 +60,7 @@ set(Z_SOURCES
     src/engine/yolomodel.cpp
     src/engine/detectionworker.cpp
     src/engine/videoengine.cpp
+    src/engine/previewdecode.cpp
     src/engine/audioengine.cpp
     src/engine/audiosource.cpp
     src/engine/audiovoice.cpp
@@ -80,10 +76,17 @@ set(Z_SOURCES
     src/engine/maskgenerator.cpp
     src/engine/shaders.cpp
     src/ui/mainwindow.cpp
+    src/ui/mainwindow_detection.cpp
     src/ui/mainwindow_docks.cpp
+    src/ui/mainwindow_masks.cpp
     src/ui/mainwindow_editing.cpp
+    src/ui/mainwindow_effectstack.cpp
     src/ui/mainwindow_compositing.cpp
+    src/ui/mainwindow_prerender.cpp
     src/ui/mainwindow_media.cpp
+    src/ui/mainwindow_import.cpp
+    src/ui/mainwindow_project.cpp
+    src/ui/mainwindow_selection.cpp
     src/ui/vector_icons.cpp
     src/ui/components/timeline.cpp
     src/ui/components/programmonitor.cpp
@@ -98,6 +101,7 @@ set(Z_SOURCES
     src/ui/components/mediapool.cpp
     src/ui/components/trackcontrol.cpp
     src/ui/preferencesdialog.cpp
+    src/ui/exportdialog.cpp
     src/ui/thememanager.cpp
     src/ui/mainwindow_workspace.cpp
     src/ui/launchscreen.cpp
@@ -123,9 +127,11 @@ set(Z_HEADERS
     src/media/mediaimporter.h
     src/media/mediaexporter.h
     src/media/exportencoder.h
+    src/media/ffmpegprocess.h
     src/media/datamoshtransition.h
     src/engine/pluginmanager.h
     src/engine/renderbackend.h
+    src/engine/previewpacing.h
     src/engine/videoframe.h
     src/engine/videodecoder.h
     src/engine/colourspace.h
@@ -154,6 +160,8 @@ set(Z_HEADERS
     src/ui/mainwindow.h
     src/ui/vector_icons.h
     src/ui/preferencesdialog.h
+    src/ui/dialoglayout.h
+    src/ui/editorcontrols.h
     src/ui/thememanager.h
     src/ui/launchscreen.h
     src/ui/components/timeline.h
@@ -179,9 +187,7 @@ endif()
 target_include_directories(z PRIVATE src)
 target_compile_definitions(z PRIVATE Z_APP_VERSION="${PROJECT_VERSION}")
 
-# Developer builds keep a console window for live logs. Release CI turns this
-# off so Windows users get a normal windowed app with a loading screen; logs
-# are still written to the app data folder (logs/z.log).
+# Windowed release builds still log to disk.
 option(Z_DEVELOPER_BUILD "Developer build: show a console window with logs" ON)
 if(Z_DEVELOPER_BUILD)
     target_compile_definitions(z PRIVATE Z_DEVELOPER_BUILD=1)
@@ -189,18 +195,26 @@ elseif(WIN32)
     set_target_properties(z PROPERTIES WIN32_EXECUTABLE ON)
 endif()
 
-# Optional label shown next to the version (About dialog, loading screen),
-# e.g. "dev.42 abc1234" for builds published from the dev branch. The version
-# itself stays plain X.Y.Z because the update check compares it numerically.
+# Keep labels out of the numeric version used for update checks.
 set(Z_BUILD_LABEL "" CACHE STRING "Build label shown next to the version; empty for releases")
 if(Z_BUILD_LABEL)
     target_compile_definitions(z PRIVATE Z_BUILD_LABEL="${Z_BUILD_LABEL}")
 endif()
 
-# 4. Compiler warnings & options
 include(CompilerOptions)
 
+# Private lossless frame store. Use Qt compression on systems without zstd.
+add_library(z_stack_preview STATIC src/engine/stackpreview.cpp src/engine/stackpreview.h)
+target_include_directories(z_stack_preview PUBLIC src)
+target_link_libraries(z_stack_preview PUBLIC Qt6::Core Qt6::Gui)
+pkg_check_modules(STACK_ZSTD QUIET IMPORTED_TARGET libzstd)
+if(TARGET PkgConfig::STACK_ZSTD)
+    target_compile_definitions(z_stack_preview PRIVATE Z_STACK_ZSTD=1)
+    target_link_libraries(z_stack_preview PRIVATE PkgConfig::STACK_ZSTD)
+endif()
+
 target_link_libraries(z PRIVATE
+    z_stack_preview
     Qt6::Core
     Qt6::Widgets
     Qt6::Gui
@@ -233,9 +247,24 @@ set_target_properties(z PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
-# 5. Automated Tests (unit tests, editor tests, benchmarks). Packaging builds
-# (deploy.bat, the release workflow) turn this off: they only need the app,
-# and skipping the test executables roughly halves a clean build.
+# A source build needs the same effect library as the installed editor,
+# including when a shader changes without relinking the C++ executable.
+function(z_stage_plugins bundle target)
+    if(CMAKE_VERSION VERSION_LESS 3.26)
+        set(copy_command copy_directory)
+    else()
+        set(copy_command copy_directory_if_different)
+    endif()
+    add_custom_target(${bundle}
+        COMMAND ${CMAKE_COMMAND} -E ${copy_command}
+            "${CMAKE_SOURCE_DIR}/plugins" "$<TARGET_FILE_DIR:${target}>/plugins"
+        COMMENT "Staging Z shader library for ${target}"
+        VERBATIM)
+    add_dependencies(${target} ${bundle})
+endfunction()
+z_stage_plugins(z_app_plugins z)
+
+# Packaging builds disable test and benchmark targets.
 option(Z_BUILD_TESTS "Build the unit tests, editor tests and benchmarks" ON)
 if(Z_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     enable_testing()

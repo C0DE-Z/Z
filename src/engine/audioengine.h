@@ -17,29 +17,8 @@
 
 class AudioSourceReader;
 
-// Timeline audio playback.
-//
-// Threads:
-//  * UI thread: builds the timeline (AudioTimeline::build), seeks, starts,
-//    stops, sets the master gain and reads meters.
-//  * Mixer thread: an AudioMixer (shared with export, see audiovoice.h)
-//    decodes every audible clip, applies speed/pitch processing and volume
-//    automation, sums tracks and writes fixed-size blocks ahead of the
-//    playhead into a lock-free single-producer / single-consumer ring (about
-//    340 ms). Each block also carries its track and master peaks.
-//  * PortAudio callback (real time): only copies blocks out of the ring,
-//    applies the master gain, de-clicks, publishes meters and the clock.
-//    No locks, allocation, file or decoder work.
-// Each block carries its timeline position and a seek generation: a seek
-// bumps the generation and the callback discards stale blocks, so seeking
-// never waits for the device. A new generation starts only once two whole
-// callbacks of it are queued (never on a partial block), and every jump in
-// the signal (start, stop, seek, starvation) is smoothed over 2.5 ms. Edits while
-// playing keep about 43 ms of queued audio and re-render the rest, so changes
-// are heard almost at once without a gap.
-// The audible playhead (getPlayheadTime) is derived from the timeline
-// position of the samples the device is playing, minus the output latency:
-// audio is the playback master clock and video follows it.
+// The mixer is the sole ring producer; the device callback is the sole consumer.
+// Never lock, allocate or decode in the callback.
 class AudioEngine {
 public:
     static AudioEngine& instance() {
@@ -92,25 +71,19 @@ public:
     double getPlayheadTime() const;
     double getOutputLatency() const;
 
-    // Replaces the clips being played (build with AudioTimeline::build). Safe
-    // to call at any time from the UI thread; the mixer picks it up at its
-    // next block. With `flush`, queued audio is re-rendered: while playing
-    // after ~43 ms (seamless), while paused the pre-roll restarts at once.
-    // Without it, changes follow the already-queued audio (~340 ms).
+    // Flush re-renders queued audio except blocks already reserved for playback.
     void setTimeline(std::vector<AudioTimelineSegment> segments, bool flush = true);
+    // Discard cached readers on the mixer thread, including failed opens at unchanged paths.
+    void invalidateSources();
     // The track and master effect chains (AudioTimeline::buses); heard after
     // the queued audio like a timeline change.
     void setBuses(AudioBusConfig buses);
 
-    // Master output gain, linear (1 = 0 dB). Playback applies it in the
-    // callback (heard immediately, ramped per buffer); export applies the
-    // same gain after mixing (AudioMixer::render).
+    // Apply linear master gain in the callback for immediate response.
     void setMasterGain(float gain);
     float masterGain() const { return masterGainValue.load(std::memory_order_relaxed); }
 
-    // Peak levels of the audio the device actually played since the previous
-    // call (UI thread). Track peaks are per track index, before the master
-    // gain; master peaks after it. `clipped`: a master sample hit full scale.
+    // Peaks since the last read: tracks before master gain, master after.
     struct Meters {
         std::array<float, kMeterTracks> track{};
         float master[2] = {0.0f, 0.0f};
@@ -124,19 +97,16 @@ public:
     std::vector<float> takeOutputCapture();
 
     std::vector<DeviceInfo> outputDevices();
-    // Empty name = system default. Reopens the stream; false (with
-    // status().error) when the device can't be opened, in which case the
-    // default device is tried.
+    // An empty name selects the default. A failed selection falls back to it.
     bool setOutputDevice(const std::string& deviceName);
     std::string outputDeviceName() const;
     Status status() const;
+    uint64_t underrunCount() const { return underruns.load(std::memory_order_relaxed); }
 
     // Real-time callback body (public for the PortAudio trampoline and tests).
     void processAudio(float* outputBuffer, unsigned long framesPerBuffer);
 
-    // Test hooks: run the mixer synchronously without a device.
-    // renderOffline() mixes `frames` stereo frames starting at timeline
-    // `startSeconds` at `sampleRate` into `out` (2 * frames floats).
+    // Offline tests require interleaved stereo output storage.
     static void renderOffline(const std::vector<AudioTimelineSegment>& segments, int sampleRate,
                               double startSeconds, int frames, std::vector<float>& out, float masterGain = 1.0f,
                               const AudioBusConfig* buses = nullptr);
@@ -167,6 +137,7 @@ private:
     bool openStreamLocked(const std::string& deviceName);
     void closeStreamLocked();
     void mixerLoop();
+    void scheduleTimelineUpdate(bool flush);
     void processChunk(float* out, int frames, int offset, uint32_t gen, bool playing, int64_t nowNs,
                       CallbackStats& stats);
     static int startGateFrames(int frames);
@@ -233,6 +204,7 @@ private:
     std::shared_ptr<const std::vector<AudioTimelineSegment>> timeline =
         std::make_shared<const std::vector<AudioTimelineSegment>>();
     std::shared_ptr<const AudioBusConfig> busConfig = std::make_shared<const AudioBusConfig>();
+    bool reopenSources = false;  // guarded by timelineMutex, sticky across coalesced updates
     std::atomic<uint64_t> timelineVersion{0};
     std::atomic<int> unreadableSources{0};
 

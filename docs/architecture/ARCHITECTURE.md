@@ -1,76 +1,126 @@
-# Z System Architecture & Design
+# Z desktop architecture
 
-## 1. High-Level Architecture
-**Z** is a high-performance native desktop creative application built with C++20, Qt6, and modern OpenGL for datamoshing, GLSL shader synthesis, and experimental video editing.
+[File and storage guide](FILE_GUIDE.md) · [Build and test](../building/BUILDING.md) · [Masks and layers](../MASKING_AND_LAYERS.md)
+
+## 1. From input to output
+
+Z is a C++20, Qt 6 Widgets editor. The CMake `z` target starts in [src/main.cpp](../../src/main.cpp). It sets the application identity, installs logging, checks desktop OpenGL, initializes the theme and shows one `MainWindow`. The startup screen is text and progress, not an application logo. The React website is a separate build, not the editor shell.
 
 ```mermaid
-graph TD
-    App[App / main.cpp] --> UI[UI Layer]
-    UI --> Project[Project & Timeline Model]
-    UI --> Engine[Engine Core]
-    
-    subgraph Engine Core
-        VideoEngine[Video Engine]
-        AudioEngine[Audio Engine]
-        GLWidget[OpenGL Rendering Pipeline]
-        PluginMgr[Plugin Manager]
-    end
-    
-    VideoEngine --> VideoDecoder[FFmpeg Video Decoder]
-    AudioEngine --> PortAudio[PortAudio Output]
-    GLWidget --> ShaderPipeline[GLSL Shader Synthesizer]
-    PluginMgr --> Shaders[GLSL Plugins & Manifests]
-    
-    Project --> Core[Core / Keyframe / AppState]
-    Engine --> Core
+flowchart LR
+    Input[Menus, shortcuts, docks, timeline] --> MW[MainWindow]
+    MW --> Edit[TimelineEdit]
+    Edit --> Project[Project: tracks, media, sequence]
+    MW --> Undo[AppState: undo and redo]
+    Undo --> Project
+    Project --> Save[JSON, backup and recovery]
+    MW --> Import[Import and proxy jobs]
+    Import --> Video[VideoEngine and FFmpeg]
+    MW --> Audio[AudioTimeline and mixer]
+    Audio --> PA[PortAudio]
+    Video --> GL[GLWidget]
+    Project --> Scene[Frame and layer evaluation]
+    Scene --> GL
+    Shader[PluginManager and GLSL] --> GL
+    GL --> Monitor[Program monitor]
+    GL --> Export[MediaExporter and FFmpeg]
+    Audio --> Export
 ```
 
----
+Arrows show data or control flow, not a C++ include hierarchy. All `mainwindow_*.cpp` files implement methods on the **same** window; they are not separate windows or worker threads.
 
-## 2. Subsystem Ownership & Separation of Concerns
+| User action | Entry and hand-off | State to check if it fails |
+| --- | --- | --- |
+| Drop videos or paste across projects | `mainwindow_import` prepares a batch, then installs its media and commits the edit. `mainwindow_media` also handles source edits, replacement and proxies. | Source path, media ID, track lock, canceled job, current project. A clip ID is not a decoder key. |
+| Press a shortcut | `ShortcutManager` → `MainWindow::applyShortcuts` → shared `QAction` → controller or active timeline tool. | Stored key versus default, duplicate bindings, enabled state, focused editor. Test a key event, not only `trigger()`. |
+| Drag, cut or trim | `Timeline` hit-tests in screen coordinates and signals an intent. Window methods validate selection, links, locks and frame positions. `TimelineEdit` and `splitClipsAt` update track data. | Clip IDs and source/timeline spans; which half stays selected; undo count. |
+| Change a parameter | Inspector or Motion panel → selected effect **instance** or transform → curve/value → scheduled preview. | Scope (clip or track), key time, instance ID, mask references, lock. |
+| Track a mask | Detection worker and scan results → `mainwindow_detection` / `mainwindow_masks` → mask owner. | Check generation, active source/target and current lock **again** on delivery. |
+| Play, scrub or export | `MainWindow` evaluates the scene, `VideoEngine` supplies frames and `GLWidget` renders. Export requests exact frames, not a screen recording. | Source frame interval, sequence time, decoder scale, playback clock, preview/export mode. |
+| Save, reopen or recover | `mainwindow_project` coordinates dialogs, project switching, dirty state, snapshots and recovery. | Last successful save, project path, active session, media availability and outstanding work. |
 
-### `app/`
-- **Responsibilities**: Application entrypoint (`main.cpp`), global Fusion dark palette, application-level stylesheet definitions, Qt high-DPI initialization.
+## 2. State, ownership and boundaries
 
-### `core/`
-- **Responsibilities**: Foundation utilities (`logging.h`), animation curve and keyframe evaluation with cubic Hermite tangents (`keyframe.h`, `keyframe.cpp`; project-file form in `keyframejson.h`), undo/redo history management (`appstate.h`, `appstate.cpp`: every snapshot carries a step name, read by the History panel).
-- **Invariants**: `Core` has zero dependencies on high-level UI or media decoding.
+### Durable versus transient state
 
-### `project/`
-- **Responsibilities**: Multi-track timeline state (`TimelineTrack`), clip references (`ProjectClip`), transitions (`ProjectTransition`), sequence markers (`TimelineMarker`), and JSON project serialization (`project.h`, `project.cpp`).
+* `Project::instance()` is the active edit. `src/core/project.*` owns the JSON representation, tracks, media references, clip and effect identities, markers, and sequence settings. Source media is external; copying the project alone is not a media archive. The editor does not store timelines in a SQL database.
+* `AppState` holds named pre-edit project snapshots. Complex operations validate a working copy before committing; direct edits validate their targets and snapshot before mutating. Do not keep pointers into track vectors across edits, undo, nested dialogs or project switches. Resolve IDs again. Undo is not autosave.
+* `MainWindow` and widgets own selection, transient tools, dock visibility, playhead, jobs and view state. Global preferences, shortcut overrides and workspace layouts use `QSettings`; they do not travel with a project. The project model uses engine effect/transition metadata; it is not an independent engine-free library.
+* `src/engine` owns decode, rendering, audio, analysis and caches; `src/media` owns media preparation, codec transitions and export orchestration. The boundary is deliberate but not one-way: `VideoEngine` uses `MediaImporter` for source preparation, while `MediaExporter` calls the renderer and mixdown code. `GLWidget` is a Qt widget as well as the owner of the preview GL context.
+
+### Timeline and history
 - **Names and colours** (`core/labels.h`, UI menus in `ui/labelui.h`): tracks have a name and a colour (header strip; colour of clips without their own label), clips a Premiere-style label, masks an After Effects-style colour (new masks cycle through `Labels::kMaskCycle`), effects an optional display name, markers a name, colour and comment. Colours are stored as `#RRGGBB` (empty = the default), so custom colours survive; menus name the sixteen Premiere labels. Everything is part of the project JSON and of undo.
-- **Premiere-style editing** (`core/timelineedit.*`, commands in `ui/mainwindow_editing.cpp`): Ripple Delete (clips, or a gap from the empty-track menu), Lift and Extract of the In/Out range, Ripple Trim Previous/Next Edit to Playhead (Q/W), Add Edit to All Tracks and the Razor tool (both halves of a cut keep the clip's effects, with new instance ids; a transition at the cut clip's end follows the right half), Enable/Disable clip (`ProjectClip::enabled`: not shown, not heard, lower tracks show through), Paste/Remove Attributes (effects with the masks they use, masks, volume and fades, speed), edit-point navigation, Mark Clip/Selection and Export Frame. Ripple edits follow Premiere's **Sync Lock** (`TimelineTrack::syncLocked`, on by default): sync-locked tracks shift with the edit, locked tracks never change, and an edit that would overlap a sync-locked track's clip is refused with the track's name rather than half-applied. Every edit runs on a copy of the tracks and only reaches the project (and the undo history) when it succeeds. Clips carry their own effect keyframes (timeline time) when they move, paste or ripple.
+- **Premiere-style editing** (`core/timelineedit.*`, commands in `ui/mainwindow_editing.cpp`): Ripple Delete (clips, or a gap from the empty-track menu), Lift and Extract of the In/Out range, Ripple Trim Previous/Next Edit to Playhead (Q/W), Add Edit to All Tracks and the Razor tool (both halves of a cut keep the clip's effects, with new instance ids; a transition at the cut clip's end follows the right half), Enable/Disable clip (`ProjectClip::enabled`: not shown, not heard, lower tracks show through), Paste/Remove Attributes (effects with the masks they use, masks, volume and fades, speed), edit-point navigation, Mark Clip/Selection and Export Frame. Ripple edits follow Premiere's **Sync Lock** (`TimelineTrack::syncLocked`, on by default): sync-locked tracks shift with the edit, locked tracks never change, and an edit that would overlap a sync-locked track's clip is refused with the track's name rather than half-applied. The ripple helpers commit a working copy only on success. Clips carry their own effect keyframes (timeline time) when they move, paste or ripple.
 - **Trim tools** (`TimelineEdit::rippleTrim`, `rollEdit`, `slipClips`, `slideClips`; the timeline sends the tool with `trimStarted`): Ripple Edit trims an edge and moves everything after it (on sync-locked tracks too, never into another clip), Rolling Edit moves the cut between two clips, Slip changes the footage inside a clip (masks and volume keys stay on their footage, speed ramps move with it), Slide moves a clip while its neighbours absorb the change. All share the media and minimum-length limits of a normal trim (`edgeLimits`).
 - **Frame holds** (`ClipSpeed::hold`): the time map shows the in-point frame for the whole clip (span 0, any length, silent). Add Frame Hold cuts only the video clip at the playhead (its audio keeps playing); Insert Frame Hold Segment opens time on the clip's track and the sync-locked tracks (`insertTime`) and fills it with a 2 s hold.
 - **Groups** (`ProjectClip::groupId`): select, move, copy and delete together (Alt-click: one clip); unlike links they don't trim together. **Audio Gain** sets or adjusts the clip level (static volume, or every volume keyframe) and normalizes using the waveform peaks (sample amplitude, not loudness), limited to +12 dB. The timecode field accepts typed times (`core/timecode.h`).
 - **History panel** (Inspector dock, `createHistoryPanel` in `ui/mainwindow_editing.cpp`): lists the named undo steps (an edit without an explicit name takes the status message it shows, e.g. "Ripple deleted 2 clips"), greys the steps that can be redone, and jumps to a step on click; Clear History drops the snapshots without changing the project. The **Markers panel** (same dock group) lists the sequence markers with In, Out, duration and comment, filters by text and colour, jumps on click, edits on double-click, deletes with Delete (one undo step) and sets In/Out to a marker; markers can have a duration (range markers, drawn as a band on the ruler and saved as `duration`). **J/K/L** shuttle backward/stop/forward; repeated J or L presses go 1x, 2x, 4x, 8x (rates other than forward 1x play the picture on the wall clock without sound).
 
-### `engine/`
-- **`video/`**: FFmpeg demuxing and multi-threaded decoding (`videodecoder.cpp`), asynchronous frame caching and prefetching (`videoengine.cpp`).
-- **`audio/`**: timeline audio shared by preview and export. `AudioMixer`/`ClipVoice` (`audiovoice.cpp`) decode each clip, follow its time map (normal, windowed-sinc varispeed, or WSOLA time-stretch), apply its volume envelope and the track gain, and sum the tracks; `AudioEngine` (`audioengine.cpp`) runs that mixer on its own thread into a lock-free ring that the PortAudio callback plays (master gain, de-click ramps, meters, audio clock); export renders the same mixer with `renderSoundtrack`. `WaveformCache` (`waveformcache.cpp`) decodes min/max peak pyramids for the timeline in the background; `ThumbnailCache` (`thumbnailcache.cpp`) decodes small video frames for clip thumbnails on one worker thread (software decoders, newest request first, bounded queue and LRU cache, failures remembered).
-- **`rendering/`**: OpenGL 3.3 Core Profile widget (`glwidget.cpp`), multi-pass FBO ping-pong feedback loop for glitch/datamosh effects, HUD overlay.
-- **`effects/`**: Bitwise CPU operators XOR, AND, OR, XNOR, NAND (`cpueffects.cpp`).
+### Commands and tools
 
-### `plugins/`
-- **Responsibilities**: Dynamic shader plugin loading (`pluginmanager.cpp`), parameter reflection from JSON manifests, and runtime hot-reloading.
+Open **Edit → Preferences → Shortcuts** or **Keyboard Shortcuts**. Search for a key such as `C` to find its current owner. The settings dialog edits a draft and checks duplicates before saving. Labels, tooltips, the command finder and Quick Start must use the live binding, not fixed text. Editing text should not edit the timeline.
 
-### `ui/`
+| Command | New profile | Profile with the old Split = C setting |
+| --- | --- | --- |
+| Razor tool: click on a clip to cut there | C | Ctrl+K if free |
+| Split at Playhead: cut immediately | Ctrl+K | C |
+| Selection tool | V | V unless remapped |
+| Add Edit to All Tracks | Ctrl+Shift+K | Ctrl+Shift+K unless remapped |
+
+Qt rejects ambiguous shortcuts. If both Split and Razor resolve to C, Z keeps the saved Split key and assigns Ctrl+K to Razor if that key is free. If another command owns Ctrl+K, Razor stays available on the toolbar and in Tools, unbound. Explicit custom or empty Razor assignments are kept. Loading does not rewrite settings. Resetting shortcuts and accepting restores new-profile defaults.
+
+**Split** uses the containing sequence frame; the **Razor** uses the nearest snapped frame under the pointer. Razor Shift-click cuts across tracks and Alt-click isolates the hit clip. With Linked Selection disabled, select the individual clip to split. An explicit selection of multiple clips can still include both picture and sound. The right halves become the new selection for the next edit.
+
+Other default tools: B ripple, N roll, Y slip, U slide, R rate stretch, A / Shift+A track selection in either direction, H hand, Z zoom and S snap. Shift+Delete closes a gap, Q/W ripple-trim to the playhead, I/O set a range, J/K/L shuttle and Ctrl+Shift+P finds commands. Focused list and value editors retain their navigation keys.
+
+### Workspace and visual system
+
+`mainwindow_docks` creates panels and connects their signals. `mainwindow_workspace` restores named layouts, places newly introduced panels, and handles workspace presets, the empty state, command search and Quick Start. `ThemeManager` resolves semantic colors, sizing and reduced motion. `VectorIcon` paints in logical coordinates at the requested pixel ratio. Action-backed tool buttons share their icon, checked state and keyboard binding with menus.
+
 - **Program monitor** (`ui/components/programmonitor.*`): the preview `GLWidget` sits in a scroll area that sizes it to the shown footage's aspect ratio (letterboxed "Fit") or to a zoom level of the source's own size (10-400%, scrollable). The widget is always exactly the picture, so mask editing, guides and detection overlays keep mapping to the footage. Above 100% the pipeline renders at the source size (`GLWidget::setPreviewRenderLimit`) and the picture is scaled for display; export rendering is unaffected.
-- **Responsibilities**: Main window layout, dock widgets (`mainwindow_docks.cpp`), editing commands (`mainwindow_editing.cpp`), inspector panel (`inspector.cpp`), interactive timeline (`timeline.cpp`: Selection, Razor, Ripple, Rolling, Slip and Slide tools, Snap and Linked Selection toggles, track headers with Sync Lock, video thumbnails Off/Head/Head and Tail/Continuous from the View menu), effects library (`effectsbrowser.cpp`), media pool (`mediapool.cpp`), and settings dialog (`preferencesdialog.cpp`).
-- **Shortcuts**: every key is defined once in `core/shortcutmanager.cpp` (Premiere's defaults: V/C/B/N/Y/U tools, Ctrl+G group, G audio gain, S snap, Shift+Del ripple delete, Shift+E enable, Q/W, `;`/`'` lift/extract, Ctrl+Shift+K add edit, Ctrl+Alt+V paste attributes, Up/Down edit points, Shift+Left/Right five frames, X/`/` mark clip/selection, Shift+I/O go to In/Out, Ctrl+Shift+E export frame, J/K/L shuttle) and can be changed in Preferences. Lists, trees, sliders, spin boxes and combo boxes keep their arrow keys while focused.
 
----
+### Effects and GL ownership
 
-## 3. Playback & Synchronization Flow
-1. `AudioEngine` drives the master high-precision audio clock via PortAudio callback.
-2. In the Qt UI thread, `playbackTimer` queries `AudioEngine::instance().getPlayheadTime()`.
-3. `VideoEngine` fetches the decoded video frame for the source time the clip's time map gives at timeline time `t` (slow motion repeats source frames, fast motion skips them; no frames are interpolated).
-4. `GLWidget` binds the video frame texture, compiles/binds the active shader stack, updates uniforms (`u_time`, `u_resolution`, parameters), and paints the framebuffer.
+* CMake stages the shader tree beside the app and editor test executables. For a manual installation keep the `plugins` directory beside the executable. Startup can fall back to the current working directory when the adjacent folder is absent. The small generated fallback set is **not** the complete library.
+* `PluginManager` scans fragment files, reading `// @name`, `@desc`, `@param`, `@category`, `@passes` and `@lut` annotations rather than JSON manifests. File basenames are plugin IDs. Duplicate IDs prefer the more recent file; reserved codec transitions come from the built-in table. Renaming an ID can break a saved edit. Distinguish the plugin definition from an `AppliedEffect` instance on a clip or layer.
+* Effects → Reload Plugins rescans the original folder. If it is missing or unreadable the previous library remains loaded. On a successful reload, `GLWidget` releases plugin-owned shader programs, invalidates cached uniform locations and compiles lazily on the next render. Built-in programs survive an ordinary reload. Context recreation requires rebuilding **all** programs. Never retain a pointer into the plugin catalog across rescans.
+* `cpueffects` implements CPU pixel operations; codec Datamosh uses packet/proxy work, not just a fragment shader. See the [plugin guide](../shader_plugin_guide.html) for authored shaders.
+
+## 3. Scheduling and persistence
+
+### Playback versus export
+
+The timeline ruler reserves room for an edit. Its minimum length is **not** the playback range. A valid In/Out pair takes precedence; otherwise playback ends at the project duration. Playing from the end restarts at the beginning of the range, and looping a short cut must not play empty ruler space.
+
+1. `AudioEngine` mixes ahead of the PortAudio callback. For normal playback `MainWindow::onPlaybackTimer` samples the audio clock. If the clock stalls it restarts from the current position on the wall clock. Shuttle and silent playback can also use wall time.
+2. `Timecode::FrameGrid` maps sequence seconds to frame slots, including fractional rates. Repeated wakes in a slot can be coalesced. `PreviewPacing` samples skips and submission cost to change the adaptive divisor; this is not the export resolution.
+3. `mainwindow_compositing` evaluates active layers, maps timeline time to source time and requests decoded frames. `previewdecode` handles preview cursors and cancellation. `videoengine` also maintains async frame caches and export prefetch. Check presentation intervals, not just frame numbers. Preview may hold a recent frame; do not substitute a future frame or export a stale preview.
+4. The GL widget draws to the monitor or offscreen targets. Workers must not edit widgets or publish stale results after a seek, scale change, project switch or cancellation. Editable state and GL work remain on the owning UI thread; the PortAudio callback must not decode media or block on it.
+5. `exportdialog` selects destination, range, format and encoder. `MediaExporter` checks source availability and storage, stages output beside the destination, renders the half-open range at full quality, and feeds FFmpeg. On completion it rechecks the destination before publishing. Cancel/error paths restore preview quality, prefetch, playback position and playback state. If publishing fails after encode, follow the message about the retained partial file.
+
+### Stacked playback previews
+
+`StackPreview::overlaps` sweeps visible video clip edges on the sequence clock. `mainwindow_prerender` requests only missing half-open ranges. It uses the export frame preparation path with synchronous decoding and off-screen GL targets, without moving the playhead. `GLWidget` reads the composite as bottom-up straight RGBA before guides or export row flipping. Target size follows the playback quality with a 1920 × 1080 landscape or 1080 × 1920 portrait ceiling. Adaptive uses the full preview ceiling, not a transient monitor divisor.
+
+Each frame is independently seekable in a temporary file (zstd when available, otherwise Qt compression, raw if smaller). The batch is published after flush and a final cancellation check. Playback uses a dedicated GL texture instead of evaluating the layers again. Pausing, editing and exporting use original sources. Changes to the project, media availability, plugins or quality invalidate the cache and cancel in-flight work. The store is session-only, capped at 8 GiB and one million frames; it checks available disk space while writing. See [pre-render usage](../MASKING_AND_LAYERS.md#pre-render-stacked-clips).
+
+### Source lifetime and project switches
+
+A media ID identifies a decoder within the current edit, not a permanent identity for a disk file. The same path can also be missing on one attempt and restored on the next. Clearing only the offline label leaves cached failures in other subsystems.
+
+* On **New** or successful **Open**, the window detaches the prior Source Monitor, invalidates thumbnail and waveform work, clears video decoders and advances the frame-cache epoch. It publishes the new sequence and requests audio reader invalidation. Do not clear the current project’s data just because an attempted open failed.
+* On an **offline retry**, the bin and timeline must be able to ask again for that path. `ThumbnailCache` clears matching queue entries, images and failures. Its worker drops any in-flight result for an expired path and closes its own decoder before processing replacement work. `WaveformCache` detaches cancelled entries, so an old worker cannot repopulate a replacement entry with the same name.
+* The audio mixer owns clip readers. `AudioEngine::invalidateSources()` requests a reset on the mixer thread, not in the PortAudio callback. The request survives coalesced timeline updates. New or restored sources can then open even if an earlier read at the same path failed.
+* Release is asynchronous. The media integration check waits for workers, verifies restored previews and confirms a disposable source can be renamed after New. Teardown also checks that the temporary project can actually be removed.
+
+### Saving and recovery
+
+`Project::save` uses a staged `QSaveFile` write. The editor checks the destination and previous save before replacing an existing project, including its backup. A failed write must not claim a clean edit. Recovery snapshots are separate from the user-selected file. `RecoveryManager` tracks session locks and orphaned snapshots. Recovered work opens unsaved so the editor can choose a new destination. See the [storage table](FILE_GUIDE.md#runtime-storage) before clearing anything.
 
 ## 4. Clip time, speed and audio
 
 ### Time remapping (`core/cliptime.h`)
-A clip plays the source range `[sourceStart, sourceStart + span]`. `ProjectClip::sourceDuration` is the clip's length *on the timeline*; the span follows from its `ClipSpeed`: a constant speed or speed points pinned to **source** times (linear in source time between points, held outside them, clamped to 0.05–20x), plus a reverse flag. `ClipTimeMap` maps both ways exactly (closed-form integral of 1/speed on each linear piece), so every consumer agrees on which footage plays when:
+A moving clip plays from its source in-point up to, but not including, its out-point. `ProjectClip::sourceDuration` is the clip's length *on the timeline*; the span follows from its `ClipSpeed`: a constant speed or speed points pinned to **source** times (linear in source time between points, held outside them, clamped to 0.05–20x), plus a reverse flag. `ClipTimeMap` maps both ways exactly (closed-form integral of 1/speed on each linear piece), so every consumer agrees on which footage plays when:
 
 | Clock | Meaning | Used by |
 | --- | --- | --- |
@@ -78,18 +128,28 @@ A clip plays the source range `[sourceStart, sourceStart + span]`. `ProjectClip:
 | content time | footage seconds from the in-point (`contentAtTimeline`) | clip masks, scans and tracking, clip effect start offsets |
 | source time | seconds in the media file | decoders, gain keys, speed points, waveforms |
 
-Changing a speed keeps the source range and recalculates the duration (`TimelineEdit::setClipSpeeds`, with optional ripple and link groups). Splits, trims, copy/paste and undo carry the speed state; masks and gain keys need no change because they run on content/source time.
+**Reversing a clip.** `ClipTimeMap` maps boundaries. On a reversed clip the first boundary is the source out-point. Asking a decoder for that exact instant can return the next shot or no frame. `MainWindow::pictureSourceTime` requests the preceding picture via `VideoDecoder::frameBefore`. Preview staging, layers, transitions, Match Frame and export use the same rule. A hold remembers which side of a boundary was showing. Do not shift the continuous clock for audio, cuts or keyframes.
+
+**Thumbnails.** The bin and the interior of a continuous filmstrip may share samples rounded to tenths of a second. Clip heads, tails and holds use an exact source time instead. `ThumbnailCache` distinguishes `At` and `Before` at the same timestamp and resolves the latter on its own decoder thread. Timeline thumbnails of generators use `generatorTimeAt` and cache the sampled position and animation span as well as the settings. Rolling and crawling titles use the midpoint of the piece, since the first frame can be empty.
+
+**Changing speed.** `TimelineEdit::setClipSpeeds` plans against the original timeline. Each linked group's old and new ends include unchanged partners. For ripple, each affected row accumulates displacements at those ends. A linked pair following parallel edits takes the greatest **signed** displacement requested by the affected rows, not their sum. This leaves room for the longer row and preserves the pair’s relative timing. Reject new overlaps, negative starts or moves onto locked content before applying any changes. Clip effect keys follow their footage first, then move with the clip.
+
+The window passes the sequence frame duration to speed, rate stretch, trim and attribute edits. A frame hold has no moving source span: change its length by trimming, not with Speed/Duration. Explicitly selecting music alongside picture does not create a link. Link edits check the tracks of the existing partners too, even if only one side is selected. A speed-curve gesture records one undo step on the first successful change, not when the drag starts.
+
+**Editing the in-point.** Motion, opacity, clip masks and delayed clip effects use the in-point as their origin. Trimming or slipping can put control keys before it. Keep those signed times when saving so extending a trim restores the curve. For a delayed effect trimmed to or past its start, `startBeforeIn` stores the hidden lead-in, including zero at an exact cut. An absent field with zero offset still means an effect covering the whole clip. A split can compact a linear segment at the boundary; eased segments retain the adjacent keys their tangents need. Off-clip control keys still shape the picture but are not navigation targets. `ClipTime::visibleKey` excludes the timeline out-point in either playback direction. Gain keys remain pinned to source time.
+
+**Pasting layers.** Allocate destination rows by source layer, not by the first clip to play. Resolve video before audio because adding a video row changes audio row indices. Insert Paste must make space on the same rows it will populate.
 
 ### Volume automation (`core/clipenvelope.h`)
-One envelope per clip: `gain(u) = dB->linear(level) x fadeIn(u) x fadeOut(u)`. The level is the clip volume, or keyframes (dB, pinned to source time, straight or eased). Fades are attached to the clip edges (linear or equal power) and keep a hidden "outside" part after a split so both halves continue the original ramp. The timeline draws, preview plays and export renders this same function. Track volume and solo/mute are resolved when `AudioTimeline::build` turns tracks into segments; the master gain is applied after mixing.
+One envelope per clip: $g(u) = 10^{L(u)/20} f_{\mathrm{in}}(u) f_{\mathrm{out}}(u)$. The level is the clip volume, or keyframes (dB, pinned to source time, straight or eased). Fades are attached to the clip edges (linear or equal power) and keep a hidden "outside" part after a split so both halves continue the original ramp. The timeline draws, preview plays and export renders this same function. Track volume and solo/mute are resolved when `AudioTimeline::build` turns tracks into segments; the master gain is applied after mixing.
 
 ### Audio rendering (`engine/audiovoice.*`, `engine/audioengine.*`)
 * `ClipVoice` per clip: sequential reads at normal speed; varispeed resampling with a Kaiser-windowed sinc whose cutoff drops to 1/speed when faster than normal; or WSOLA time-stretch (32 ms Hann grains every 16 ms, positioned by normalized cross-correlation within ±8 ms, every grain anchored on the time map so nothing drifts). Gain and positions are evaluated on a 16-frame grid that starts at the clip's first frame, so results never depend on block size or seek position.
-* `AudioMixer` sums voices per track (track peaks) then all tracks (master peaks). Preview runs it on the mixer thread in 256-frame blocks; export runs it in 4096-frame blocks via `renderSoundtrack` and pipes the result to FFmpeg as raw float audio for AAC encoding. Both produce bit-identical samples (tested).
+* `AudioMixer` sums voices per track (track peaks) then all tracks (master peaks). Preview runs it on the mixer thread in 256-frame blocks; export runs it in 4096-frame blocks via `renderSoundtrack` and stages raw float audio for FFmpeg. Preview and export share the mixer; codec output is not bit-identical to the original PCM.
 * `AudioEngine`: the mixer thread fills a 64-block ring (~340 ms) ahead of the playhead. The PortAudio callback only copies blocks, applies the master gain (ramped), de-clicks every discontinuity (2.5 ms crossfade or fade from the last sample), publishes meters and the audio clock. A new generation (play, seek) starts only when two callbacks of it are queued. Timeline edits while playing keep ~43 ms of queued audio and re-render the rest ("soft flush"), so automation changes are heard almost immediately without a gap.
 
 ### Waveforms (`engine/waveformcache.*`)
-Each media file is decoded once in the background at its own sample rate into a min/max pyramid (256 to 65536 frames per bucket, 16-bit). The timeline maps every pixel column through the clip's time map to a source range and reads the coarsest level finer than that range; peaks are published while decoding.
+Waveform workers decode each requested source at its own sample rate into a min/max pyramid (256 to 65536 frames per bucket, 16-bit). The timeline maps every pixel column through the clip's time map to a source range and reads the coarsest level finer than that range; peaks are published while decoding.
 
 ## 5. Compositing, Motion and generated clips
 
@@ -104,6 +164,8 @@ Video tracks stack bottom to top. For the time being shown, `updateCompositeLaye
 ### Generated clips (`engine/generators.*`, `ui/components/generatorpanel.*`)
 Text, Color Matte / Black Video, Bars, Counting Leader and Adjustment Layer clips have `ProjectClip::generator` and `generatorSettings` instead of a media file. Their picture is drawn with QPainter at the sequence frame size into a decoder-layout frame (cached; animated ones per 1/60 s), so effects, masks, Motion, transitions and export treat them like footage. Text supports font, size (px at 1080 lines), bold/italic/underline, fill, alignment, position, tracking, line spacing, stroke, soft shadow, background box, and roll/crawl. Effect Controls shows the settings of the selected generated clip; edits are coalesced into one undo step per gesture and a name derived from the text follows it.
 
+The first cut, trim, slip or frame hold pins the generated clip's original source origin and span. Both pieces keep those optional project fields (`generatorOrigin`, `generatorSpan`); `generatorTimeAt` evaluates the same roll, crawl or countdown phase across a cut. Older projects without these fields use the local clip range until edited. This cannot reconstruct the timing of a title already split and saved by an older build.
+
 ### Effects and transitions
 Shader plugins (`plugins/**/*.frag`) may declare `// @passes N` (multi-pass effects such as Gaussian Blur and Glow receive `passIndex`, `passCount` and `originalTexture`), `// @strict` (every parameter must visibly change the output; checked by `test_render_masks`) and `// @identity` (the defaults leave the picture unchanged). The library covers Premiere's standard categories (color correction, blur & sharpen, distortion, stylize, keying, noise & grain, generate) and transition families (dissolve, wipe, slide, iris, page peel, 3D motion); every transition is checked to be exact at progress 0 and 1. Sequence > Apply Default Video Transition (Shift+D) adds a Cross Dissolve at the nearest edit.
 
@@ -116,7 +178,7 @@ Shader plugins (`plugins/**/*.frag`) may declare `// @passes N` (multi-pass effe
 ### Saved layouts
 Window layouts are saved with the list of panels they contain. Panels added to Z after a layout was saved are placed in their default group (tabbed with the Inspector) instead of being stacked into whatever space is left.
 
-## 7. Analysis, captions, color and mixing tools
+## 7. Editing and analysis reference
 
 * **Scene Edit Detection** (`engine/scenedetect.*`): decodes the clip's source range at a reduced size and compares consecutive frames by a 3-channel histogram distance plus mean-luma change; a cut is a frame whose distance is far above the recent local level (adaptive threshold, minimum gap between cuts), so camera motion and flashes within a shot are not cuts. The editor cuts linked clips at the cuts (latest first, one undo step) and/or adds "Scene N" markers. The analysis runs on a worker thread behind a cancellable progress dialog (`runWithProgress` in `ui/mainwindow_media.cpp`).
 * **Warp Stabilizer** (`engine/stabilizer.*`): tracks corner features frame to frame (OpenCV `goodFeaturesToTrack` + template matching), fits a RANSAC similarity per frame, integrates the camera path, smooths it with a Gaussian of the chosen smoothness and computes the correction plus the scale that hides the moving borders (auto-scale). The result is written as per-frame Step keyframes on the clip's Motion (Position, Rotation, Scale; anchor centred), so preview and export apply it with the normal compositing path and it can be edited or removed like any Motion keyframe.
@@ -147,3 +209,7 @@ Window layouts are saved with the list of panels they contain. Panels added to Z
 * **Delete Empty Tracks** (Sequence menu, `TimelineEdit::deleteEmptyTracks`): unlocked tracks without clips, transitions or layer effects/masks are removed, keeping one track of a type when all of that type are empty; one undo step.
 * **Snapping playhead**: Shift while scrubbing on the ruler (or dragging the playhead) snaps to clip edges, markers and In/Out within the snap distance.
 * **Remove Silence** (`core/silence.h`, clip menu on audio clips): the selected clips are rendered alone; RMS levels in 20 ms windows below the threshold for at least the minimum length are silence, shortened by the padding on each side and limited to the clips; each range is extracted (latest first) from every unlocked sync-locked track (`extractRange`), so linked picture is cut with the sound and later clips close up. One undo step.
+
+## 8. Verification boundaries
+
+[Windows test modes and prerequisites](../building/BUILDING.md) describe the `z_tests` target, CTest and focused editor runs. `test_editor` compiles the editor sources except the application entry point. It uses its own settings, generated fixtures and a real window. Where available it also edits a copy of the repository demo, reopens it, exports a range and checks decoded pixels and audio length. A key event test catches conflicts a direct action trigger cannot. The render suite needs desktop OpenGL. Optional model tests, audible device checks, release packaging, platform launch and benchmarks are distinct from a green default CTest result.

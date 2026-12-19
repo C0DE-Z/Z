@@ -1,43 +1,49 @@
 #include "media/exportencoder.h"
 
-#include <QCoreApplication>
-#include <QDir>
-#include <QFileInfo>
+#include "media/ffmpegprocess.h"
+#include <QElapsedTimer>
 #include <QProcess>
 #include <algorithm>
 #include <mutex>
 
 namespace ExportEncoding {
 
-QString ffmpegExecutable() {
-#ifdef _WIN32
-    const QString bundled = QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe");
-    return QFileInfo(bundled).isFile() ? bundled : QStringLiteral("ffmpeg.exe");
-#else
-    return QStringLiteral("ffmpeg");
-#endif
-}
-
-bool nvencAvailable(const QString& ffmpegPath) {
-    static std::once_flag once;
-    static bool available = false;
-    std::call_once(once, [&] {
-        QProcess probe;
-        probe.setProcessChannelMode(QProcess::MergedChannels);
-        probe.start(ffmpegPath, {"-hide_banner", "-loglevel", "error", "-f", "lavfi",
-            "-i", "color=c=black:s=256x144:d=0.1", "-frames:v", "2", "-c:v", "h264_nvenc", "-f", "null", "-"});
-        available = probe.waitForFinished(8000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0;
-    });
-    return available;
-}
-
 int nvencCqForCrf(int crf) {
     return std::clamp(crf + 1, 0, 51);
 }
 
-bool resolveNvenc(ExportEncoder choice, bool preserveAlpha, const QString& ffmpegPath) {
+bool resolveNvenc(ExportEncoder choice, bool preserveAlpha, const QString& ffmpegPath,
+                  const std::function<bool()>& cancelled) {
     if (preserveAlpha || choice == ExportEncoder::X264) return false;
-    return nvencAvailable(ffmpegPath);
+    static std::mutex cacheMutex;
+    static QString tested;
+    static bool available = false;
+    {
+        std::lock_guard lock(cacheMutex);
+        if (!tested.isEmpty() && tested == ffmpegPath) return available;
+    }
+
+    QProcess probe;
+    probe.setProcessEnvironment(FFmpegProcess::environment());
+    probe.setProcessChannelMode(QProcess::MergedChannels);
+    QElapsedTimer timer;
+    timer.start();
+    probe.start(ffmpegPath, {"-hide_banner", "-loglevel", "error", "-f", "lavfi",
+        "-i", "color=c=black:s=256x144:d=0.1", "-frames:v", "2", "-c:v", "h264_nvenc", "-f", "null", "-"});
+    while (probe.state() != QProcess::NotRunning) {
+        if ((cancelled && cancelled()) || timer.elapsed() >= 8000) {
+            probe.kill();
+            probe.waitForFinished(1000);
+            return false;
+        }
+        probe.waitForFinished(30);
+    }
+    // Cancellation or a transient process failure must not poison the next export.
+    if (probe.error() == QProcess::FailedToStart || probe.exitStatus() != QProcess::NormalExit) return false;
+    std::lock_guard lock(cacheMutex);
+    tested = ffmpegPath;
+    available = probe.exitCode() == 0;
+    return available;
 }
 
 qint64 bytesPerFrame(const EncoderSpec& spec) {

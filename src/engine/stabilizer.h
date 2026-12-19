@@ -1,17 +1,7 @@
 #ifndef STABILIZER_H
 #define STABILIZER_H
 
-// Stabilizer (Premiere's Warp Stabilizer, "Position" and "Position, Scale,
-// Rotation" methods): measures the camera shake in a stretch of footage and
-// returns, for every frame, the Motion correction that keeps the picture on a
-// smoothed path, plus the scale that hides the moving borders.
-//
-// Every frame is decoded in order on its own software decoder (about 480 px
-// wide). Corner features of the previous frame are found again in the next
-// one by normalised cross-correlation in a small search window; a robust
-// (RANSAC) similarity transform between the two gives the frame's movement,
-// rotation and zoom. The accumulated path is smoothed with a Gaussian, and
-// the difference is the correction. Only OpenCV core/imgproc are needed.
+// Correct only the difference between the measured and smoothed camera paths.
 
 #include <functional>
 #include <string>

@@ -1,10 +1,6 @@
 #ifndef LABELUI_H
 #define LABELUI_H
 
-// Shared UI for label colours: swatch icons and the "Label" / "Color" menus
-// used by tracks, clips, markers and masks (see core/labels.h).
-// Include it before any file-local `#define QColor ...`.
-
 #include "core/labels.h"
 
 #include <QAction>
@@ -46,9 +42,7 @@ inline QIcon swatch(const QColor& fill, bool dimmed = false, int size = 12) {
     return QIcon(pixmap);
 }
 
-// Fills `menu` with the sixteen label colours (the current one checked),
-// after a "default" entry when `defaultText` is set, and a "Custom…" entry.
-// Maps each action to its colour: "" for the default, "custom" for Custom….
+// An empty colour means default; "custom" opens the picker.
 inline QMap<QAction*, QString> addColorActions(QMenu* menu, const std::string& current,
     const QString& defaultText = QString(), const QColor& defaultColor = QColor()) {
     QMap<QAction*, QString> actions;
@@ -77,8 +71,7 @@ inline QMap<QAction*, QString> addColorActions(QMenu* menu, const std::string& c
     return actions;
 }
 
-// The colour behind `chosen`: "" (the default) or "#RRGGBB". Custom… asks
-// with a colour dialog. Nothing chosen or the dialog cancelled: nullopt.
+// Empty means default. Cancellation returns nullopt.
 inline std::optional<std::string> resolve(QWidget* parent, QAction* chosen, const QMap<QAction*, QString>& actions,
     const std::string& current, const QString& title) {
     if (!chosen || !actions.contains(chosen)) return std::nullopt;

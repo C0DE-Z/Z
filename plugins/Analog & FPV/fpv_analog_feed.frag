@@ -79,7 +79,7 @@ void main() {
 
     // 6. Rolling horizontal static bars (adjacent channel bleed)
     float barPhase = fract(lensUV.y * 2.5 - time * 0.9);
-    float barMask = smoothstep(0.0, 0.12, barPhase) * smoothstep(0.4, 0.18, barPhase);
+    float barMask = smoothstep(0.0, 0.12, barPhase) * (1.0 - smoothstep(0.18, 0.4, barPhase));
     float barNoise = hash12(lensUV * 260.0 + fract(time * 43.0));
     float barStatic = barMask * channelNoise;
 
@@ -102,7 +102,7 @@ void main() {
     videoCol = mix(videoCol, vec3(barNoise), barStatic * 0.85);
 
     // Stage d: failsafe territory (mostly snow, brief glimpses of video)
-    float failsafeGlimpse = step(0.92, hash11(floor(time * 9.0))) * smoothstep(0.98, 0.8, loss);
+    float failsafeGlimpse = step(0.92, hash11(floor(time * 9.0))) * (1.0 - smoothstep(0.8, 0.98, loss));
     float nearTotalLoss = smoothstep(0.8, 1.0, loss);
     videoCol = mix(videoCol, vec3(snowFine), nearTotalLoss * (1.0 - failsafeGlimpse * 0.35));
 

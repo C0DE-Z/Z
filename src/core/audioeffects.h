@@ -1,17 +1,7 @@
 #ifndef AUDIOEFFECTS_H
 #define AUDIOEFFECTS_H
 
-// Audio effects on tracks and on the master (Premiere's track effects in the
-// Audio Track Mixer): the saved description. The DSP lives in
-// engine/audiofx.* and runs in the shared mixer, so playback, export and
-// loudness measurement hear the same thing. A track's chain runs on the sum
-// of its clips, after the track's volume and pan (both applied per clip);
-// the master chain runs on the sum of all tracks, before the master fader.
-// Effects that delay their output (the limiter's look-ahead, DeNoise's
-// analysis window) are compensated by the mixer: their track is rendered
-// that much earlier, so it stays in sync with the other tracks and the picture.
-//
-// Ids and parameter keys are stored in project files: never change them.
+// Project files depend on these effect IDs and parameter keys.
 
 #include <QJsonArray>
 #include <QJsonObject>

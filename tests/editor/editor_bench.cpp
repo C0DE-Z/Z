@@ -1,12 +1,4 @@
-// Editing-experience benchmarks: preview playback, seeking, scrubbing,
-// timeline interaction and project open/save, measured on the real
-// MainWindow. Results are CSV files in <outDir>; analysis lives in
-// tests/editor/analyze_editor_bench.py.
-//
-//   editor_bench <mediaDir> <outDir> [scenario ...]
-//   scenarios: open playback seek scrub params quality timeline save (default: all)
-//
-// Set Z_AUDIO_MUTED=1 so playback benchmarks don't play sound.
+// Set Z_AUDIO_MUTED=1 for silent playback benchmarks.
 
 #include "editor_harness.h"
 
@@ -27,7 +19,6 @@
 #include <QFileDialog>
 #include <QDialog>
 #include <QCheckBox>
-#include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
@@ -246,7 +237,7 @@ Projects buildProjects(const QString& mediaDir, const QString& sourceVideo, cons
         t.clips.push_back(makeClip(clip720, "clip_720", 0.0, 29.0, 0.0));
         p.small = writeProject(projectDir + "/small.json", {t});
     }
-    if (QFileInfo::exists(sourceVideo)) {
+    if (!sourceVideo.isEmpty() && QFileInfo(sourceVideo).isFile()) {
         TimelineTrack t = videoTrack(1);
         t.clips.push_back(makeClip(sourceVideo, "clip_long", 0.0, 1317.0, 0.0));
         p.longClip = writeProject(projectDir + "/long.json", {t});
@@ -338,8 +329,6 @@ double percentile(std::vector<double> values, double p) {
     const size_t index = std::min(values.size() - 1, static_cast<size_t>(std::ceil(p * values.size())) - (p > 0 ? 1 : 0));
     return values[index];
 }
-
-// ---------------------------------------------------------------- scenarios
 
 void benchOpen(EditorHarness& h, const Projects& p, const QString& outDir) {
     Csv csv(outDir + "/project_open.csv", "project,attempt,kind,open_ms,ok,tracks,clips,json_bytes,max_ui_gap_ms");
@@ -748,8 +737,6 @@ void benchPaintCensus(EditorHarness& h, const Projects& p, const QString& outDir
     }
 }
 
-// Renders regions of the timeline to PNG files (used to check that paint
-// optimisations leave the pixels unchanged) and times full repaints.
 void benchTimelineGrab(EditorHarness& h, const Projects& p, const QString& outDir, const TimedApplication& app) {
     if (!h.openProject(p.large)) return;
     Timeline* timeline = h.timeline();
@@ -822,11 +809,9 @@ int processThreadCount() {
 }
 #endif
 
-// Long session: playback, seeks, scrubs, edits with undo, parameter changes,
-// quality switches and autosaves in a loop, sampling resources every 30 s.
 void benchSoak(EditorHarness& h, const Projects& p, const QString& outDir) {
     const double minutes = qEnvironmentVariableIsSet("Z_SOAK_MINUTES") ? qEnvironmentVariable("Z_SOAK_MINUTES").toDouble() : 10.0;
-    Csv csv(outDir + "/soak.csv", "elapsed_s,cycles,private_mb,working_set_mb,handles,threads,cache_frames,max_ui_gap_ms,ui_gaps_over_100ms,exact,late,sync,deferred,watchdog");
+    Csv csv(outDir + "/soak.csv", "elapsed_s,cycles,private_mb,working_set_mb,handles,threads,cache_frames,max_ui_gap_ms,ui_gaps_over_100ms,exact,late,sync,deferred,held,clock_skips,missing,coalesced");
     std::mt19937 rng(99);
     QElapsedTimer total;
     total.start();
@@ -906,7 +891,8 @@ void benchSoak(EditorHarness& h, const Projects& p, const QString& outDir) {
             const auto stats = h.previewStats();
             csv.row(total.elapsed() / 1000.0, cycles, privateMb, workingSetMb, static_cast<qint64>(handles), threads,
                 VideoEngine::instance().getCacheFrameCount(), maxGap, over100, stats.exact, stats.nearest,
-                stats.synchronous, stats.deferred, stats.watchdogDecodes);
+                stats.synchronous, stats.deferred, static_cast<qint64>(stats.held),
+                static_cast<qint64>(stats.skippedClock), stats.missing, static_cast<qint64>(stats.coalesced));
             h.startHeartbeat(); // per-interval UI gap statistics
         }
     }
@@ -914,8 +900,6 @@ void benchSoak(EditorHarness& h, const Projects& p, const QString& outDir) {
 }
 
 
-// Full-length export through the real dialogs (settings dialog, file
-// dialog, progress, completion message) with the 21:57 source.
 void benchFullExport(EditorHarness& h, const Projects& p, const QString& outDir, const TimedApplication& app) {
     if (p.longClip.isEmpty() || !h.openProject(p.longClip)) return;
     Csv csv(outDir + "/full_export.csv", "encoder,output,seconds,frames_expected,dialogs");
@@ -926,7 +910,10 @@ void benchFullExport(EditorHarness& h, const Projects& p, const QString& outDir,
     const double partialSeconds = qEnvironmentVariable("Z_FULL_EXPORT_SECONDS").toDouble();
     const QString output = outDir + QString("/full_export_%1%2.mp4").arg(encoderName,
         partialSeconds > 0.0 ? QString("_%1s").arg(partialSeconds) : QString());
-    QFile::remove(output);
+    if (QFileInfo::exists(output)) {
+        std::fprintf(stderr, "[editor_bench] Choose a new output folder; export already exists.\n");
+        return;
+    }
     h.setDialogHandler([&](QWidget* modal) {
         if (auto* fileDialog = qobject_cast<QFileDialog*>(modal)) {
             fileDialog->setDirectory(QFileInfo(output).absolutePath());
@@ -935,28 +922,19 @@ void benchFullExport(EditorHarness& h, const Projects& p, const QString& outDir,
             return true;
         }
         if (qobject_cast<QProgressDialog*>(modal)) return true;
-        if (auto* box = qobject_cast<QMessageBox*>(modal)) {
-            if (box->windowTitle() == "Export Complete") {
-                for (QAbstractButton* button : box->buttons()) {
-                    if (box->buttonRole(button) == QMessageBox::RejectRole) {
-                        button->click();
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
+        if (qobject_cast<QMessageBox*>(modal)) return false;
         if (auto* dialog = qobject_cast<QDialog*>(modal)) {
-            if (dialog->windowTitle() != "Export Video") return false;
-            for (QComboBox* combo : dialog->findChildren<QComboBox*>()) {
-                if (combo->itemText(0).startsWith("Auto")) combo->setCurrentIndex(combo->findData(encoderValue));
-                if (combo->itemText(0).startsWith("Source")) combo->setCurrentIndex(0);
-                if (combo->itemText(0).startsWith("Entire")) combo->setCurrentIndex(partialSeconds > 0.0 ? 1 : 0);
+            if (dialog->objectName() != "exportOptions") return false;
+            auto* encoder = dialog->findChild<QComboBox*>("exportEncoder");
+            auto* range = dialog->findChild<QComboBox*>("exportRange");
+            auto* preset = dialog->findChild<QComboBox*>("exportPreset");
+            if (!encoder || !range || !preset || (partialSeconds > 0.0 && range->count() < 2)) {
+                dialog->reject();
+                return true;
             }
-            for (QCheckBox* box : dialog->findChildren<QCheckBox*>()) {
-                if (box->text().contains("Audio")) box->setChecked(true);
-                if (box->text().contains("transparency")) box->setChecked(false);
-            }
+            preset->setCurrentIndex(preset->findData("match"));
+            encoder->setCurrentIndex(encoder->findData(encoderValue));
+            range->setCurrentIndex(partialSeconds > 0.0 ? 1 : 0);
             dialog->accept();
             return true;
         }
@@ -1011,8 +989,7 @@ int main(int argc, char** argv) {
     QStringList scenarios;
     for (int i = 3; i < argc; ++i) scenarios << argv[i];
     auto wants = [&](const QString& name) { return scenarios.isEmpty() || scenarios.contains(name); };
-    const QString sourceVideo = qEnvironmentVariable("Z_BENCH_SOURCE_VIDEO",
-        "C:/Users/melon/Videos/2026-11-06 16-42-25.mp4");
+    const QString sourceVideo = qEnvironmentVariable("Z_BENCH_SOURCE_VIDEO");
 
     ThemeManager::instance().initialize(app);
     MainWindow window;

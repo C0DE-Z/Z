@@ -1,4 +1,7 @@
 #include "mainwindow.h"
+#include "ui/editorcontrols.h"
+#include "ui/dialoglayout.h"
+#include "ui/thememanager.h"
 #include <QStandardItemModel>
 #include "core/effectmasks.h"
 #include "core/appstate.h"
@@ -19,6 +22,7 @@
 #include <QPushButton>
 #include <QInputDialog>
 #include <QLineEdit>
+#include <QPainter>
 #include <QTreeWidgetItemIterator>
 #include <QFrame>
 #include <QGridLayout>
@@ -37,9 +41,32 @@
 #include <QLabel>
 #include <functional>
 
+namespace {
+// Paint guidance instead of inserting a dummy row. Selection and drag indices
+// must still address only real effects, masks or detections.
+class GuidedList final : public QListWidget {
+public:
+    GuidedList(QWidget* parent, const QString& name, const QString& hint) : QListWidget(parent) {
+        setAccessibleName(name);
+        setAccessibleDescription(hint);
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override {
+        QListWidget::paintEvent(event);
+        if (count() || accessibleDescription().isEmpty()) return;
+        QPainter painter(viewport());
+        const auto area = viewport()->rect().marginsRemoved(QMargins(8, 4, 8, 4));
+        painter.setPen(ThemeManager::instance().palette().inkMuted);
+        painter.drawText(area, Qt::AlignCenter | Qt::TextWordWrap, accessibleDescription());
+    }
+};
+} // namespace
+
 void MainWindow::createDocks() {
     setDockNestingEnabled(true);
     setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowTabbedDocks | QMainWindow::AllowNestedDocks | QMainWindow::GroupedDragging);
+    setAnimated(!ThemeManager::instance().reducedMotion());
     setTabPosition(Qt::AllDockWidgetAreas, QTabWidget::North);
 
     auto makePanel = [this](const QString& title, const QString& id, QWidget* content, Qt::DockWidgetArea area) {
@@ -47,7 +74,8 @@ void MainWindow::createDocks() {
         dock->setObjectName(id);
         dock->setAllowedAreas(Qt::AllDockWidgetAreas);
         dock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
-        dock->setWidget(content);
+        const bool needsScroll = id == "panelProject" || id == "panelEffects" || id == "panelActiveEffects";
+        dock->setWidget(needsScroll ? DialogLayout::scrollPage(content, id + "Scroll") : content);
         addDockWidget(area, dock);
         panelDocks.append(dock);
         return dock;
@@ -63,31 +91,34 @@ void MainWindow::createDocks() {
     mediaPool = new MediaPool(projectTab);
     connect(mediaPool, &MediaPool::mediaActivated, this, &MainWindow::openInSourceMonitor);
     connect(mediaPool, &MediaPool::removeUnusedRequested, this, &MainWindow::removeUnusedMedia);
-    connect(mediaPool, &MediaPool::fileDropped, this, [this](const QString& filePath) {
-        importMediaFile(filePath);
+    connect(mediaPool, &MediaPool::filesDropped, this, [this](const QStringList& paths) {
+        importMediaFiles(paths);
     });
     connect(mediaPool, &MediaPool::importRequested, this, &MainWindow::importVideo);
     projectLayout->addWidget(mediaPool, 1);
 
     trackControl = new TrackControl(projectTab);
-    connect(trackControl, &TrackControl::trackSelected, this, [this](int row) { selectTrackIndex(row); });
-    auto addTrack = [this](TimelineTrackType type) {
-        TimelineTrack track;
-        track.id = static_cast<int>(Project::instance().getTracks().size()) + 1;
-        track.name = (type == TimelineTrackType::Audio ? "Audio " : "Video ") + std::to_string(track.id);
-        track.type = type;
-        AppState::instance().pushUndoState();
-        Project::instance().getTracks().push_back(track);
+    const auto chooseTrack = [this](int row) {
+        const auto at = TimelineEdit::findClip(Project::instance().getTracks(), selectedClipId.toStdString());
+        if (at && at.track != row) {
+            timelinePanel->clearSelection();
+            selectedClipId.clear();
+        }
+        selectTrackIndex(row);
+    };
+    connect(trackControl, &TrackControl::trackSelected, this, chooseTrack);
+    auto addTrack = [this, chooseTrack](TimelineTrackType type) {
+        AppState::instance().pushUndoState(type == TimelineTrackType::Video ? "Add video track" : "Add audio track");
+        const int row = TrackLayout::add(Project::instance().getTracks(), type);
         refreshTrackList();
-        selectTrackIndex(static_cast<int>(Project::instance().getTracks().size()) - 1);
+        chooseTrack(row);
+        timelinePanel->revealTrack(row);
     };
     connect(trackControl, &TrackControl::newVideoTrackRequested, this, [addTrack]() { addTrack(TimelineTrackType::Video); });
     connect(trackControl, &TrackControl::newAudioTrackRequested, this, [addTrack]() { addTrack(TimelineTrackType::Audio); });
     connect(trackControl, &TrackControl::moveUpRequested, this, [this]() { moveSelectedTrack(-1); });
     connect(trackControl, &TrackControl::moveDownRequested, this, [this]() { moveSelectedTrack(1); });
     connect(trackControl, &TrackControl::deleteTrackRequested, this, [this]() { deleteSelectedTrack(); });
-    connect(trackControl, &TrackControl::cutClipRequested, this, [this]() { cutClipAtPlayhead(); });
-    connect(trackControl, &TrackControl::deleteClipRequested, this, [this]() { deleteSelectedClip(); });
     connect(trackControl, &TrackControl::hideToggleRequested, this, [this]() { toggleSelectedTrackHidden(); });
     connect(trackControl, &TrackControl::lockToggleRequested, this, [this]() { toggleSelectedTrackLocked(); });
     connect(trackControl, &TrackControl::muteToggleRequested, this, [this]() { toggleSelectedTrackMuted(); });
@@ -102,7 +133,10 @@ void MainWindow::createDocks() {
     leftPanels << makePanel("Project", "panelProject", projectTab, Qt::LeftDockWidgetArea);
 
     effectsBrowser = new EffectsBrowser(sidebarTabs);
-    connect(effectsBrowser, &EffectsBrowser::effectDoubleClicked, this, &MainWindow::onEffectSelected);
+    effectsBrowser->getTreeWidget()->setAnimated(isAnimated());
+    connect(effectsBrowser, &EffectsBrowser::effectRequested, this, &MainWindow::onEffectSelected);
+    connect(effectsBrowser, &EffectsBrowser::scopeRequested, this, &MainWindow::setLayerScope);
+    connect(effectsBrowser, &EffectsBrowser::activeEffectsRequested, this, [this] { revealPanel("panelActiveEffects"); });
     leftPanels << makePanel("Effects", "panelEffects", effectsBrowser, Qt::LeftDockWidgetArea);
 
     QWidget* activeContainer = new QWidget(sidebarTabs);
@@ -110,7 +144,7 @@ void MainWindow::createDocks() {
     QVBoxLayout* activeLayout = new QVBoxLayout(activeContainer);
     activeLayout->setContentsMargins(8, 8, 8, 8);
     const auto makeScopeCombo = [this](QWidget* parent) {
-        auto* combo = new QComboBox(parent);
+        auto* combo = new EffectTargetCombo(parent);
         combo->addItem("Clip");
         combo->addItem("Layer (whole track)");
         combo->setItemData(0, "Edit the selected clip's own effects and masks", Qt::ToolTipRole);
@@ -126,73 +160,110 @@ void MainWindow::createDocks() {
     effectScopeCombo = makeScopeCombo(activeContainer);
     effectScopeRow->addWidget(effectScopeCombo, 1);
     activeLayout->addLayout(effectScopeRow);
-    activeEffectsList = new QListWidget(activeContainer);
-    connect(activeEffectsList, &QListWidget::itemDoubleClicked, this, &MainWindow::onActiveEffectSelected);
+    auto* browseEffects = new QPushButton("+ Add effect", activeContainer);
+    browseEffects->setObjectName("browseEffects");
+    connect(browseEffects, &QPushButton::clicked, this, &MainWindow::showEffectsLibrary);
+    activeLayout->addWidget(browseEffects);
+    activeEffectsList = new GuidedList(activeContainer, "Active effects", "Select a video clip, then choose Add effect.");
+    activeEffectsList->setMinimumHeight(74);
+    enableEffectReordering();
+    const auto inspectRow = [this](QListWidgetItem* item) {
+        if (!item) return;
+        onActiveEffectSelected(item);
+        revealPanel("panelInspector");
+    };
+    connect(activeEffectsList, &QListWidget::itemClicked, this, inspectRow);
+    connect(activeEffectsList, &QListWidget::itemActivated, this, inspectRow);
     activeEffectsList->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(activeEffectsList, &QListWidget::customContextMenuRequested, this, &MainWindow::showActiveEffectMenu);
     activeLayout->addWidget(activeEffectsList, 1);
 
     QPushButton* removeEffectButton = new QPushButton("Remove Selected Effect", activeContainer);
-    removeEffectButton->setStyleSheet("QPushButton { background: #32101F; color: #FFB8D2; border: 1px solid #80324F; padding: 6px; font-size: 11px; font-weight: bold; border-radius: 3px; } QPushButton:hover { background: #5C1E38; color: white; border-color: #FF4F91; }");
+    removeEffectButton->setObjectName("removeStackEffect");
+    removeEffectButton->setProperty("zRole", "secondary");
+    removeEffectButton->setEnabled(false);
+    connect(activeEffectsList, &QListWidget::currentRowChanged, removeEffectButton, [this, removeEffectButton](int row) {
+        const auto* layer = currentLayer();
+        removeEffectButton->setEnabled(row >= 0 && layer && !layer->locked);
+    });
     connect(removeEffectButton, &QPushButton::clicked, this, &MainWindow::removeSelectedEffect);
     activeLayout->addWidget(removeEffectButton);
 
     leftPanels << makePanel("Active Effects", "panelActiveEffects", activeContainer, Qt::LeftDockWidgetArea);
 
-    auto* masksTab = new QWidget(sidebarTabs);
-    auto* masksLayout = new QVBoxLayout(masksTab);
-    masksLayout->setContentsMargins(8, 8, 8, 8);
-    masksLayout->setSpacing(7);
-    auto* masksTitle = new QLabel("MASKS", masksTab);
-    masksTitle->setStyleSheet("font-weight: bold; color: #FF72AA; font-size: 11px; letter-spacing: 0.5px;");
-    masksLayout->addWidget(masksTitle);
-    auto* masksHint = new QLabel("Masks combine top to bottom.", masksTab);
-    masksHint->setWordWrap(true);
-    masksHint->setStyleSheet("color: #918B92; font-size: 10px;");
-    masksLayout->addWidget(masksHint);
+    auto* maskPage = new QWidget(sidebarTabs);
+    auto* maskRoot = new QVBoxLayout(maskPage);
+    maskRoot->setContentsMargins(UiMetrics::gap, UiMetrics::inset, UiMetrics::gap, UiMetrics::inset);
+    maskRoot->setSpacing(UiMetrics::gap);
+    auto* masksTitle = new QLabel("MASKS", maskPage);
+    masksTitle->setProperty("zRole", "section");
+    auto* maskHeader = new QHBoxLayout();
+    auto* trackedMaskButton = new QPushButton("Detect subjects…", maskPage);
+    maskHeader->addWidget(masksTitle, 1);
+    maskHeader->addWidget(trackedMaskButton);
+    maskRoot->addLayout(maskHeader);
+    maskGuidance = new QLabel("Masks combine top to bottom.", maskPage);
+    maskGuidance->setWordWrap(true);
+    maskGuidance->setProperty("zRole", "hint");
+    maskRoot->addWidget(maskGuidance);
     auto* maskScopeRow = new QHBoxLayout();
-    maskScopeRow->addWidget(new QLabel("Masks for", masksTab));
-    maskScopeCombo = makeScopeCombo(masksTab);
+    maskScopeRow->addWidget(new QLabel("Masks for", maskPage));
+    maskScopeCombo = makeScopeCombo(maskPage);
     maskScopeRow->addWidget(maskScopeCombo, 1);
-    masksLayout->addLayout(maskScopeRow);
+    maskRoot->addLayout(maskScopeRow);
 
     auto* drawRow = new QHBoxLayout();
-    customMaskShapeCombo = new QComboBox(masksTab);
+    customMaskShapeCombo = new EffectTargetCombo(maskPage);
     customMaskShapeCombo->addItem("Rectangle", static_cast<int>(MaskShapeType::Rectangle));
     customMaskShapeCombo->addItem("Ellipse", static_cast<int>(MaskShapeType::Ellipse));
     customMaskShapeCombo->addItem("Polygon", static_cast<int>(MaskShapeType::Polygon));
     customMaskShapeCombo->addItem("Pen (Bézier)", static_cast<int>(MaskShapeType::Bezier));
     customMaskShapeCombo->addItem("Freehand", -1);
-    customMaskShapeCombo->setToolTip("Mask tool");
-    auto* addMaskButton = new QPushButton("Draw", masksTab);
-    addMaskButton->setToolTip("Draw a new mask in Preview (Esc cancels)");
+    customMaskShapeCombo->setAccessibleName("Mask shape");
+    customMaskShapeCombo->setToolTip("Choose a shape, then click Draw and drag in Preview.");
+    customMaskDrawButton = new QPushButton("Draw", maskPage);
+    customMaskDrawButton->setToolTip("Draw a new mask in Preview (Esc cancels)");
     drawRow->addWidget(customMaskShapeCombo, 1);
-    drawRow->addWidget(addMaskButton);
-    masksLayout->addLayout(drawRow);
-    connect(addMaskButton, &QPushButton::clicked, this, &MainWindow::createCustomMask);
+    drawRow->addWidget(customMaskDrawButton);
+    maskRoot->addLayout(drawRow);
+    connect(customMaskDrawButton, &QPushButton::clicked, this, &MainWindow::createCustomMask);
 
-    customMaskList = new QListWidget(masksTab);
+    customMaskList = new GuidedList(maskPage, "Masks", "Select a video clip, choose a shape and click Draw.");
     customMaskList->setMinimumHeight(80);
-    customMaskList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 4px; }");
-    masksLayout->addWidget(customMaskList, 1);
+    maskRoot->addWidget(customMaskList, 1);
     connect(customMaskList, &QListWidget::currentRowChanged, this, [this](int) { selectCustomMask(); });
     connect(customMaskList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) { renameSelectedCustomMask(); });
     customMaskList->setContextMenuPolicy(Qt::CustomContextMenu);
-    customMaskList->setToolTip("Double-click to rename. Right-click for color, enable, duplicate and delete.");
+    customMaskList->setTextElideMode(Qt::ElideMiddle);
     connect(customMaskList, &QListWidget::customContextMenuRequested, this, &MainWindow::showMaskListMenu);
 
+    // Keep creation and subject detection available without displaying the
+    // previous mask's values when there is no selected mask to edit.
+    auto* masksTab = new QWidget(maskPage);
+    maskSelectionTools = masksTab;
+    masksTab->setObjectName("maskSelectionTools");
+    maskRoot->addWidget(masksTab);
+    auto* masksLayout = new QVBoxLayout(masksTab);
+    masksLayout->setContentsMargins(0, 0, 0, 0);
+    masksLayout->setSpacing(UiMetrics::gap);
+
     auto* listButtons = new QHBoxLayout();
+    listButtons->setSpacing(UiMetrics::tight);
     const auto makeSmallButton = [masksTab, listButtons](const QString& text, const QString& tip) {
         auto* button = new QPushButton(text, masksTab);
         button->setToolTip(tip);
+        button->setAccessibleName(text.isEmpty() ? tip : text);
+        button->setProperty("zRole", "compact");
         listButtons->addWidget(button);
         return button;
     };
     auto* duplicateMaskButton = makeSmallButton("Duplicate", "Duplicate mask");
     auto* maskColorButton = makeSmallButton("Color", "Mask color: its outline in Preview and its chip in the panels");
     maskColorButton->setObjectName("maskColorButton");
-    auto* maskUpButton = makeSmallButton("▲", "Move up (combines earlier)");
-    auto* maskDownButton = makeSmallButton("▼", "Move down (combines later)");
+    auto* maskUpButton = makeSmallButton({}, "Move up (combines earlier)");
+    maskUpButton->setIcon(VectorIcon::create(VectorIcon::Type::MoveUp));
+    auto* maskDownButton = makeSmallButton({}, "Move down (combines later)");
+    maskDownButton->setIcon(VectorIcon::create(VectorIcon::Type::MoveDown));
     auto* removeMaskButton = makeSmallButton("Delete", "Delete mask");
     masksLayout->addLayout(listButtons);
     connect(maskColorButton, &QPushButton::clicked, this, [this, maskColorButton] {
@@ -219,7 +290,7 @@ void MainWindow::createDocks() {
     checkGrid->addWidget(customMaskClosedCheck, 1, 1);
     masksLayout->addLayout(checkGrid);
 
-    customMaskModeCombo = new QComboBox(masksTab);
+    customMaskModeCombo = new EffectTargetCombo(masksTab);
     customMaskModeCombo->addItem("Add", static_cast<int>(MaskMode::Add));
     customMaskModeCombo->addItem("Subtract", static_cast<int>(MaskMode::Subtract));
     customMaskModeCombo->addItem("Intersect", static_cast<int>(MaskMode::Intersect));
@@ -236,13 +307,15 @@ void MainWindow::createDocks() {
         auto* label = new QLabel(title, masksTab);
         label->setMinimumWidth(64);
         label->setToolTip(tip);
-        auto* slider = new QSlider(Qt::Horizontal, masksTab);
+        auto* slider = new FocusWheel<QSlider>(Qt::Horizontal, masksTab);
         slider->setRange(minimum, maximum);
+        slider->setAccessibleName(title);
+        label->setBuddy(slider);
         slider->setToolTip(tip);
         auto* value = new QLabel(masksTab);
         value->setMinimumWidth(44);
         value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        value->setStyleSheet("color: #FFB8D2; font-family: 'JetBrains Mono', monospace; font-size: 10px;");
+        value->setProperty("zRole", "value");
         customMaskValueLabels[index] = value;
         row->addWidget(label);
         row->addWidget(slider, 1);
@@ -257,7 +330,9 @@ void MainWindow::createDocks() {
     customMaskExpansionSlider = addMaskSlider("Expansion", -200, 200, 2,
         "Grow (+) or shrink (−) the mask, in pixels at 1080p");
 
-    customMaskTargetCombo = new QComboBox(masksTab);
+    customMaskTargetCombo = new EffectTargetCombo(masksTab);
+    customMaskTargetCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    customMaskTargetCombo->setMinimumContentsLength(6);
     customMaskTargetCombo->addItem("All effects");
     customMaskTargetCombo->addItem("Chosen effects");
     customMaskTargetCombo->addItem("Clip (cut out)");
@@ -273,7 +348,9 @@ void MainWindow::createDocks() {
     targetRow->addWidget(customMaskTargetCombo, 1);
     masksLayout->addLayout(targetRow);
 
-    customMaskEffectActionCombo = new QComboBox(masksTab);
+    customMaskEffectActionCombo = new EffectTargetCombo(masksTab);
+    customMaskEffectActionCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    customMaskEffectActionCombo->setMinimumContentsLength(6);
     customMaskEffectActionCombo->addItem("Effects on");
     customMaskEffectActionCombo->addItem("Effects off");
     customMaskEffectActionCombo->addItem("Mixed (set per effect)");
@@ -290,23 +367,32 @@ void MainWindow::createDocks() {
     effectActionLayout->addWidget(new QLabel("Inside mask", customMaskEffectActionRow));
     effectActionLayout->addWidget(customMaskEffectActionCombo, 1);
     masksLayout->addWidget(customMaskEffectActionRow);
-    customMaskEffectTargets = new QListWidget(masksTab);
+    customMaskEffectTargets = new GuidedList(masksTab, "Effects for this mask", "Add a clip or layer effect to limit it to this mask.");
+    customMaskEffectTargets->setObjectName("maskTargetEffects");
     customMaskEffectTargets->setSelectionMode(QAbstractItemView::MultiSelection);
     customMaskEffectTargets->setMaximumHeight(90);
     customMaskEffectTargets->setToolTip("Effects limited by this mask");
-    customMaskEffectTargets->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 3px; }");
     masksLayout->addWidget(customMaskEffectTargets);
 
     auto* keyRow = new QHBoxLayout();
-    auto* previousKeyButton = new QPushButton("◀", masksTab);
-    previousKeyButton->setToolTip("Previous mask keyframe");
-    auto* keyframeMaskButton = new QPushButton("◆ Keyframe", masksTab);
+    keyRow->setSpacing(UiMetrics::tight);
+    auto* previousKeyButton = new QPushButton(VectorIcon::create(VectorIcon::Type::KeyframePrev), {}, masksTab);
+    previousKeyButton->setAccessibleName("Previous mask keyframe");
+    previousKeyButton->setToolTip(previousKeyButton->accessibleName());
+    auto* keyframeMaskButton = new QPushButton(VectorIcon::create(VectorIcon::Type::Keyframe), "Keyframe", masksTab);
     keyframeMaskButton->setToolTip("Key path, transform, feather, opacity and expansion at the playhead. "
         "Once a property has keys, edits at the playhead add keys automatically.");
     auto* removeKeyButton = new QPushButton("Remove Key", masksTab);
+    keyframeMaskButton->setProperty("zRole", "compact");
+    removeKeyButton->setProperty("zRole", "compact");
     removeKeyButton->setToolTip("Delete this mask's keyframes at the playhead");
-    auto* nextKeyButton = new QPushButton("▶", masksTab);
-    nextKeyButton->setToolTip("Next mask keyframe");
+    auto* nextKeyButton = new QPushButton(VectorIcon::create(VectorIcon::Type::KeyframeNext), {}, masksTab);
+    nextKeyButton->setAccessibleName("Next mask keyframe");
+    nextKeyButton->setToolTip(nextKeyButton->accessibleName());
+    for (auto* button : {maskUpButton, maskDownButton, previousKeyButton, nextKeyButton}) {
+        button->setProperty("zRole", "key");
+        button->setFixedSize(UiMetrics::smallButton, UiMetrics::smallButton);
+    }
     keyRow->addWidget(previousKeyButton);
     keyRow->addWidget(keyframeMaskButton, 1);
     keyRow->addWidget(removeKeyButton, 1);
@@ -317,14 +403,10 @@ void MainWindow::createDocks() {
     connect(previousKeyButton, &QPushButton::clicked, this, [this] { jumpToMaskKeyframe(-1); });
     connect(nextKeyButton, &QPushButton::clicked, this, [this] { jumpToMaskKeyframe(1); });
 
-    auto* trackRow = new QHBoxLayout();
-    auto* trackedMaskButton = new QPushButton("ML masks…", masksTab);
     customMaskTrackButton = new QPushButton("Track Mask", masksTab);
     customMaskTrackButton->setToolTip("Key this mask's position and scale from the selected subject. "
         "Scan the clip in Detect first. Keys stay editable; where the object is lost the mask holds.");
-    trackRow->addWidget(trackedMaskButton);
-    trackRow->addWidget(customMaskTrackButton);
-    masksLayout->addLayout(trackRow);
+    masksLayout->addWidget(customMaskTrackButton);
     connect(trackedMaskButton, &QPushButton::clicked, this, [this] {
         if (auto* dock = findChild<QDockWidget*>("panelDetect")) {
             dock->show();
@@ -339,12 +421,14 @@ void MainWindow::createDocks() {
     for (bool backwards : {true, false}) {
         auto* follow = new QPushButton(backwards ? "← Track Point" : "Track Point →", masksTab);
         follow->setObjectName(backwards ? "followBackward" : "followForward");
+        follow->setProperty("zRole", "compact");
         follow->setToolTip("Follow a textured detail at the mask center to the clip edge or In/Out mark. Creates a copy; stops at weak matches.");
         connect(follow, &QPushButton::clicked, this, [this, backwards] { followMaskPoint(backwards); });
         pointRow->addWidget(follow);
     }
     masksLayout->addLayout(pointRow);
-    featureStatus = new QLabel("Place the mask center over a distinctive detail. Pause or cancel in Detect → Scan.", masksTab);
+    featureStatus = new QLabel(pointTrackingHint, masksTab);
+    featureStatus->setTextFormat(Qt::PlainText);
     featureStatus->setWordWrap(true);
     featureStatus->setObjectName("pointStatus");
     masksLayout->addWidget(featureStatus);
@@ -353,13 +437,13 @@ void MainWindow::createDocks() {
     auto* shortcutsHint = new QLabel("Preview: Ctrl-click outline adds a point · Alt-click point toggles curve · "
         "Del removes point · double-click a rectangle/ellipse to edit its points", masksTab);
     shortcutsHint->setWordWrap(true);
-    shortcutsHint->setStyleSheet("color: #6E6870; font-size: 9px;");
+    shortcutsHint->setProperty("zRole", "hint");
     masksLayout->addWidget(shortcutsHint);
 
     connect(customMaskEditCheck, &QCheckBox::toggled, this, [this](bool) { selectCustomMask(); });
     for (QCheckBox* check : { customMaskEnabledCheck, customMaskInvertCheck, customMaskClosedCheck }) {
         connect(check, &QCheckBox::toggled, this, [this](bool) {
-            if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
+            if (!syncingCustomMaskControls && canEditMasks()) AppState::instance().pushUndoState();
             updateSelectedCustomMask();
         });
     }
@@ -367,43 +451,39 @@ void MainWindow::createDocks() {
         connect(slider, &QSlider::valueChanged, this, [this](int) { updateSelectedCustomMask(); });
         // One undo step per drag; keyboard/page steps get their own.
         connect(slider, &QSlider::sliderPressed, this, [this] {
-            if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
+            if (!syncingCustomMaskControls && canEditMasks()) AppState::instance().pushUndoState();
         });
         connect(slider, &QSlider::actionTriggered, this, [this, slider](int) {
-            if (!syncingCustomMaskControls && !slider->isSliderDown()) {
+            if (!syncingCustomMaskControls && !slider->isSliderDown() && canEditMasks()) {
                 AppState::instance().pushUndoState();
             }
         });
     }
     for (QComboBox* combo : { customMaskModeCombo, customMaskTargetCombo, customMaskEffectActionCombo }) {
         connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
-            if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
+            if (!syncingCustomMaskControls && canEditMasks()) AppState::instance().pushUndoState();
             updateSelectedCustomMask();
         });
     }
     connect(customMaskEffectTargets, &QListWidget::itemSelectionChanged, this, [this] {
-        if (!syncingCustomMaskControls) AppState::instance().pushUndoState();
+        if (!syncingCustomMaskControls && canEditMasks()) AppState::instance().pushUndoState();
         updateSelectedCustomMask();
     });
-    leftPanels << makePanel("Masks", "panelMasks", masksTab, Qt::LeftDockWidgetArea);
+    auto* maskScroll = new QScrollArea(sidebarTabs);
+    maskScroll->setObjectName("maskScroll");
+    maskScroll->setWidgetResizable(true);
+    maskScroll->setFrameShape(QFrame::NoFrame);
+    maskScroll->setWidget(maskPage);
+    leftPanels << makePanel("Masks", "panelMasks", maskScroll, Qt::LeftDockWidgetArea);
 
     auto* detectTab = new QWidget(sidebarTabs);
     auto* detectRootLayout = new QVBoxLayout(detectTab);
     detectRootLayout->setContentsMargins(6, 6, 6, 6);
     detectRootLayout->setSpacing(6);
 
-    auto* detectTitle = new QLabel("ML MASKS", detectTab);
-    detectTitle->setStyleSheet("font-weight: bold; color: #FF72AA; font-size: 11px; letter-spacing: 0.5px;");
-    detectRootLayout->addWidget(detectTitle);
-    auto* detectHint = new QLabel("Scan a clip, choose subjects, then refine the mask.", detectTab);
-    detectHint->setWordWrap(true);
-    detectHint->setStyleSheet("color: #918B92; font-size: 10px;");
-    detectRootLayout->addWidget(detectHint);
-
     auto* detectTabs = new QTabWidget(detectTab);
     detectionPages = detectTabs;
     detectTabs->setObjectName("analysisPages");
-    detectTabs->setStyleSheet("QTabBar::tab { padding: 6px 7px; }");
     detectTabs->setDocumentMode(true);
     detectRootLayout->addWidget(detectTabs, 1);
     const auto makeDetectPage = [detectTabs](const QString& title) {
@@ -426,156 +506,203 @@ void MainWindow::createDocks() {
 
     const auto addSection = [detectTab, &detectLayout](const QString& title) {
         auto* section = new QLabel(title, detectTab);
-        section->setStyleSheet("font-weight: bold; color: #FF72AA; font-size: 10px; letter-spacing: 0.6px; padding-top: 6px; border-bottom: 1px solid #383039; padding-bottom: 4px;");
+        section->setProperty("zRole", "section");
         detectLayout->addWidget(section);
     };
     const auto addSlider = [detectTab, &detectLayout](const QString& title, int minimum, int maximum,
                                                        int initial, const QString& suffix = QString()) {
-        auto* row = new QHBoxLayout();
+        auto* container = new QWidget(detectTab);
+        auto* row = new QHBoxLayout(container);
         row->setContentsMargins(0, 0, 0, 0);
-        auto* label = new QLabel(title, detectTab);
-        label->setStyleSheet("color: #C3BEC3; font-size: 10px;");
+        auto* label = new QLabel(title, container);
+        label->setProperty("zRole", "hint");
         row->addWidget(label);
-        auto* slider = new QSlider(Qt::Horizontal, detectTab);
+        auto* slider = new FocusWheel<QSlider>(Qt::Horizontal, container);
+        slider->setAccessibleName(title);
+        label->setBuddy(slider);
         slider->setRange(minimum, maximum);
         slider->setValue(initial);
         row->addWidget(slider, 1);
         auto* valueLabel = new QLabel(QString::number(initial) + suffix, detectTab);
         valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         valueLabel->setMinimumWidth(34);
-        valueLabel->setStyleSheet("color: #FFB8D2; font-family: 'JetBrains Mono', monospace; font-size: 10px;");
+        valueLabel->setProperty("zRole", "value");
         row->addWidget(valueLabel);
         connect(slider, &QSlider::valueChanged, detectTab, [valueLabel, suffix](int value) {
             valueLabel->setText(QString::number(value) + suffix);
         });
-        detectLayout->addLayout(row);
+        detectLayout->addWidget(container);
         return slider;
     };
     const auto addCombo = [detectTab, &detectLayout](const QString& title, QComboBox* combo) {
         auto* row = new QHBoxLayout();
         row->setContentsMargins(0, 0, 0, 0);
         auto* label = new QLabel(title, detectTab);
-        label->setStyleSheet("color: #C3BEC3; font-size: 10px;");
+        label->setProperty("zRole", "hint");
         row->addWidget(label);
+        combo->setAccessibleName(title);
+        combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        combo->setMinimumContentsLength(6);
         row->addWidget(combo, 1);
         detectLayout->addLayout(row);
     };
 
 
-    addSection("MODEL");
-    QHBoxLayout* modelLayout = new QHBoxLayout();
-    yoloModelCombo = new QComboBox(detectTab);
-    yoloModelCombo->setToolTip("YOLO ONNX models found in Z's model folders and folders you added.");
-    yoloModelCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    yoloModelCombo->setMinimumContentsLength(16);
-    modelLayout->addWidget(yoloModelCombo, 1);
-    yoloLoadModelButton = new QPushButton("Load", detectTab);
-    yoloLoadModelButton->setToolTip("Load the selected model on the background detection worker");
-    connect(yoloLoadModelButton, &QPushButton::clicked, this, &MainWindow::loadSelectedYoloModel);
-    modelLayout->addWidget(yoloLoadModelButton);
-    detectLayout->addLayout(modelLayout);
+    const auto subPage = [detectTab](QVBoxLayout* layout) {
+        auto* panel = new QWidget(detectTab);
+        auto* items = new QVBoxLayout(panel);
+        items->setContentsMargins(0, 0, 0, 0);
+        items->setSpacing(8);
+        layout->addWidget(panel);
+        return items;
+    };
+    const auto disclosure = [&](QVBoxLayout* layout, const QString& title, const QString& name) {
+        auto* toggle = new QPushButton(title, detectTab);
+        toggle->setObjectName(name);
+        toggle->setCheckable(true);
+        toggle->setText("+  " + title);
+        toggle->setProperty("zRole", "disclosure");
+        layout->addWidget(toggle);
+        auto* items = subPage(layout);
+        items->parentWidget()->hide();
+        connect(toggle, &QPushButton::toggled, items->parentWidget(), &QWidget::setVisible);
+        connect(toggle, &QPushButton::toggled, toggle, [toggle, title](bool open) {
+            toggle->setText((open ? "−  " : "+  ") + title);
+        });
+        return items;
+    };
+
+    scanOptions = new QWidget(detectTab);
+    scanLayout->addWidget(scanOptions);
+    detectLayout = new QVBoxLayout(scanOptions);
+    detectLayout->setContentsMargins(0, 0, 0, 0);
+    detectLayout->setSpacing(8);
+    auto* modelRow = new QHBoxLayout;
+    yoloModelCombo = new FocusWheel<QComboBox>(detectTab);
     yoloModelCombo->setObjectName("yoloModelCombo");
+    yoloModelCombo->setAccessibleName("Installed detection model");
+    yoloModelCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    yoloModelCombo->setMinimumContentsLength(10);
+    modelRow->addWidget(yoloModelCombo, 1);
+    yoloLoadModelButton = new QPushButton("Load", detectTab);
+    yoloLoadModelButton->hide();
+    connect(yoloLoadModelButton, &QPushButton::clicked, this, &MainWindow::loadSelectedYoloModel);
+    modelRow->addWidget(yoloLoadModelButton);
+    modelPickerButton = new QPushButton("Models…", detectTab);
+    modelPickerButton->setObjectName("openModelPicker");
+    modelPickerButton->setToolTip("Get a segmentation model from Hugging Face or add your own ONNX file.");
+    connect(modelPickerButton, &QPushButton::clicked, this, &MainWindow::showModelPicker);
+    modelRow->addWidget(modelPickerButton);
+    detectLayout->addLayout(modelRow);
     connect(yoloModelCombo, &QComboBox::currentIndexChanged, this, [this] {
         updateYoloModelInfo();
         loadSelectedYoloModel();
     });
-
-    yoloModelInfoLabel = new QLabel("Looking for installed models...", detectTab);
+    yoloModelInfoLabel = new QLabel("Looking for installed models…", detectTab);
+    yoloModelInfoLabel->setObjectName("modelCapability");
+    yoloModelInfoLabel->setTextFormat(Qt::PlainText);
     yoloModelInfoLabel->setWordWrap(true);
-    yoloModelInfoLabel->setStyleSheet("color: #918B92; font-size: 10px;");
+    yoloModelInfoLabel->setProperty("zRole", "hint");
     detectLayout->addWidget(yoloModelInfoLabel);
 
-    detectionStatusLabel = new QLabel("Motion region fallback", detectTab);
-    detectionStatusLabel->setWordWrap(true);
-    detectionStatusLabel->setStyleSheet("color: #918B92; font-size: 10px;");
-    detectLayout->addWidget(detectionStatusLabel);
-
-    QPushButton* runDetectBtn = new QPushButton("Detect Current Frame", detectTab);
-    runDetectBtn->setStyleSheet("QPushButton { background: #32101F; color: #FFB8D2; border: 1px solid #80324F; padding: 6px; font-weight: bold; border-radius: 3px; } QPushButton:hover { background: #5C1E38; border-color: #FF4F91; }");
-    connect(runDetectBtn, &QPushButton::clicked, this, &MainWindow::runDetectionOnCurrentFrame);
-    detectLayout->addWidget(runDetectBtn);
-
-    detectLayout = scanLayout;
-    addSection("CLIP SCAN");
-    QLabel* scanHint = new QLabel("Use every frame for precise masks. Interval scans hold or interpolate between samples.", detectTab);
-    scanHint->setWordWrap(true);
-    scanHint->setStyleSheet("color: #918B92; font-size: 10px;");
-    detectLayout->addWidget(scanHint);
-    detectionScanIntervalSlider = addSlider("Scan sample interval", 10, 10000, 1000, " ms");
+    clearClassFilter = new QPushButton("Class filter active · Show all", detectTab);
+    clearClassFilter->setObjectName("clearClassFilter");
+    clearClassFilter->hide();
+    connect(clearClassFilter, &QPushButton::clicked, this, [this] {
+        restoreClassFilter(QJsonValue::Undefined);
+        updateClassFilterFromUi();
+    });
+    detectLayout->addWidget(clearClassFilter);
+    scanSampling = new FocusWheel<QComboBox>(detectTab);
+    scanSampling->setObjectName("scanSampling");
+    scanSampling->addItem("Moving subjects · 100 ms", 100);
+    scanSampling->addItem("Quick review · 1 second", 1000);
+    scanSampling->addItem("Every decoded frame", 0);
+    scanSampling->addItem("Custom interval…", -1);
+    scanSampling->setToolTip("Use every decoded frame for fast motion. Quick review is sparse and cannot bridge gaps.");
+    addCombo("Sampling", scanSampling);
+    detectionScanIntervalSlider = addSlider("Interval", 10, 10000, 100, " ms");
     detectionScanIntervalSlider->setObjectName("scanIntervalMs");
-    detectEntireClipButton = new QPushButton("Scan selected clip", detectTab);
-    detectEntireClipButton->setStyleSheet("QPushButton { background: #32101F; color: #FFB8D2; border: 1px solid #80324F; padding: 6px; font-weight: bold; border-radius: 3px; } QPushButton:hover { background: #5C1E38; border-color: #FF4F91; }");
-    connect(detectEntireClipButton, &QPushButton::clicked, this, &MainWindow::detectEntireActiveClip);
-    detectEntireClipButton->setObjectName("scanEntireClip");
-    everySourceFrame = new QCheckBox("Every decoded frame (source PTS)", detectTab);
-    everySourceFrame->setObjectName("scanEveryFrame");
-    connect(everySourceFrame, &QCheckBox::toggled, detectionScanIntervalSlider, &QSlider::setDisabled);
-    detectLayout->addWidget(everySourceFrame);
-    autoMaskOnBake = new QCheckBox("Automatically mask effects after scan", detectTab);
+    detectionScanIntervalSlider->parentWidget()->hide();
+    connect(scanSampling, &QComboBox::currentIndexChanged, this, [this] {
+        detectionScanIntervalSlider->parentWidget()->setVisible(scanSampling->currentData().toInt() < 0);
+    });
+    auto* assist = new QCheckBox("Tracking assist", detectTab);
+    assist->setObjectName("trackingAssist");
+    assist->setChecked(detectionWorkerSettings.trackingAssist);
+    assist->setToolTip("Use motion and clothing colours to keep IDs. Scans can estimate brief gaps between confirmed sightings (up to 450 ms for people). Turn off and rescan for measured detections only.");
+    connect(assist, &QCheckBox::toggled, this, [this](bool enabled) {
+        detectionWorkerSettings.trackingAssist = enabled;
+        scheduleDetectionSettingsRefresh();
+    });
+    detectLayout->addWidget(assist);
+    autoMaskOnBake = new QCheckBox("Mask effects after scanning", detectTab);
     autoMaskOnBake->setObjectName("autoMaskOnBake");
     autoMaskOnBake->setChecked(true);
     detectLayout->addWidget(autoMaskOnBake);
-    detectLayout->addWidget(detectEntireClipButton);
-    auto* rangeScan = new QPushButton("Rescan In–Out", detectTab);
+    auto* runDetectBtn = new QPushButton("Test frame", detectTab);
+    runDetectBtn->setToolTip("Detect only at the playhead. Does not replace a saved scan.");
+    connect(runDetectBtn, &QPushButton::clicked, this, &MainWindow::runDetectionOnCurrentFrame);
+    detectEntireClipButton = new QPushButton("Scan clip", detectTab);
+    detectEntireClipButton->setObjectName("scanEntireClip");
+    detectEntireClipButton->setToolTip("Scan the selected video clip. Replaces its previous scan on success.");
+    detectEntireClipButton->setProperty("zRole", "primary");
+    connect(detectEntireClipButton, &QPushButton::clicked, this, &MainWindow::detectEntireActiveClip);
+    auto* rangeScan = new QPushButton("In–Out", detectTab);
+    rangeScan->setToolTip("Replace only the marked part of an existing scan using the same model.");
     rangeScan->setObjectName("scanMarkedRange");
     connect(rangeScan, &QPushButton::clicked, this, [this] { startDetectionScan(true); });
-    detectLayout->addWidget(rangeScan);
+    auto* scanActions = new QHBoxLayout;
+    scanActions->addWidget(detectEntireClipButton, 1);
+    scanActions->addWidget(rangeScan);
+    scanActions->addWidget(runDetectBtn);
+    detectLayout->addLayout(scanActions);
+    scanActivity = new QWidget(detectTab);
+    scanActivity->setObjectName("scanActivity");
+    auto* activity = new QVBoxLayout(scanActivity);
+    activity->setContentsMargins(0, 0, 0, 0);
     scanProgress = new QProgressBar(detectTab);
     scanProgress->setObjectName("scanProgress");
     scanProgress->setRange(0, 1);
     scanProgress->setValue(0);
     scanProgress->setFormat("%p%  ·  %v / %m samples");
-    detectLayout->addWidget(scanProgress);
-    scanStatus = new QLabel("Completed scans and track names are included when you save the project.", detectTab);
-    scanStatus->setTextFormat(Qt::PlainText);
-    scanStatus->setObjectName("scanStatus");
-    scanStatus->setWordWrap(true);
-    detectLayout->addWidget(scanStatus);
+    activity->addWidget(scanProgress);
+    auto* controlRow = new QHBoxLayout;
     pauseScanButton = new QPushButton("Pause", detectTab);
     pauseScanButton->setCheckable(true);
-    pauseScanButton->setEnabled(false);
     pauseScanButton->setObjectName("pauseScan");
     connect(pauseScanButton, &QPushButton::toggled, this, [this](bool paused) {
         if (detectionWorker) detectionWorker->pauseScan(paused);
         pauseScanButton->setText(paused ? "Resume" : "Pause");
     });
-    detectLayout->addWidget(pauseScanButton);
-    cancelDetectionScanButton = new QPushButton("Cancel Analysis", detectTab);
+    controlRow->addWidget(pauseScanButton);
+    cancelDetectionScanButton = new QPushButton("Cancel", detectTab);
     cancelDetectionScanButton->setObjectName("cancelScan");
-    cancelDetectionScanButton->setEnabled(false);
     connect(cancelDetectionScanButton, &QPushButton::clicked, this, &MainWindow::cancelDetectionScan);
-    detectLayout->addWidget(cancelDetectionScanButton);
-
-    addSection("MANAGE MODELS");
-    QHBoxLayout* modelActions = new QHBoxLayout();
-    QPushButton* browseModelButton = new QPushButton("Browse...", detectTab);
-    browseModelButton->setToolTip("Load an ONNX model from anywhere; Z remembers it");
-    connect(browseModelButton, &QPushButton::clicked, this, &MainWindow::chooseYoloModel);
-    QPushButton* addModelFolderButton = new QPushButton("Add Folder...", detectTab);
-    addModelFolderButton->setToolTip("Also look for .onnx models in a folder of your choice");
-    connect(addModelFolderButton, &QPushButton::clicked, this, [this] {
-        const QString folder = QFileDialog::getExistingDirectory(this, "Add YOLO model folder");
-        if (folder.isEmpty()) return;
-        QSettings settings;
-        QStringList folders = settings.value("Detection/ModelFolders").toStringList();
-        if (!folders.contains(folder)) folders << folder;
-        settings.setValue("Detection/ModelFolders", folders);
-        refreshYoloModels();
+    controlRow->addWidget(cancelDetectionScanButton);
+    activity->addLayout(controlRow);
+    scanLayout->addWidget(scanActivity);
+    scanStatus = new QLabel("Select a clip to scan, then choose who to keep in Subjects.", detectTab);
+    scanStatus->setTextFormat(Qt::PlainText);
+    scanStatus->setObjectName("scanStatus");
+    scanStatus->setWordWrap(true);
+    scanLayout->addWidget(scanStatus);
+    detectionStatusLabel = new QLabel(detectTab);
+    detectionStatusLabel->setTextFormat(Qt::PlainText);
+    detectionStatusLabel->setWordWrap(true);
+    detectionStatusLabel->setProperty("zRole", "hint");
+    scanLayout->addWidget(detectionStatusLabel);
+    setScanBusy(false);
+    detectLayout = disclosure(scanLayout, "Advanced detection", "advancedDetection");
+    peopleDetailCheck = new QCheckBox("Small people · extra passes", detectTab);
+    peopleDetailCheck->setObjectName("peopleDetail");
+    peopleDetailCheck->setToolTip("Look for distant people in overlapping crops as well as the full frame. Slower: 2–4 extra passes per sample. Requires a model with a named person class. Rescan to update saved results.");
+    peopleDetailCheck->setEnabled(false);
+    connect(peopleDetailCheck, &QCheckBox::toggled, this, [this](bool enabled) {
+        detectionWorkerSettings.peopleDetail = enabled;
+        scheduleDetectionSettingsRefresh();
     });
-    QPushButton* rescanModelsButton = new QPushButton("Rescan", detectTab);
-    rescanModelsButton->setToolTip("Look for newly installed or removed models");
-    connect(rescanModelsButton, &QPushButton::clicked, this, &MainWindow::refreshYoloModels);
-    modelActions->addWidget(browseModelButton);
-    modelActions->addWidget(addModelFolderButton);
-    modelActions->addWidget(rescanModelsButton);
-    detectLayout->addLayout(modelActions);
-
-    QPushButton* downloadModelButton = new QPushButton("Download YOLO26x-seg (240 MB)", detectTab);
-    downloadModelButton->setToolTip("Downloads the YOLO26x instance-segmentation COCO ONNX model (community ONNX export, 640 px), which outlines objects instead of boxing them. Loading and inference stay on the background detection worker.");
-    connect(downloadModelButton, &QPushButton::clicked, this, &MainWindow::downloadRecommendedYoloModel);
-    detectLayout->addWidget(downloadModelButton);
-    detectLayout = scanLayout;
-    addSection("INFERENCE");
+    detectLayout->addWidget(peopleDetailCheck);
     openClCheck = new QCheckBox("Prefer GPU acceleration", detectTab);
     openClCheck->setToolTip("Use DirectML on supported Windows builds, otherwise OpenCL. Uncheck to force CPU inference.");
     openClCheck->setChecked(true);
@@ -585,25 +712,27 @@ void MainWindow::createDocks() {
     });
     detectLayout->addWidget(openClCheck);
 
-    yoloConfidenceSlider = addSlider("YOLO confidence", 10, 90, 25, "%");
+    yoloConfidenceSlider = addSlider("Confidence", 10, 90, 25, "%");
+    yoloConfidenceSlider->setToolTip("Lower to find more people. Weak matches can also include false detections.");
     connect(yoloConfidenceSlider, &QSlider::valueChanged, this, [this](int value) {
         detectionWorkerSettings.yoloConfidence = value / 100.0f;
         scheduleDetectionSettingsRefresh();
     });
 
-    yoloNmsSlider = addSlider("YOLO overlap / NMS", 10, 90, 45, "%");
+    yoloNmsSlider = addSlider("Overlap / NMS", 10, 90, 45, "%");
+    yoloNmsSlider->setToolTip("Overlap threshold for models without built-in selection. Not used by end-to-end YOLO26.");
     connect(yoloNmsSlider, &QSlider::valueChanged, this, [this](int value) {
         detectionWorkerSettings.yoloNmsThreshold = value / 100.0f;
         scheduleDetectionSettingsRefresh();
     });
 
-    yoloInputSizeCombo = new QComboBox(detectTab);
+    yoloInputSizeCombo = new FocusWheel<QComboBox>(detectTab);
     yoloInputSizeCombo->setObjectName("yoloInputSize");
     yoloInputSizeCombo->addItem("Automatic (model input)", 0);
     yoloInputSizeCombo->addItem("640 px", 640);
     yoloInputSizeCombo->addItem("960 px", 960);
     yoloInputSizeCombo->addItem("1280 px", 1280);
-    addCombo("Inference resolution", yoloInputSizeCombo);
+    addCombo("Resolution", yoloInputSizeCombo);
     updateYoloInputSizeOptions(0, false);
     connect(yoloInputSizeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
         detectionWorkerSettings.yoloInputSize = yoloInputSizeCombo->currentData().toInt();
@@ -612,7 +741,8 @@ void MainWindow::createDocks() {
 
     addSection("LIVE PREVIEW · OPTIONAL");
     liveDetectCheck = new QCheckBox("Live detection during playback", detectTab);
-    liveDetectCheck->setStyleSheet("color: #C3BEC3;");
+    liveDetectCheck->setObjectName("liveDetection");
+    liveDetectCheck->setToolTip("Live preview uses the interval below. Export detects every frame unless the clip has a saved scan.");
     connect(liveDetectCheck, &QCheckBox::toggled, this, [this](bool on) {
         liveDetectEnabled = on;
         liveDetectionTimer.restart();
@@ -620,16 +750,17 @@ void MainWindow::createDocks() {
     });
     detectLayout->addWidget(liveDetectCheck);
 
-    liveDetectionIntervalSlider = addSlider("Detection interval", 1, 2000, 750, " ms");
+    liveDetectionIntervalSlider = addSlider("Live interval", 1, 2000, 200, " ms");
+    liveDetectionIntervalSlider->parentWidget()->hide();
+    connect(liveDetectCheck, &QCheckBox::toggled, liveDetectionIntervalSlider->parentWidget(), &QWidget::setVisible);
 
     QLabel* fallbackHint = new QLabel("Motion-region layer controls", detectTab);
-    fallbackHint->setStyleSheet("color: #918B92; font-size: 10px; padding-top: 3px;");
+    fallbackHint->setProperty("zRole", "hint");
     detectLayout->addWidget(fallbackHint);
     includeMotionRegionsCheck = new QCheckBox("Include motion regions with model detections", detectTab);
     includeMotionRegionsCheck->setToolTip(
         "Adds low-cost motion/contrast regions beside YOLO's named objects. "
         "They can also be used by the effect mask.");
-    includeMotionRegionsCheck->setStyleSheet("color: #C3BEC3;");
     connect(includeMotionRegionsCheck, &QCheckBox::toggled, this, [this](bool enabled) {
         detectionWorkerSettings.includeMotionRegions = enabled;
         scheduleDetectionSettingsRefresh();
@@ -641,11 +772,12 @@ void MainWindow::createDocks() {
     connect(detectMinAreaSlider, &QSlider::valueChanged, this, &MainWindow::onDetectionSettingsChanged);
 
     detectLayout = overlayLayout;
-    addSection("VISUAL GUIDES · NOT THE EFFECT MASK");
+    auto* guideHint = new QLabel("Guides draw lines and labels. Change the effect area in Mask.", detectTab);
+    guideHint->setWordWrap(true);
+    detectLayout->addWidget(guideHint);
     showBoxesCheck = new QCheckBox("Show detection overlay", detectTab);
     showBoxesCheck->setObjectName("showDetectionGuides");
     showBoxesCheck->setChecked(true);
-    showBoxesCheck->setStyleSheet("color: #C3BEC3;");
     connect(showBoxesCheck, &QCheckBox::toggled, this, [this](bool) {
         applyDetectionOverlayOptions();
     });
@@ -659,7 +791,7 @@ void MainWindow::createDocks() {
     showDetectionConfidenceCheck->setChecked(true);
     connect(showDetectionConfidenceCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
     detectLayout->addWidget(showDetectionConfidenceCheck);
-    showDetectionTrackIdsCheck = new QCheckBox("Show stable track IDs", detectTab);
+    showDetectionTrackIdsCheck = new QCheckBox("Show track IDs", detectTab);
     connect(showDetectionTrackIdsCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
     detectLayout->addWidget(showDetectionTrackIdsCheck);
     showDetectionTrailsCheck = new QCheckBox("Show motion tracers", detectTab);
@@ -676,7 +808,7 @@ void MainWindow::createDocks() {
     showEspLinesCheck->setToolTip("Draws a tracer line from the bottom-centre of the frame to the bottom-centre of each detected object.");
     connect(showEspLinesCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
     detectLayout->addWidget(showEspLinesCheck);
-    detectionOverlayStyleCombo = new QComboBox(detectTab);
+    detectionOverlayStyleCombo = new FocusWheel<QComboBox>(detectTab);
     detectionOverlayStyleCombo->setObjectName("guideStyle");
     detectionOverlayStyleCombo->addItem("Match mask", -1);
     detectionOverlayStyleCombo->addItem("Subject contour", static_cast<int>(DetectionOverlayStyle::Silhouette));
@@ -687,14 +819,14 @@ void MainWindow::createDocks() {
     addCombo("Guide shape", detectionOverlayStyleCombo);
     connect(detectionOverlayStyleCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { applyDetectionOverlayOptions(); });
 
-    detectionColorModeCombo = new QComboBox(detectTab);
+    detectionColorModeCombo = new FocusWheel<QComboBox>(detectTab);
     detectionColorModeCombo->addItem("Stable track colour", static_cast<int>(DetectionColorMode::ByTrack));
     detectionColorModeCombo->addItem("Class colour", static_cast<int>(DetectionColorMode::ByClass));
     detectionColorModeCombo->addItem("Fixed magenta", static_cast<int>(DetectionColorMode::Fixed));
     addCombo("Colour mode", detectionColorModeCombo);
     connect(detectionColorModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { applyDetectionOverlayOptions(); });
 
-    detectionTrackMotionCombo = new QComboBox(detectTab);
+    detectionTrackMotionCombo = new FocusWheel<QComboBox>(detectTab);
     detectionTrackMotionCombo->addItem("Stepped — hold each scan", static_cast<int>(DetectionTrackMotion::Stepped));
     detectionTrackMotionCombo->addItem("Smooth — interpolate scans", static_cast<int>(DetectionTrackMotion::Smooth));
     detectionTrackMotionCombo->addItem("Nearest scan sample", static_cast<int>(DetectionTrackMotion::NearestSample));
@@ -703,12 +835,14 @@ void MainWindow::createDocks() {
         "Stepped is intentionally choppy and is the default.");
     addCombo("Track movement", detectionTrackMotionCombo);
     connect(detectionTrackMotionCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        clearStackPreviews();
         // Re-resolve the timeline position to the active clip's source time
         // before choosing the cached scan geometry.
         onTimelineScrubbed(currentPlayhead);
     });
 
-    detectionLineWidthSlider = addSlider("Box line width", 1, 8, 2, " px");
+    detectLayout = disclosure(overlayLayout, "Guide appearance", "guideAppearance");
+    detectionLineWidthSlider = addSlider("Line width", 1, 8, 2, " px");
     connect(detectionLineWidthSlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
     detectionFillOpacitySlider = addSlider("Box fill", 0, 180, 0);
     connect(detectionFillOpacitySlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
@@ -724,11 +858,10 @@ void MainWindow::createDocks() {
     connect(detectionLinkDistanceSlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
 
     detectLayout = effectMaskLayout;
-    addSection("TRACKED EFFECT MASK");
-    auto* autoHelp = new QLabel("Auto follows detected silhouettes and uses boxes for models without contours. Guides control drawn lines and labels separately.", detectTab);
+    auto* autoHelp = new QLabel("Auto follows an outline when available, otherwise the box.", detectTab);
     autoHelp->setWordWrap(true);
     detectLayout->addWidget(autoHelp);
-    detectionShapeCombo = new QComboBox(detectTab);
+    detectionShapeCombo = new FocusWheel<QComboBox>(detectTab);
     detectionShapeCombo->setObjectName("effectMaskShape");
     detectionShapeCombo->addItem("Auto · silhouette or box", static_cast<int>(DetectionShape::Segmentation));
     detectionShapeCombo->addItem("Box", static_cast<int>(DetectionShape::Rectangle));
@@ -738,6 +871,8 @@ void MainWindow::createDocks() {
     detectionShapeCombo->setToolTip("Auto uses available contours. Box and Ellipse always use object bounds. Border styles only affect the edges.");
     addCombo("Mask shape", detectionShapeCombo);
     connect(detectionShapeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        const auto shape = static_cast<DetectionShape>(detectionShapeCombo->currentData().toInt());
+        borderWidthRow->setVisible(shape == DetectionShape::Outline || shape == DetectionShape::EspLine);
         saveAutomaticMask();
         applyDetectionOverlayOptions();
         refreshDetectionMask();
@@ -745,8 +880,13 @@ void MainWindow::createDocks() {
 
     applyMaskCheck = new QCheckBox("Limit effects to tracked subjects", detectTab);
     applyMaskCheck->setObjectName("maskTrackedSubjects");
-    applyMaskCheck->setStyleSheet("color: #C3BEC3;");
     connect(applyMaskCheck, &QCheckBox::toggled, this, [this](bool on) {
+        if ((currentClip() && !canEditMasks()) || (displayingScan && detectionTrackLocked(detectionSourceClipId))) {
+            const QSignalBlocker blocker(applyMaskCheck);
+            applyMaskCheck->setChecked(!on);
+            statusBar()->showMessage("Unlock the video track to change the subject mask.", 3500);
+            return;
+        }
         if (ProjectClip* clip = currentClip(); on && clip) {
             // Nothing uses the subject mask yet: limit the clip's shader
             // effects, as "Apply to all" did. Each is changeable in Active Effects.
@@ -765,16 +905,12 @@ void MainWindow::createDocks() {
         updateEffectMaskBadges();
     });
     detectLayout->addWidget(applyMaskCheck);
-    detectionMaskAllEffectsCheck = new QCheckBox("Apply to all GLSL effects", detectTab);
+    detectionMaskAllEffectsCheck = new QCheckBox("Apply to all supported clip effects", detectTab);
     detectionMaskAllEffectsCheck->setChecked(true);
     detectLayout->addWidget(detectionMaskAllEffectsCheck);
-    QLabel* detectionMaskTargetHint = new QLabel("Or choose one or more effects:", detectTab);
-    detectionMaskTargetHint->setStyleSheet("color: #918B92; font-size: 10px;");
-    detectLayout->addWidget(detectionMaskTargetHint);
-    detectionMaskEffectTargets = new QListWidget(detectTab);
+    detectionMaskEffectTargets = new GuidedList(detectTab, "Subject effects", "Add an effect to apply it to detected subjects.");
     detectionMaskEffectTargets->setSelectionMode(QAbstractItemView::MultiSelection);
     detectionMaskEffectTargets->setMaximumHeight(110);
-    detectionMaskEffectTargets->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 3px; }");
     detectLayout->addWidget(detectionMaskEffectTargets);
     connect(detectionMaskAllEffectsCheck, &QCheckBox::toggled, this, [this](bool) { updateDetectionMaskTargets(); });
     connect(detectionMaskEffectTargets, &QListWidget::itemSelectionChanged, this, [this] { updateDetectionMaskTargets(); });
@@ -790,6 +926,7 @@ void MainWindow::createDocks() {
     maskFeatherSlider = addSlider("Mask feather", 0, 80, 6, " px");
     maskFeatherSlider->setObjectName("trackedMaskFeather");
     connect(maskFeatherSlider, &QSlider::valueChanged, this, [this](int) {
+        if (restoringAutomaticMask) return;
         if (!maskFeatherSlider->isSliderDown()) saveAutomaticMask();
         refreshDetectionMask();
     });
@@ -797,6 +934,7 @@ void MainWindow::createDocks() {
     maskPaddingSlider = addSlider("Mask padding", 0, 160, 0, " px");
     maskPaddingSlider->setObjectName("trackedMaskPadding");
     connect(maskPaddingSlider, &QSlider::valueChanged, this, [this](int) {
+        if (restoringAutomaticMask) return;
         if (!maskPaddingSlider->isSliderDown()) saveAutomaticMask();
         applyDetectionOverlayOptions(); // "Match mask" guides follow the padding
         refreshDetectionMask();
@@ -804,21 +942,42 @@ void MainWindow::createDocks() {
     connect(maskPaddingSlider, &QSlider::sliderReleased, this, &MainWindow::saveAutomaticMask);
     maskOutlineWidthSlider = addSlider("Border width", 1, 80, 6, " px");
     maskOutlineWidthSlider->setObjectName("trackedMaskBorderWidth");
+    borderWidthRow = maskOutlineWidthSlider->parentWidget();
+    borderWidthRow->hide();
     connect(maskOutlineWidthSlider, &QSlider::valueChanged, this, [this](int) {
+        if (restoringAutomaticMask) return;
         if (!maskOutlineWidthSlider->isSliderDown()) saveAutomaticMask();
         refreshDetectionMask();
     });
     connect(maskOutlineWidthSlider, &QSlider::sliderReleased, this, &MainWindow::saveAutomaticMask);
 
     detectLayout = reviewLayout;
-    addSection("SUBJECTS · IN–OUT OR WHOLE CLIP");
+    subjectView = new FocusWheel<QComboBox>(detectTab);
+    subjectView->setObjectName("subjectView");
+    subjectView->addItems({"Visible at playhead", "Tracks in range", "Filter by class"});
+    addCombo("Show", subjectView);
+    auto* currentPanel = subPage(reviewLayout);
+    auto* rangePanel = subPage(reviewLayout);
+    auto* classPanel = subPage(reviewLayout);
+    rangePanel->parentWidget()->hide();
+    classPanel->parentWidget()->hide();
+    connect(subjectView, &QComboBox::currentIndexChanged, this, [this, currentPanel, rangePanel, classPanel](int index) {
+        currentPanel->parentWidget()->setVisible(index == 0);
+        rangePanel->parentWidget()->setVisible(index == 1);
+        classPanel->parentWidget()->setVisible(index == 2);
+        if (index == 1) browseSubjects();
+    });
+    detectLayout = rangePanel;
+    auto* rangeHint = new QLabel("In–Out or the whole clip. Double-click a track to jump to it.", detectTab);
+    rangeHint->setWordWrap(true);
+    detectLayout->addWidget(rangeHint);
     auto* browse = new QPushButton("List Subjects in Range", detectTab);
     browse->setObjectName("browseSubjects");
     connect(browse, &QPushButton::clicked, this, &MainWindow::browseSubjects);
     detectLayout->addWidget(browse);
-    subjectBrowser = new QListWidget(detectTab);
+    subjectBrowser = new GuidedList(detectTab, "Subjects", "Scan a clip or range to see its subjects.");
     subjectBrowser->setObjectName("rangeSubjects");
-    subjectBrowser->setFixedHeight(120);
+    subjectBrowser->setMinimumHeight(160);
     connect(subjectBrowser, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         const auto* clip = detectionClip(item->data(Qt::UserRole+2).toString());
         if (!clip || item->data(Qt::UserRole+3).toString() != clip->detectionScan.value("revision").toString()) {
@@ -826,19 +985,22 @@ void MainWindow::createDocks() {
             return;
         }
         const int id = item->data(Qt::UserRole).toInt();
+        subjectView->setCurrentIndex(0);
         onTimelineScrubbed(item->data(Qt::UserRole+1).toDouble());
         for (int i = 0; i < detectionList->count(); ++i) {
             if (detectionList->item(i)->data(Qt::UserRole).toInt() == id) detectionList->setCurrentRow(i);
         }
     });
     detectLayout->addWidget(subjectBrowser);
-    addSection("VISIBLE AT PLAYHEAD");
-    detectionList = new QListWidget(detectTab);
+    detectLayout = currentPanel;
+    auto* currentHint = new QLabel("Uncheck to hide a track. Double-click to rename it.", detectTab);
+    currentHint->setWordWrap(true);
+    detectLayout->addWidget(currentHint);
+    detectionList = new GuidedList(detectTab, "Detected objects", "No objects on this frame. Try a test frame or scan a clip.");
     detectionList->setObjectName("scanObjects");
     detectionList->setMinimumHeight(150);
     detectionList->setToolTip("Double-click an object in a completed scan to edit its name tag.");
     connect(detectionList, &QListWidget::itemDoubleClicked, this, [this] { renameDetectionTrack(); });
-    detectionList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; }");
     connect(detectionList, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
         if (!item || detectionSourceClipId.isEmpty()) return;
         bool validTrack = false;
@@ -854,18 +1016,17 @@ void MainWindow::createDocks() {
         applyCurrentDetectionFilters();
     });
     detectLayout->addWidget(detectionList, 1);
-    auto* makeSubject = new QPushButton("Convert selection to editable mask", detectTab);
+    auto* subjectActions = new QHBoxLayout;
+    auto* makeSubject = new QPushButton("Create editable mask", detectTab);
     makeSubject->setObjectName("createSubjectMask");
     makeSubject->setToolTip("Add editable silhouettes to the selected clip. Box-only models use a single trace or box with tracked transforms.");
     connect(makeSubject, &QPushButton::clicked, this, &MainWindow::createCustomMaskFromDetection);
-    detectLayout->addWidget(makeSubject);
-    auto* renameButton = new QPushButton("Rename Track…", detectTab);
+    subjectActions->addWidget(makeSubject, 1);
+    auto* renameButton = new QPushButton("Rename…", detectTab);
     renameButton->setObjectName("renameDetection");
     connect(renameButton, &QPushButton::clicked, this, &MainWindow::renameDetectionTrack);
-    detectLayout->addWidget(renameButton);
-    auto* saveScan = new QPushButton("Save Project with Scans", detectTab);
-    connect(saveScan, &QPushButton::clicked, this, &MainWindow::saveProject);
-    detectLayout->addWidget(saveScan);
+    subjectActions->addWidget(renameButton);
+    detectLayout->addLayout(subjectActions);
 
     auto* reviewButtons = new QHBoxLayout();
     auto* keepAllButton = new QPushButton("Keep All", detectTab);
@@ -891,28 +1052,26 @@ void MainWindow::createDocks() {
 
     QPushButton* clearDetectBtn = new QPushButton("Clear Clip Scan", detectTab);
     connect(clearDetectBtn, &QPushButton::clicked, this, &MainWindow::clearSelectedScan);
-    detectLayout->addWidget(clearDetectBtn);
+    rangePanel->addWidget(clearDetectBtn);
 
-    detectLayout = reviewLayout;
-    addSection("FILTER BY CLASS");
+    detectLayout = classPanel;
     detectionClassSourceLabel = new QLabel("Load a model to see the classes it can detect.", detectTab);
     detectionClassSourceLabel->setWordWrap(true);
-    detectionClassSourceLabel->setStyleSheet("color: #C3BEC3; font-size: 10px;");
+    detectionClassSourceLabel->setProperty("zRole", "hint");
     detectLayout->addWidget(detectionClassSourceLabel);
     QLabel* classHint = new QLabel("Uncheck a class to hide it from results and masks. Search only narrows the list.", detectTab);
     classHint->setWordWrap(true);
-    classHint->setStyleSheet("color: #918B92; font-size: 10px;");
+    classHint->setProperty("zRole", "hint");
     detectLayout->addWidget(classHint);
     detectionClassFilterEdit = new QLineEdit(detectTab);
     detectionClassFilterEdit->setObjectName("detectionClassFilterEdit");
     detectionClassFilterEdit->setPlaceholderText("Search classes…");
     detectLayout->addWidget(detectionClassFilterEdit);
-    detectionClassList = new QListWidget(detectTab);
+    detectionClassList = new GuidedList(detectTab, "Detection classes", "Choose a model to see its classes.");
     detectionClassList->setObjectName("detectionClassList");
     detectionClassList->setMinimumHeight(150);
     detectionClassList->setMaximumHeight(200);
     detectionClassList->setUniformItemSizes(true);
-    detectionClassList->setStyleSheet("QListWidget { background: #08080A; border: 1px solid #303036; } QListWidget::item { padding: 2px 4px; }");
     connect(detectionClassFilterEdit, &QLineEdit::textChanged, this, [this](const QString& filter) {
         if (!detectionClassList) return;
         for (int row = 0; row < detectionClassList->count(); ++row) {
@@ -925,8 +1084,24 @@ void MainWindow::createDocks() {
     });
     detectLayout->addWidget(detectionClassList);
     auto* classButtons = new QHBoxLayout();
-    auto* allClassesButton = new QPushButton("Select All", detectTab);
-    auto* noClassesButton = new QPushButton("Select None", detectTab);
+    peopleOnlyButton = new QPushButton("People only", detectTab);
+    peopleOnlyButton->setObjectName("peopleOnly");
+    peopleOnlyButton->setEnabled(false);
+    peopleOnlyButton->setToolTip("Keep only named human classes. Filtering a saved scan does not run detection again.");
+    classButtons->addWidget(peopleOnlyButton);
+    connect(peopleOnlyButton, &QPushButton::clicked, this, [this] {
+        const QSignalBlocker blocker(detectionClassList);
+        for (int row = 0; row < detectionClassList->count(); ++row) {
+            auto* item = detectionClassList->item(row);
+            const bool person = SubjectTracker::isPerson(item->data(Qt::UserRole).toString().toStdString());
+            item->setCheckState(person ? Qt::Checked : Qt::Unchecked);
+        }
+        detectionClassFilterEdit->clear();
+        updateClassFilterFromUi();
+    });
+    auto* allClassesButton = new QPushButton("All", detectTab);
+    allClassesButton->setObjectName("allClasses");
+    auto* noClassesButton = new QPushButton("None", detectTab);
     classButtons->addWidget(allClassesButton);
     classButtons->addWidget(noClassesButton);
     connect(allClassesButton, &QPushButton::clicked, this, [this] {
@@ -955,8 +1130,7 @@ void MainWindow::createDocks() {
     effectMaskLayout->addStretch();
     auto* detectDock = makePanel("Detect", "panelDetect", detectTab, Qt::LeftDockWidgetArea);
     leftPanels << detectDock;
-    // A tabified dock can be shown but behind another tab. Only load weights
-    // once Detect is actually raised, regardless of when discovery finishes.
+    // A tabified dock can be visible behind another tab. Load only when raised.
     connect(detectDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
         detectPanelVisible = visible;
         if (visible) autoLoadSelectedYoloModel();
@@ -966,8 +1140,8 @@ void MainWindow::createDocks() {
     refreshCustomMaskList();
     refreshDetectionMaskTargets();
 
-    connect(glWidget, &GLWidget::maskEditStarted, this, [] {
-        AppState::instance().pushUndoState();
+    connect(glWidget, &GLWidget::maskEditStarted, this, [this] {
+        if (canEditMasks()) AppState::instance().pushUndoState();
     });
     connect(glWidget, &GLWidget::maskPathEdited, this,
         [this](const std::vector<MaskPoint>& points, bool closed, bool curved) { applyMaskPathEdit(points, closed, curved); });
@@ -986,7 +1160,7 @@ void MainWindow::createDocks() {
         [this](const std::vector<MaskPoint>& points, MaskShapeType shape) { createCustomMaskFromPreviewPath(points, shape); });
     connect(glWidget, &GLWidget::maskTransformChanged, this, [this](double posX, double posY, double scaleX, double scaleY, double rotation) {
         MaskOwner owner;
-        ClipMask* mask = selectedCustomMask(&owner);
+        ClipMask* mask = editableMask(&owner);
         if (!mask) return;
         const double localTime = owner.localTime;
         const auto applyTransformValue = [localTime](AnimationCurve& curve, double& base, double value) {
@@ -1018,92 +1192,66 @@ void MainWindow::createDocks() {
     controlLayout->setContentsMargins(8, 8, 8, 8);
 
     inspectorPanel = new Inspector(controlContainer);
-    inspectorPanel->setStyleSheet("background: transparent; border: none;");
     controlLayout->addWidget(inspectorPanel, 1);
     connect(inspectorPanel, &Inspector::parameterChanged, this, &MainWindow::onParameterChanged);
+    connect(inspectorPanel, &Inspector::browseRequested, this, &MainWindow::showEffectsLibrary);
+    connect(inspectorPanel, &Inspector::stackRequested, this, [this] { revealPanel("panelActiveEffects"); });
     connect(inspectorPanel, &Inspector::parameterEditStarted, this, [this](const QString&, const QString&) {
-        AppState::instance().pushUndoState();
+        // One undo entry per gesture, starting with its first value change.
+        lastParameterUndoClock.invalidate();
     });
     connect(inspectorPanel, &Inspector::scrubRequested, this, &MainWindow::onTimelineScrubbed);
-    connect(inspectorPanel, &Inspector::keyframeRemoveRequested, this, [this](const QString& effId, const QString& paramName, double time) {
-        auto* effects = activeEffects();
-        if (!effects) return;
-        for (auto& eff : *effects) {
-            if (QString::fromStdString(eff.pluginId) == effId) {
-                for (auto& param : eff.parameters) {
-                    if (QString::fromStdString(param.name) == paramName) {
-                        param.curve.removeKeyframeAt(time, 0.05);
-                        if (timelinePanel) timelinePanel->update();
-                        if (inspectorPanel) inspectorPanel->syncParameters(eff.parameters);
-                        onTimelineScrubbed(currentPlayhead);
-                        return;
-                    }
-                }
-            }
-        }
-    });
-    connect(inspectorPanel, &Inspector::keyframeRequested, this, [this](const QString& effId, const QString& paramName, double time, double value) {
-        auto* effects = activeEffects();
-        if (!effects) return;
-        for (auto& eff : *effects) {
-            if (QString::fromStdString(eff.pluginId) == effId) {
-                for (auto& param : eff.parameters) {
-                    if (QString::fromStdString(param.name) == paramName) {
-                        param.curve.insertKeyframe(time, value);
-                        if (timelinePanel) timelinePanel->update();
-                        if (inspectorPanel) inspectorPanel->syncParameters(eff.parameters);
-                        onTimelineScrubbed(currentPlayhead);
-                        return;
-                    }
-                }
-            }
-        }
-    });
-    connect(inspectorPanel, &Inspector::keyframeInterpolationRequested, this, [this](const QString& effId, const QString& paramName, double time, int command) {
-        auto* effects = activeEffects();
-        if (!effects || command < 0 || command >= static_cast<int>(KeyframeInterpolation::Count)) return;
-        const auto interpolation = static_cast<KeyframeInterpolation>(command);
-        for (auto& effect : *effects) {
-            if (QString::fromStdString(effect.pluginId) != effId) continue;
-            for (auto& parameter : effect.parameters) {
-                if (QString::fromStdString(parameter.name) != paramName || parameter.curve.indexAt(time, 0.01) < 0) continue;
-                AppState::instance().pushUndoState(QString("Keyframe: %1").arg(QString::fromLatin1(AnimationCurve::commandName(interpolation))));
-                // The project state was copied for undo: find the parameter again.
-                for (auto& effectNow : *activeEffects()) {
-                    if (QString::fromStdString(effectNow.pluginId) != effId) continue;
-                    for (auto& parameterNow : effectNow.parameters) {
-                        if (QString::fromStdString(parameterNow.name) != paramName) continue;
-                        parameterNow.curve.applyInterpolationAt(time, interpolation, 0.01);
-                        if (timelinePanel) timelinePanel->update();
-                        if (inspectorPanel) inspectorPanel->syncParameters(effectNow.parameters);
-                        onTimelineScrubbed(currentPlayhead);
-                        return;
-                    }
-                }
-                return;
-            }
-        }
-    });
-
-    connect(inspectorPanel, &Inspector::removeEffectRequested, this, [this](const QString& effectId) {
-        auto* effects = activeEffects();
-        if (!effects) return;
-        auto it = std::remove_if(effects->begin(), effects->end(), [&](const AppliedEffect& eff) {
-            return QString::fromStdString(eff.pluginId) == effectId;
-        });
-        if (it != effects->end()) {
-            AppState::instance().pushUndoState();
-            effects->erase(it, effects->end());
-            inspectorPanel->clearInspector();
-            refreshActiveEffectsList();
-            syncEffectStackToRenderer();
+    const auto editKey = [this](const QString& key, const QString& name, double time, auto change) {
+        const auto* layer = currentLayer();
+        if (!layer || layer->locked) return;
+        auto* effect = effectForEdit(key);
+        if (!effect) return;
+        for (auto& parameter : effect->parameters) {
+            if (QString::fromStdString(parameter.name) != name) continue;
+            auto& curve = parameter.curve;
+            if (!change(curve, Inspector::keyIndexAt(curve, time))) return;
+            lastParameterUndoClock.invalidate();
             timelinePanel->update();
+            inspectorPanel->syncParameters(effect->parameters);
             onTimelineScrubbed(currentPlayhead);
+            return;
         }
+    };
+    connect(inspectorPanel, &Inspector::keyframeRemoveRequested, this,
+            [editKey](const QString& key, const QString& name, double time) {
+        editKey(key, name, time, [](AnimationCurve& curve, int index) {
+            if (index < 0) return false;
+            AppState::instance().pushUndoState("Remove effect keyframe");
+            auto& keys = curve.getKeyframes();
+            keys.erase(keys.begin() + index);
+            return true;
+        });
     });
-
-    connect(inspectorPanel, &Inspector::parameterSelected, this, [this](const QString& effId, const QString& paramName) {
-        timelinePanel->selectParameter(effId, paramName);
+    connect(inspectorPanel, &Inspector::keyframeRequested, this,
+            [editKey](const QString& key, const QString& name, double time, double value) {
+        editKey(key, name, time, [time, value](AnimationCurve& curve, int index) {
+            if (index >= 0 && curve.getKeyframes()[index].value == value) return false;
+            AppState::instance().pushUndoState("Set effect keyframe");
+            if (index >= 0) curve.getKeyframes()[index].value = value;
+            else curve.insertKeyframe(time, value);
+            return true;
+        });
+    });
+    connect(inspectorPanel, &Inspector::keyframeInterpolationRequested, this,
+            [editKey](const QString& key, const QString& name, double time, int command) {
+        if (command < 0 || command >= static_cast<int>(KeyframeInterpolation::Count)) return;
+        const auto mode = static_cast<KeyframeInterpolation>(command);
+        editKey(key, name, time, [mode](AnimationCurve& curve, int index) {
+            if (index < 0) return false;
+            AppState::instance().pushUndoState(QString("Keyframe: %1").arg(QString::fromLatin1(AnimationCurve::commandName(mode))));
+            return curve.applyInterpolation(static_cast<size_t>(index), mode);
+        });
+    });
+    connect(inspectorPanel, &Inspector::removeEffectRequested, this, &MainWindow::removeEffectByKey);
+    connect(inspectorPanel, &Inspector::parameterSelected, this, [this](const QString& key, const QString& name) {
+        if (const auto* effect = effectForEdit(key)) {
+            timelinePanel->selectParameter(effectLabel(*effect), name, QString::fromStdString(effect->instanceId));
+        }
     });
 
     inspectorDock->setWidget(controlContainer);
@@ -1120,13 +1268,11 @@ void MainWindow::createDocks() {
 
     bottomTabs = new QTabWidget(bottomContainer);
     bottomTabs->setTabPosition(QTabWidget::South);
+    bottomTabs->setTabBarAutoHide(true);
 
     timelinePanel = new Timeline(this);
     timelinePanel->setSnapDistancePx(PreferencesDialog::getSnappingDistancePx());
     connect(timelinePanel, &Timeline::scrubbed, this, &MainWindow::onTimelineScrubbed);
-    // Audio edits made on the timeline itself (volume line, keyframes, fade
-    // handles, track faders and heights, master fader): one undo step per
-    // gesture, heard immediately while playing.
     connect(timelinePanel, &Timeline::audioEditStarted, this, [this](const QString& description) {
         AppState::instance().pushUndoState(description);
         if (statusBar()) statusBar()->showMessage(description, 1500);
@@ -1136,8 +1282,20 @@ void MainWindow::createDocks() {
         if (audioMixerPanel) audioMixerPanel->refresh(); // track faders follow live
     });
     connect(timelinePanel, &Timeline::audioEditFinished, this, [this]() { afterTimelineEdit(); });
-    connect(timelinePanel, &Timeline::trackHeaderClicked, this, [this](int index) { selectTrackIndex(index); });
+    connect(timelinePanel, &Timeline::trackHeaderClicked, this, chooseTrack);
     connect(timelinePanel, &Timeline::trackToggleRequested, this, [this](int index, const QString& what) {
+        if (what == "target") {
+            auto& tracks = Project::instance().getTracks();
+            if (index < 0 || index >= int(tracks.size())) return;
+            auto& track = tracks[index];
+            AppState::instance().pushUndoState(track.targeted ? "Untarget track" : "Target track");
+            track.targeted = !track.targeted;
+            timelinePanel->update();
+            statusBar()->showMessage(TimelineEdit::hasTargets(tracks)
+                ? "Highlighted V/A labels target paste, source edits and navigation. Click again to untarget."
+                : "No targets: edits use their original destinations.", 3200);
+            return;
+        }
         selectTrackIndex(index);
         if (what == "mute") toggleSelectedTrackMuted();
         else if (what == "solo") toggleSelectedTrackSolo();
@@ -1171,16 +1329,23 @@ void MainWindow::createDocks() {
     connect(timelinePanel, &Timeline::transitionApplyRequested, this, [this](int trackIndex, double cutTime, const QString& transitionId) {
         if (addTransitionAtCut(trackIndex, cutTime, transitionId)) {
             refreshActiveEffectsList();
-            syncEffectStackToRenderer();
         }
     });
-    connect(timelinePanel, &Timeline::clipSelected, this, [this](int trackIndex, int clipIndex) {
-        selectTrackIndex(trackIndex);
-        selectClip(trackIndex, clipIndex);
+    connect(timelinePanel, &Timeline::clipSelected, this, &MainWindow::selectClip);
+    connect(timelinePanel, &Timeline::clipDragChanged, this, [this](bool moving) {
+        glWidget->setTimelineDragActive(moving);
+        if (moving) {
+            resumeAfterDrag = isPlaying || previewPending || editPreviewQueued;
+            VideoEngine::instance().suspendPreviewWork();
+            if (previewPending) setPreviewPending(false);
+        } else if (resumeAfterDrag) {
+            resumeAfterDrag = false;
+            scheduleEditPreview();
+        }
     });
-    connect(timelinePanel, &Timeline::fileDropped, this, [this](int trackIndex, double dropTime, const QString& filePath) {
+    connect(timelinePanel, &Timeline::filesDropped, this, [this](int trackIndex, double dropTime, const QStringList& paths) {
         if (rejectIfTrackLocked(trackIndex)) return;
-        importMediaFile(filePath, trackIndex, dropTime);
+        importMediaFiles(paths, trackIndex, dropTime);
     });
     // From the Project panel: the media's In to Out (all of it without marks).
     connect(timelinePanel, &Timeline::mediaDropped, this, [this](int trackIndex, double dropTime, const QString& mediaId, bool insert) {
@@ -1215,107 +1380,35 @@ void MainWindow::createDocks() {
         }
         if (pluginId.isEmpty()) return;
 
-        if (AudioTransitions::isAudio(pluginId.toStdString())) {
-            const auto& tracks = Project::instance().getTracks();
-            if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) ||
-                tracks[trackIndex].type != TimelineTrackType::Audio) {
-                statusBar()->showMessage("Audio transitions go on an edit between two audio clips.", 3000);
+        if (isTransition || AudioTransitions::isAudio(pluginId.toStdString())) {
+            if (trackIndex < 0 || trackIndex >= static_cast<int>(Project::instance().getTracks().size())) {
+                statusBar()->showMessage("Drop a transition on the cut between two clips.", 3500);
                 return;
             }
-            if (addTransitionAtCut(trackIndex, dropTime, pluginId)) {
-                if (const auto* info = AudioTransitions::find(pluginId.toStdString())) {
-                    AppState::instance().nameLastStep(QString("Apply %1").arg(info->name));
-                }
-            } else {
-                statusBar()->showMessage("Drop the crossfade on an edit where two audio clips touch.", 3000);
-            }
-            return;
-        }
-
-        if (isTransition) {
-            const auto& tracks = Project::instance().getTracks();
-            if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[trackIndex].type == TimelineTrackType::Audio) return;
-            if (addTransitionAtCut(trackIndex, dropTime, pluginId)) {
+            if (addTransitionAtCut(trackIndex, dropTime, pluginId, 14.0 / timelinePanel->scale())) {
                 refreshActiveEffectsList();
-                syncEffectStackToRenderer();
             }
         } else {
             auto& tracks = Project::instance().getTracks();
             if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size())) return;
             auto& track = tracks[trackIndex];
-            if (track.type == TimelineTrackType::Audio) return;
-            ProjectClip* targetClip = nullptr;
-            for (auto& c : track.clips) {
-                if (dropTime >= c.timelineStart && dropTime < c.timelineStart + c.sourceDuration) {
-                    targetClip = &c;
-                    break;
-                }
-            }
-            if (layerScope) {
-                AppState::instance().pushUndoState();
-                AppliedEffect effect = createEffectTemplate(pluginId);
-                inheritEffectMasks(effect, track.layerEffects, track.layerMasks, nullptr);
-                track.layerEffects.push_back(std::move(effect));
-                timelinePanel->update();
-                refreshActiveEffectsList();
-                syncEffectStackToRenderer();
-                onTimelineScrubbed(currentPlayhead);
+            if (track.type == TimelineTrackType::Audio) {
+                statusBar()->showMessage("Drop visual effects on a video track.", 3000);
                 return;
             }
-            if (!targetClip) return;
-
-            AppState::instance().pushUndoState();
-            if (!targetClip->useClipEffects) {
-                targetClip->effects = track.effects;
-                targetClip->useClipEffects = true;
+            ProjectClip* targetClip = clipAtTime(track, dropTime);
+            if (targetClip) {
+                const auto id = targetClip->id;
+                applySelection(timelinePanel->linkedSelection() ? TimelineEdit::expandLinked(tracks, {id}) : std::set<std::string>{id}, id);
+            } else if (layerScope) {
+                applySelection({}, {});
+                selectTrackIndex(trackIndex);
             }
-            AppliedEffect effect = createEffectTemplate(pluginId);
-            inheritEffectMasks(effect, targetClip->effects, targetClip->masks, targetClip);
-            targetClip->effects.push_back(std::move(effect));
-            selectedClipId = QString::fromStdString(targetClip->id);
-            timelinePanel->update();
-            refreshActiveEffectsList();
-            syncEffectStackToRenderer();
+            addLibraryEffect(pluginId, track, targetClip, true);
         }
     });
 
-    connect(timelinePanel, &Timeline::selectionMoveStarted, this, [this]() {
-        dragBaseTracks = Project::instance().getTracks();
-        dragSelection = timelinePanel->selectedClips();
-        selectionDragActive = true;
-        selectionDragUndoPending = true;
-    });
-    connect(timelinePanel, &Timeline::selectionMoveRequested, this, [this](double deltaTime, int trackSteps) {
-        if (!selectionDragActive) return;
-        auto& tracks = Project::instance().getTracks();
-        std::vector<TimelineTrack> moved = dragBaseTracks;
-        bool changed = std::abs(deltaTime) > 1e-9 || trackSteps != 0;
-        if (changed) {
-            const auto result = TimelineEdit::moveClips(moved, dragSelection, deltaTime, trackSteps);
-            if (!result.ok) {
-                statusBar()->showMessage(QString::fromStdString(result.error), 1500);
-                moved = dragBaseTracks;
-            }
-        }
-        if (selectionDragUndoPending && changed) {
-            // The project still holds the pre-drag state here.
-            AppState::instance().pushUndoState(dragSelection.size() == 1 ? "Move clip" : QString("Move %1 clips").arg(dragSelection.size()));
-            selectionDragUndoPending = false;
-        }
-        const bool trackCountChanged = moved.size() != tracks.size();
-        tracks = std::move(moved);
-        if (trackCountChanged) refreshTrackList();
-        timelinePanel->setDuration(std::max(10.0, Project::instance().getDuration() + 5.0));
-        timelinePanel->update();
-        onTimelineScrubbed(currentPlayhead);
-    });
-    connect(timelinePanel, &Timeline::selectionMoveFinished, this, [this]() {
-        selectionDragActive = false;
-        selectionDragUndoPending = false;
-        dragBaseTracks.clear();
-        dragSelection.clear();
-        afterTimelineEdit();
-    });
+    connect(timelinePanel, &Timeline::selectionMoveRequested, this, &MainWindow::commitSelectionMove);
     // Edge trims: the clip and its linked partners by one shared delta,
     // applied to the pre-trim state, limited by the media length.
     connect(timelinePanel, &Timeline::trimStarted, this, [this](const QString& clipId, bool leftEdge, int mode) {
@@ -1336,13 +1429,14 @@ void MainWindow::createDocks() {
         };
         const auto edge = trimLeftEdge ? TimelineEdit::TrimEdge::Left : TimelineEdit::TrimEdge::Right;
         TimelineEdit::TrimResult result;
+        const double frame = frameDuration();
         switch (trimDragMode) {
-        case Timeline::TrimRipple: result = TimelineEdit::rippleTrim(trimmed, dragSelection, edge, delta, media); break;
-        case Timeline::TrimRoll: result = TimelineEdit::rollEdit(trimmed, dragSelection, edge, delta, media); break;
+        case Timeline::TrimRipple: result = TimelineEdit::rippleTrim(trimmed, dragSelection, edge, delta, media, frame); break;
+        case Timeline::TrimRoll: result = TimelineEdit::rollEdit(trimmed, dragSelection, edge, delta, media, frame); break;
         case Timeline::TrimSlip: result = TimelineEdit::slipClips(trimmed, dragSelection, delta, media); break;
-        case Timeline::TrimSlide: result = TimelineEdit::slideClips(trimmed, dragSelection, delta, media); break;
-        case Timeline::TrimRateStretch: result = TimelineEdit::rateStretch(trimmed, dragSelection, edge, delta); break;
-        default: result = TimelineEdit::trimClips(trimmed, dragSelection, edge, delta, media); break;
+        case Timeline::TrimSlide: result = TimelineEdit::slideClips(trimmed, dragSelection, delta, media, frame); break;
+        case Timeline::TrimRateStretch: result = TimelineEdit::rateStretch(trimmed, dragSelection, edge, delta, frame); break;
+        default: result = TimelineEdit::trimClips(trimmed, dragSelection, edge, delta, media, frame); break;
         }
         if (!result.ok) {
             statusBar()->showMessage(QString::fromStdString(result.error), 1500);
@@ -1369,6 +1463,7 @@ void MainWindow::createDocks() {
         const auto& selection = timelinePanel->selectedClips();
         if (selection.empty()) {
             selectedClipId.clear();
+            refreshActiveEffectsList();
         } else if (selection.size() > 1) {
             statusBar()->showMessage(QString("%1 clips selected").arg(selection.size()), 1500);
         }
@@ -1377,10 +1472,14 @@ void MainWindow::createDocks() {
         editTransition(trackIndex, transIndex);
     });
     connect(timelinePanel, &Timeline::editCommandRequested, this, [this](const QString& command) {
-        runEditCommand(command);
+        if (command == "open_effects") showEffectsLibrary();
+        else if (command == "properties") revealPanel("panelEffectControls");
+        else if (command == "split") cutClipAtPlayhead();
+        else runEditCommand(command);
     });
 
     connect(timelinePanel, &Timeline::renameClipRequested, this, [this](int trackIndex, int clipIndex) {
+        if (rejectIfTrackLocked(trackIndex)) return;
         auto& tracks = Project::instance().getTracks();
         if (trackIndex >= 0 && trackIndex < static_cast<int>(tracks.size())) {
             if (clipIndex >= 0 && clipIndex < static_cast<int>(tracks[trackIndex].clips.size())) {
@@ -1396,30 +1495,16 @@ void MainWindow::createDocks() {
         }
     });
 
-    connect(timelinePanel, &Timeline::deleteTransitionRequested, this, [this](int trackIndex, int transIndex) {
-        AppState::instance().pushUndoState();
-        auto& tracks = Project::instance().getTracks();
-        if (trackIndex >= 0 && trackIndex < (int)tracks.size()) {
-            auto& transitions = tracks[trackIndex].transitions;
-            if (transIndex >= 0 && transIndex < (int)transitions.size()) {
-                transitions.erase(transitions.begin() + transIndex);
-                timelinePanel->update();
-            }
-        }
-    });
+    connect(timelinePanel, &Timeline::deleteTransitionRequested, this, &MainWindow::removeTransition);
 
     QScrollArea* timelineScroll = new QScrollArea(this);
     timelineScroll->setWidget(timelinePanel);
-    // The track header column stays at the left of the view: repaint the
-    // whole visible area when scrolling sideways (scrolled pixels would
-    // otherwise carry an old copy of the header along).
+    // Horizontal scrolling must repaint the fixed track headers too.
     connect(timelineScroll->horizontalScrollBar(), &QScrollBar::valueChanged, timelinePanel, [this](int) { timelinePanel->update(); });
     timelineScroll->setWidgetResizable(true);
     timelineScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     timelineScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
-    // Timeline tools (Premiere's tool panel, in a slim row over the tracks):
-    // Selection / Razor, Snap, Linked Selection, Export Frame.
     QWidget* timelineTab = new QWidget(this);
     auto* timelineTabLayout = new QVBoxLayout(timelineTab);
     timelineTabLayout->setContentsMargins(0, 0, 0, 0);
@@ -1427,39 +1512,59 @@ void MainWindow::createDocks() {
     QWidget* toolRow = new QWidget(timelineTab);
     toolRow->setObjectName("timelineToolRow");
     auto* toolLayout = new QHBoxLayout(toolRow);
-    toolLayout->setContentsMargins(4, 2, 4, 0);
-    toolLayout->setSpacing(3);
+    toolLayout->setContentsMargins(UiMetrics::tight, 2, UiMetrics::tight, 2);
+    toolLayout->setSpacing(2);
+    const auto divider = [toolRow, toolLayout] {
+        auto* rule = new QFrame(toolRow);
+        rule->setProperty("zRole", "toolDivider");
+        rule->setFixedSize(UiMetrics::stroke, UiMetrics::icon);
+        toolLayout->addSpacing(2);
+        toolLayout->addWidget(rule);
+        toolLayout->addSpacing(2);
+    };
     const auto toolButton = [toolRow](QAction* action, VectorIcon::Type icon, const char* name) {
         auto* button = new QToolButton(toolRow);
         button->setObjectName(name);
-        action->setIcon(VectorIcon::create(icon, QColor(220, 215, 235), QSize(16, 16)));
+        button->setAccessibleName(action->text().remove('&'));
+        button->setFocusPolicy(Qt::StrongFocus);
+        action->setIcon(VectorIcon::create(icon));
         button->setDefaultAction(action);
-        button->setIconSize(QSize(16, 16));
-        button->setFixedSize(26, 22);
+        button->setIconSize(QSize(UiMetrics::toolIcon, UiMetrics::toolIcon));
+        button->setFixedSize(UiMetrics::smallButton + UiMetrics::tight, UiMetrics::control);
         button->setAutoRaise(true);
-        button->setStyleSheet("QToolButton { padding: 0px; border: 1px solid transparent; border-radius: 3px; background: transparent; }"
-                              "QToolButton:hover { border-color: #4E4E58; background: #24242C; }"
-                              "QToolButton:checked { border-color: #FF4F91; background: #3A1426; }");
         return button;
     };
     toolLayout->addWidget(toolButton(selectionToolAct, VectorIcon::Type::SelectTool, "selectionToolButton"));
     toolLayout->addWidget(toolButton(razorToolAct, VectorIcon::Type::RazorTool, "razorToolButton"));
+    divider();
     toolLayout->addWidget(toolButton(rippleToolAct, VectorIcon::Type::RippleTool, "rippleToolButton"));
     toolLayout->addWidget(toolButton(rollingToolAct, VectorIcon::Type::RollingTool, "rollingToolButton"));
     toolLayout->addWidget(toolButton(slipToolAct, VectorIcon::Type::SlipTool, "slipToolButton"));
     toolLayout->addWidget(toolButton(slideToolAct, VectorIcon::Type::SlideTool, "slideToolButton"));
     toolLayout->addWidget(toolButton(rateStretchToolAct, VectorIcon::Type::RateStretchTool, "rateStretchToolButton"));
+    divider();
     toolLayout->addWidget(toolButton(trackSelectForwardToolAct, VectorIcon::Type::TrackSelectForwardTool, "trackSelectForwardToolButton"));
     toolLayout->addWidget(toolButton(trackSelectBackwardToolAct, VectorIcon::Type::TrackSelectBackwardTool, "trackSelectBackwardToolButton"));
+    divider();
     toolLayout->addWidget(toolButton(handToolAct, VectorIcon::Type::HandTool, "handToolButton"));
     toolLayout->addWidget(toolButton(zoomToolAct, VectorIcon::Type::ZoomTool, "zoomToolButton"));
-    auto* separator = new QFrame(toolRow);
-    separator->setFrameShape(QFrame::VLine);
-    separator->setStyleSheet("color: #303036;");
-    toolLayout->addWidget(separator);
+    divider();
     toolLayout->addWidget(toolButton(snapAct, VectorIcon::Type::Snap, "snapButton"));
     toolLayout->addWidget(toolButton(linkedSelectionAct, VectorIcon::Type::LinkedSelection, "linkedSelectionButton"));
-    toolLayout->addStretch();
+    toolLayout->addSpacing(10);
+    toolHint = new ElidedLabel({}, toolRow);
+    toolHint->setObjectName("activeToolHint");
+    toolHint->setProperty("zRole", "hint");
+    toolLayout->addWidget(toolHint, 1);
+    auto* split = new QToolButton(toolRow);
+    split->setObjectName("splitAtPlayhead");
+    cutAct->setIconText("Split");
+    split->setDefaultAction(cutAct);
+    split->setAccessibleName("Split at playhead");
+    split->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    split->setIconSize(QSize(UiMetrics::icon, UiMetrics::icon));
+    split->setMinimumHeight(UiMetrics::control);
+    toolLayout->addWidget(split);
     toolLayout->addWidget(toolButton(exportFrameAct, VectorIcon::Type::Camera, "exportFrameButton"));
     timelineTabLayout->addWidget(toolRow);
     timelineTabLayout->addWidget(timelineScroll, 1);
@@ -1479,19 +1584,18 @@ void MainWindow::createDocks() {
         std::clamp(QSettings().value("Timeline/Thumbnails", 3).toInt(), 0, 3)));
     timelinePanel->setShowDuplicateFrames(QSettings().value("Timeline/DuplicateFrames", false).toBool());
 
-    sidebarDock->setMinimumWidth(220);
-    inspectorDock->setMinimumWidth(260);
+    sidebarDock->setMinimumWidth(UiMetrics::projectMin);
+    inspectorDock->setMinimumWidth(UiMetrics::inspectorMin);
 
     QList<QDockWidget*> hDocks;
     hDocks << sidebarDock << inspectorDock;
     QList<int> hSizes;
-    hSizes << 240 << 300;
+    hSizes << 340 << 390;
     resizeDocks(hDocks, hSizes, Qt::Horizontal);
 
-    bottomDock->setMinimumHeight(240);
+    bottomDock->setMinimumHeight(140);
+    resizeDocks({bottomDock}, {240}, Qt::Vertical);
 }
-
-// ------------------------------------------------------------ Audio Track Mixer
 
 void MainWindow::createAudioMixerPanel(QDockWidget* tabWith) {
     auto* dock = new QDockWidget("Audio Track Mixer", this);
@@ -1499,7 +1603,7 @@ void MainWindow::createAudioMixerPanel(QDockWidget* tabWith) {
     dock->setAllowedAreas(Qt::AllDockWidgetAreas);
     panelDocks.append(dock);
     audioMixerPanel = new AudioMixerPanel(dock);
-    dock->setWidget(audioMixerPanel);
+    dock->setWidget(DialogLayout::scrollPage(audioMixerPanel, "mixerScroll"));
     addDockWidget(Qt::RightDockWidgetArea, dock);
     if (tabWith) {
         tabifyDockWidget(tabWith, dock);
@@ -1558,12 +1662,12 @@ void MainWindow::editAudioEffects(int trackIndex) {
     dialog.setMinimumSize(560, 360);
     auto* layout = new QHBoxLayout(&dialog);
     auto* left = new QVBoxLayout();
-    auto* list = new QListWidget(&dialog);
+    auto* list = new GuidedList(&dialog, "Audio effects", "Choose an effect below and click Add.");
     list->setObjectName("fxList");
     list->setToolTip("Effects run top to bottom. Untick to bypass.");
     left->addWidget(list, 1);
     auto* addRow = new QHBoxLayout();
-    auto* typeCombo = new QComboBox(&dialog);
+    auto* typeCombo = new FocusWheel<QComboBox>(&dialog);
     typeCombo->setObjectName("fxType");
     for (const auto& descriptor : AudioEffects::all()) {
         typeCombo->addItem(QString::fromUtf8(descriptor.name), QString::fromUtf8(descriptor.id));
@@ -1590,7 +1694,7 @@ void MainWindow::editAudioEffects(int trackIndex) {
     auto* right = new QVBoxLayout();
     auto* description = new QLabel(&dialog);
     description->setWordWrap(true);
-    description->setStyleSheet("color: #918B92;");
+    description->setProperty("zRole", "hint");
     right->addWidget(description);
     auto* paramsHost = new QWidget(&dialog);
     auto* paramsForm = new QFormLayout(paramsHost);
@@ -1611,8 +1715,12 @@ void MainWindow::editAudioEffects(int trackIndex) {
     std::function<void()> rebuildList;
     std::function<void()> rebuildParams;
     rebuildParams = [&]() {
-        while (QLayoutItem* item = paramsForm->takeAt(0)) {
-            if (QWidget* widget = item->widget()) widget->deleteLater();
+        while (paramsForm->count() > 0) {
+            auto* item = paramsForm->takeAt(0);
+            if (QWidget* widget = item->widget()) {
+                widget->hide();
+                widget->deleteLater();
+            }
             delete item;
         }
         auto* effects = target();
@@ -1629,7 +1737,7 @@ void MainWindow::editAudioEffects(int trackIndex) {
         }
         description->setText(QString::fromUtf8(descriptor->description));
         for (const auto& param : descriptor->params) {
-            auto* spin = new QDoubleSpinBox(paramsHost);
+            auto* spin = new FocusWheel<QDoubleSpinBox>(paramsHost);
             spin->setObjectName(QString("fxParam_%1").arg(param.key));
             const double span = param.maximum - param.minimum;
             spin->setDecimals(span >= 1000.0 ? 0 : 1);

@@ -1,6 +1,4 @@
-# Samples memory of bench_export.exe (and its FFmpeg child) plus total CPU
-# load every few seconds until the process exits. Usage:
-#   powershell -File tests/bench/monitor_process.ps1 <out.csv> [intervalSeconds]
+# Usage: monitor_process.ps1 <out.csv> [intervalSeconds]
 param(
     [Parameter(Mandatory = $true)][string]$OutCsv,
     [int]$IntervalSeconds = 3

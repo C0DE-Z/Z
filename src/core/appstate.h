@@ -2,13 +2,12 @@
 #define APPSTATE_H
 
 #include <QObject>
-#include <QList>
-#include <QJsonObject>
+#include <deque>
 #include <QStringList>
 #include "project.h"
 
 // Undo history: snapshots of the whole project, each with the name of the
-// edit that followed it (Premiere's History panel lists these names).
+// edit that followed it.
 class AppState : public QObject {
     Q_OBJECT
 
@@ -56,8 +55,8 @@ signals:
 private:
     AppState() = default;
 
-    QList<QJsonObject> undoStack;
-    QList<QJsonObject> redoStack;
+    std::deque<Project> undoStack;
+    std::deque<Project> redoStack;
     QStringList undoNames; // parallel to undoStack: the edit after each state
     QStringList redoNames; // parallel to redoStack
     bool trimmed = false;

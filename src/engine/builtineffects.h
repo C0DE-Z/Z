@@ -1,12 +1,5 @@
 #pragma once
 
-// Effects implemented in the decoder (on the CPU, baked into decoded frames)
-// rather than as GLSL shader plugins. The effects browser lists them in the
-// same categories as the shader plugins, and the renderer routes these ids to
-// the decoder instead of the GPU effect stack.
-//
-// Ids are stored in project files: never change an existing id.
-
 #include <string>
 #include <vector>
 
@@ -50,9 +43,12 @@ inline const Info* find(const std::string& id) {
     return nullptr;
 }
 
-// True for ids handled by the decoder rather than the GPU effect stack.
+inline bool isTemporalLogic(const std::string& id) {
+    return id == "cpu_and" || id == "cpu_or" || id == "cpu_xor" || id == "cpu_xnor" || id == "cpu_nand";
+}
+
 inline bool isDecoderEffect(const std::string& id) {
-    return find(id) != nullptr;
+    return find(id) != nullptr && !isTemporalLogic(id);
 }
 
 } // namespace BuiltinEffects

@@ -1,31 +1,62 @@
 #ifndef TIMECODE_H
 #define TIMECODE_H
 
-// Reading a time the user typed into the timecode field (as Premiere's
-// playhead position field). Header-only so the tests can use it directly.
-//
-//   "00:01:02:12", "1:02:12", "1;02;12"  hours:minutes:seconds:frames, fields
-//                                        counted from the right
-//   "1:02.5", "62.5", "62.5s"            seconds with a decimal point
-//                                        (optionally after minutes/hours)
-//   "10212"                              digits only: frames, seconds, minutes
-//                                        and hours, two digits each from the
-//                                        right ("512" = 5 s 12 frames)
-//   "+12", "-1:00", "+2.5s"              relative to the current time (plain
-//                                        digits count frames)
+// Bare digits are packed HHMMSSFF. Signed digits are relative frame counts.
 
 #include <QString>
 #include <QStringList>
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <vector>
 
 namespace Timecode {
 
+// Use integer sequence frames for navigation, not a sum of frame durations.
+// The conversion boundary remains seconds for old projects, audio and source PTS.
+struct FrameGrid {
+    qint64 numerator = 30;
+    qint64 denominator = 1;
+
+    static FrameGrid fromRate(double fps) {
+        if (!std::isfinite(fps) || fps < 1.0 || fps > 1000.0) return {};
+        for (int nominal : {24, 30, 48, 60, 120}) {
+            if (std::abs(fps - nominal * 1000.0 / 1001.0) < 0.00015) return {nominal * 1000, 1001};
+        }
+        const qint64 units = std::llround(fps * 1000000.0);
+        const qint64 divisor = std::gcd(units, qint64(1000000));
+        return {units / divisor, 1000000 / divisor};
+    }
+    double fps() const { return double(numerator) / denominator; }
+    int nominal() const { return int(std::lround(fps())); }
+    double seconds(qint64 frame) const { return double(frame) * denominator / numerator; }
+    qint64 nearest(double time) const { return std::llround(time * numerator / denominator); }
+    qint64 containing(double time) const { return qint64(std::floor(time * numerator / denominator + 1e-7)); }
+    double shifted(double time, int frames) const {
+        const qint64 anchor = nearest(time);
+        return seconds(anchor + frames) + (time - seconds(anchor));
+    }
+};
+
 inline bool parse(QString text, double fps, double current, double& result) {
     text = text.trimmed();
-    if (text.isEmpty() || !(fps > 0.0)) return false;
+    if (text.isEmpty() || !std::isfinite(fps) || !(fps > 0.0)) return false;
+    const FrameGrid grid = FrameGrid::fromRate(fps);
+    const bool drop = text.contains(';');
+    const auto readTimecode = [&](qint64 hours, qint64 minutes, qint64 seconds, qint64 frames, double& out) {
+        if (hours > 99999 || minutes >= 60 || seconds >= 60 || frames >= grid.nominal()) return false;
+        const auto totalMinutes = hours * 60 + minutes;
+        auto count = (totalMinutes * 60 + seconds) * grid.nominal() + frames;
+        if (drop) {
+            if (grid.denominator != 1001 || (grid.nominal() != 30 && grid.nominal() != 60)) return false;
+            const int skipped = grid.nominal() / 15;
+            if (seconds == 0 && minutes % 10 && frames < skipped) return false;
+            count -= skipped * (totalMinutes - totalMinutes / 10);
+        }
+        out = grid.seconds(count);
+        return true;
+    };
     int sign = 0;
     if (text.startsWith('+')) {
         sign = 1;
@@ -61,22 +92,25 @@ inline bool parse(QString text, double fps, double current, double& result) {
             fields.push_back(value);
         }
         while (fields.size() < 4) fields.insert(fields.begin(), 0);
-        seconds = fields[0] * 3600.0 + fields[1] * 60.0 + fields[2] + fields[3] / fps;
+        if (!readTimecode(fields[0], fields[1], fields[2], fields[3], seconds)) return false;
     } else {
         for (const QChar c : text) {
             if (!c.isDigit()) return false;
         }
         if (sign != 0) {
-            seconds = text.toLongLong() / fps; // relative: frames
+            bool ok = false;
+            const auto offset = text.toLongLong(&ok);
+            if (!ok) return false;
+            seconds = grid.seconds(offset);
         } else {
             if (text.size() > 8) return false;
             const QString digits = text.rightJustified(8, '0');
-            seconds = digits.mid(0, 2).toInt() * 3600.0 + digits.mid(2, 2).toInt() * 60.0 + digits.mid(4, 2).toInt() +
-                      digits.mid(6, 2).toInt() / fps;
+            if (!readTimecode(digits.mid(0, 2).toInt(), digits.mid(2, 2).toInt(), digits.mid(4, 2).toInt(),
+                              digits.mid(6, 2).toInt(), seconds)) return false;
         }
     }
     result = sign == 0 ? seconds : current + sign * seconds;
-    if (!std::isfinite(result)) return false;
+    if (!std::isfinite(result) || result > 359999999.0) return false;
     if (result < 0.0) result = 0.0;
     return true;
 }
@@ -94,16 +128,14 @@ inline QString format(double seconds, double fps, int style = 0) {
             .arg(totalMs % 1000, 3, 10, QChar('0'));
     }
     if (style == 2) return QString("%1 s").arg(seconds, 0, 'f', 3);
-    if (!(fps > 0.0)) fps = 30.0;
-    const long long hours = totalMs / 3600000;
-    const long long mins = (totalMs % 3600000) / 60000;
-    const int frames = std::min(static_cast<int>(std::ceil(fps)) - 1,
-                                static_cast<int>((seconds - std::floor(seconds)) * fps + 1e-6));
+    const auto grid = FrameGrid::fromRate(fps);
+    const auto ordinal = grid.containing(seconds);
+    const auto whole = ordinal / grid.nominal();
     return QString("%1:%2:%3:%4")
-        .arg(hours, 2, 10, QChar('0'))
-        .arg(mins, 2, 10, QChar('0'))
-        .arg(secs, 2, 10, QChar('0'))
-        .arg(std::max(0, frames), 2, 10, QChar('0'));
+        .arg(whole / 3600, 2, 10, QChar('0'))
+        .arg(whole / 60 % 60, 2, 10, QChar('0'))
+        .arg(whole % 60, 2, 10, QChar('0'))
+        .arg(ordinal % grid.nominal(), 2, 10, QChar('0'));
 }
 
 } // namespace Timecode

@@ -15,7 +15,7 @@ std::function<void(const QString&, int)>& reporterSlot() {
 }
 
 constexpr int kWidth = 520;
-constexpr int kHeight = 300;
+constexpr int kHeight = 220;
 const QColor kPanel(17, 17, 22);
 const QColor kBorder(48, 48, 54);
 const QColor kAccent(255, 79, 145);
@@ -23,7 +23,6 @@ const QColor kAccentLight(255, 114, 170);
 const QColor kText(195, 190, 195);
 const QColor kMuted(145, 139, 146);
 
-// The static artwork: everything except the status line and progress bar.
 QPixmap drawArtwork(const QString& version, bool developerBuild, qreal devicePixelRatio) {
     QPixmap pixmap(QSize(kWidth, kHeight) * devicePixelRatio);
     pixmap.setDevicePixelRatio(devicePixelRatio);
@@ -32,7 +31,6 @@ QPixmap drawArtwork(const QString& version, bool developerBuild, qreal devicePix
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
 
-    painter.fillRect(QRect(0, 0, kWidth, kHeight), kPanel);
     painter.setPen(kBorder);
     painter.drawRect(QRect(0, 0, kWidth - 1, kHeight - 1));
 
@@ -41,18 +39,18 @@ QPixmap drawArtwork(const QString& version, bool developerBuild, qreal devicePix
     titleFont.setWeight(QFont::DemiBold);
     painter.setFont(titleFont);
     painter.setPen(Qt::white);
-    painter.drawText(QRectF(40, 82, kWidth - 80, 40), Qt::AlignLeft | Qt::AlignVCenter, "Z Video Editor");
+    painter.drawText(QRectF(40, 32, kWidth - 80, 40), Qt::AlignLeft | Qt::AlignVCenter, "Z Video Editor");
 
     QFont detailFont("JetBrains Mono");
     detailFont.setStyleHint(QFont::Monospace);
     detailFont.setPixelSize(12);
     painter.setFont(detailFont);
     painter.setPen(kMuted);
-    painter.drawText(QRectF(42, 124, kWidth - 80, 20), Qt::AlignLeft | Qt::AlignVCenter,
+    painter.drawText(QRectF(42, 76, kWidth - 80, 20), Qt::AlignLeft | Qt::AlignVCenter,
         QString("Version %1").arg(version));
 
     if (developerBuild) {
-        const QRectF badge(42, 150, 92, 20);
+        const QRectF badge(42, 102, 92, 20);
         QPainterPath badgePath;
         badgePath.addRoundedRect(badge, 4, 4);
         painter.fillPath(badgePath, QColor(255, 79, 145, 40));
@@ -64,6 +62,15 @@ QPixmap drawArtwork(const QString& version, bool developerBuild, qreal devicePix
 } // namespace
 
 namespace StartupProgress {
+QString displayVersion() {
+    QString version = QApplication::applicationVersion();
+    if (version.isEmpty()) version = QStringLiteral(Z_APP_VERSION);
+#ifdef Z_BUILD_LABEL
+    version += QStringLiteral(" (" Z_BUILD_LABEL ")");
+#endif
+    return version;
+}
+
 void setReporter(std::function<void(const QString&, int)> reporter) {
     reporterSlot() = std::move(reporter);
 }

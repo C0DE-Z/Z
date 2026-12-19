@@ -28,10 +28,7 @@ double loudnessOf(double meanSquareSum) {
 }
 
 Meter::Meter(int sampleRate) : rate(std::max(8000, sampleRate)) {
-    // K-weighting, stage 1: the head's acoustic effect (a high shelf of
-    // about +4 dB above 1.5 kHz). Analogue prototype from BS.1770, mapped to
-    // this sample rate with the bilinear transform (at 48 kHz this gives the
-    // coefficients printed in the standard).
+    // Map the BS.1770 high shelf to the current sample rate via the bilinear transform.
     {
         const double f0 = 1681.974450955533;
         const double gainDb = 3.999843853973347;

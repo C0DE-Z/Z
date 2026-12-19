@@ -61,8 +61,7 @@ private:
     int64_t end;
 };
 
-// Only enter GraphProto input/output ValueInfo records; weights, initializers
-// and node bodies are skipped by wire length. Bound depth and string lengths.
+// Read only graph input/output metadata. Skip weights and node bodies by wire length.
 bool tensorFields(std::istream& in, int64_t end, int level, YoloTensor& tensor) {
     WireReader fields(in, end);
     while (!fields.atEnd()) {

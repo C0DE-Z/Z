@@ -1,18 +1,7 @@
 #ifndef CAPTIONS_H
 #define CAPTIONS_H
 
-// SubRip (.srt) captions: reading and writing the cues Premiere imports and
-// exports as a caption track. Header-only so the unit tests use it directly.
-//
-//   1
-//   00:00:01,000 --> 00:00:03,500
-//   First line
-//   Second line
-//
-// Reading is forgiving: a byte-order mark, CRLF line ends, missing cue
-// numbers, "." instead of "," and position settings after the times are
-// accepted; formatting tags (<i>, <b>, <font ...>, {\an8}) are removed from
-// the text.
+// Import strips formatting tags and cue positioning.
 
 #include <QRegularExpression>
 #include <QString>

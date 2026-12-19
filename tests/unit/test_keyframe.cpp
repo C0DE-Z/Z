@@ -1,8 +1,4 @@
-// Keyframe curves: linear, hold, Bezier (also as saved by older versions),
-// Premiere's Temporal Interpolation commands (Linear, Bezier, Auto Bezier,
-// Hold, Ease In, Ease Out) with their exact cubic values, no overshoot from
-// Auto Bezier, commands that leave the other side alone, value edits that
-// keep the interpolation, and the project-file round trip.
+#include "test_checks.h"
 #include "core/keyframe.h"
 #include "core/keyframejson.h"
 
@@ -11,12 +7,8 @@
 
 namespace {
 
-int failures = 0;
-
-void check(bool condition, const char* what) {
-    std::printf("%s %s\n", condition ? "ok:  " : "FAIL:", what);
-    if (!condition) ++failures;
-}
+using ZTest::check;
+using ZTest::failures;
 
 bool near(double a, double b, double tolerance = 1e-9) {
     return std::abs(a - b) <= tolerance;

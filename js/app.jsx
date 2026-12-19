@@ -11,7 +11,6 @@ import { downloads, github, loadChannels, releases } from './releases.js';
 function Header() {
   return (
     <header id="top">
-      <a className="brand" href="#top" aria-label="Z home">Z</a>
       <nav aria-label="Main navigation">
         <a href="#editor">editor</a>
         <a href="#demo">demo</a>

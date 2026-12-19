@@ -1,25 +1,8 @@
 #ifndef CLIPENVELOPE_H
 #define CLIPENVELOPE_H
 
-// Clip volume automation: one envelope per clip, evaluated by the same code
-// for preview playback, export and the timeline drawing.
-//
-//   gain(u) = dB->linear(level(source(u))) x fadeIn(u) x fadeOut(u)
-//
-// * level: the clip volume in dB. Without keyframes it is the clip's static
-//   volume. With keyframes it follows them: keys are pinned to source times
-//   (like speed points they stay on the same footage through trims, splits
-//   and speed changes), interpolated in dB (straight or eased) and held
-//   before the first and after the last key.
-// * fades: attached to the clip edges, so they follow trims. The fade in
-//   ramps from silence to the level over `length` timeline seconds from the
-//   start; the fade out from the level to silence at the end. `outside` is the
-//   part of a fade beyond the clip edge. It is non-zero only after a split
-//   inside a fade, so each half continues the original ramp exactly.
-// * shapes: linear amplitude (x) or equal power (sin(x * pi / 2)); x is the
-//   progress through the fade, 0 at the silent end.
-// Fade handles and keyframes edit this one envelope; there is no separate
-// fade processing anywhere.
+// Gain keys use source time; fades use timeline seconds from the clip edges.
+// `outside` preserves the ramp when a split falls inside a fade.
 
 #include "core/cliptime.h"
 
@@ -29,8 +12,6 @@
 
 enum class FadeShape { Linear, EqualPower };
 
-// Routing of a clip's two channels: as recorded, the left channel on both
-// sides, the right channel on both, swapped, or their mono sum (average).
 enum class AudioChannelMode { Stereo, LeftToBoth, RightToBoth, Swap, Mono };
 
 struct ClipFade {

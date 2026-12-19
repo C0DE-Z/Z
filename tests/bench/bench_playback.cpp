@@ -1,6 +1,3 @@
-// Playback performance benchmark (not a test). Times each stage of the
-// decode -> convert -> mask path on a real clip:
-//   bench_playback <video file>
 #include "engine/videodecoder.h"
 #include "engine/maskgenerator.h"
 #include <QGuiApplication>

@@ -26,7 +26,6 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # --- Linux Dependencies Setup ---
       - name: Install Linux Dependencies (Ubuntu)
         if: matrix.platform == 'linux'
         run: |
@@ -48,14 +47,12 @@ jobs:
             libopencv-dev \
             pkg-config
 
-      # --- macOS Dependencies Setup ---
       - name: Install macOS Dependencies (Homebrew)
         if: matrix.platform == 'macos'
         run: |
           brew update
           brew install qt6 ffmpeg opencv portaudio sqlite3 pkg-config ninja cmake
 
-      # --- Windows Dependencies Setup ---
       - name: Setup MSYS2 UCRT64 on Windows
         if: matrix.platform == 'windows'
         uses: msys2/setup-msys2@v2
@@ -72,7 +69,6 @@ jobs:
             mingw-w64-ucrt-x86_64-portaudio
             mingw-w64-ucrt-x86_64-sqlite3
 
-      # --- Build Process (Linux & macOS) ---
       - name: Configure CMake (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
@@ -83,7 +79,6 @@ jobs:
         run: |
           cmake --build build --config Release
 
-      # --- Build Process (Windows MSYS2) ---
       - name: Build Executable (Windows MSYS2)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
@@ -91,7 +86,6 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release
 
-      # --- Upload Binaries ---
       - name: Upload Build Output Artifact
         uses: actions/upload-artifact@v4
         with:

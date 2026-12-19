@@ -5,13 +5,70 @@
 #include "core/labels.h"
 #include "engine/builtintransitions.h"
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QDebug>
 #include <QSaveFile>
+#include <QUuid>
 #include <algorithm>
 #include <optional>
+#include <limits>
+#include <set>
+
+namespace TrackLayout {
+
+int indexOf(const std::vector<TimelineTrack>& tracks, int id) {
+    const auto it = std::find_if(tracks.begin(), tracks.end(), [id](const auto& t) { return t.id == id; });
+    return it == tracks.end() ? -1 : static_cast<int>(it - tracks.begin());
+}
+
+int nextId(const std::vector<TimelineTrack>& tracks) {
+    int id = 1;
+    for (const auto& track : tracks) {
+        if (track.id >= id && track.id < std::numeric_limits<int>::max()) id = track.id + 1;
+    }
+    if (id == std::numeric_limits<int>::max()) {
+        id = 1;
+        while (indexOf(tracks, id) >= 0) ++id;
+    }
+    return id;
+}
+
+int videoCount(const std::vector<TimelineTrack>& tracks) {
+    return static_cast<int>(std::count_if(tracks.begin(), tracks.end(), [](const auto& t) {
+        return t.type == TimelineTrackType::Video;
+    }));
+}
+
+void group(std::vector<TimelineTrack>& tracks) {
+    const auto video = [](const auto& t) { return t.type == TimelineTrackType::Video; };
+    if (!std::is_partitioned(tracks.begin(), tracks.end(), video)) {
+        std::stable_partition(tracks.begin(), tracks.end(), video);
+    }
+}
+
+int add(std::vector<TimelineTrack>& tracks, TimelineTrackType type, std::string name) {
+    group(tracks);
+    const bool audio = type == TimelineTrackType::Audio;
+    const int videos = videoCount(tracks);
+    const int row = audio ? static_cast<int>(tracks.size()) : videos;
+    if (name.empty()) {
+        int number = audio ? row - videos : videos;
+        do {
+            name = (audio ? "Audio " : "Video ") + std::to_string(++number);
+        } while (std::any_of(tracks.begin(), tracks.end(), [&](const auto& t) { return t.name == name; }));
+    }
+    TimelineTrack track;
+    track.id = nextId(tracks);
+    track.name = std::move(name);
+    track.type = type;
+    tracks.insert(tracks.begin() + row, std::move(track));
+    return row;
+}
+
+} // namespace TrackLayout
 
 namespace {
 
@@ -102,58 +159,73 @@ QJsonArray pointsToJson(const std::vector<MaskPoint>& points) {
     return array;
 }
 
+std::vector<ShaderParameter> readParameters(const QJsonArray& array, const std::string& pluginId) {
+    const auto* plugin = PluginManager::instance().findPlugin(pluginId);
+    if (array.isEmpty() && plugin) return plugin->parameters;
+
+    std::vector<ShaderParameter> parameters;
+    parameters.reserve(array.size());
+    for (const auto& item : array) {
+        const auto data = item.toObject();
+        auto& parameter = parameters.emplace_back();
+        parameter.name = data.value("name").toString().toStdString();
+        parameter.label = data.value("label").toString().toStdString();
+        parameter.minVal = data.value("min").toDouble();
+        parameter.maxVal = data.value("max").toDouble();
+        if (parameter.maxVal < parameter.minVal) std::swap(parameter.minVal, parameter.maxVal);
+        parameter.defaultVal = data.value("default").toDouble();
+        parameter.currentVal = data.value("value").toDouble(parameter.defaultVal);
+        parameter.isBool = data.value("isBool").toBool();
+        parameter.curve = AnimationCurve(parameter.defaultVal);
+        for (const auto& key : data.value("keyframes").toArray()) {
+            KeyframeJson::read(parameter.curve, key.toObject());
+        }
+    }
+    // Preserve edits and unavailable plug-ins; newer versions may add controls.
+    if (plugin) {
+        for (const auto& definition : plugin->parameters) {
+            const auto saved = std::find_if(parameters.begin(), parameters.end(), [&](const auto& parameter) {
+                return parameter.name == definition.name;
+            });
+            if (saved == parameters.end()) parameters.push_back(definition);
+            else saved->isBool = definition.isBool;
+        }
+    }
+    return parameters;
+}
+
+QJsonArray writeParameters(const std::vector<ShaderParameter>& parameters) {
+    QJsonArray array;
+    for (const auto& param : parameters) {
+        QJsonArray keys;
+        for (const auto& key : param.curve.getKeyframes()) keys.append(KeyframeJson::write(key));
+        array.append(QJsonObject{
+            {"name", QString::fromStdString(param.name)}, {"label", QString::fromStdString(param.label)},
+            {"min", param.minVal}, {"max", param.maxVal}, {"default", param.defaultVal},
+            {"value", param.currentVal}, {"isBool", param.isBool}, {"keyframes", keys}
+        });
+    }
+    return array;
+}
+
 AppliedEffect effectFromJson(const QJsonObject& effectObj, const std::string& fallbackInstanceId) {
-                AppliedEffect effect;
-                effect.instanceId = effectObj.value("instanceId").toString().toStdString();
-                if (effect.instanceId.empty()) {
-                    effect.instanceId = fallbackInstanceId;
-                }
-                effect.pluginId = effectObj.value("pluginId").toString().toStdString();
-                effect.startOffset = std::max(0.0, effectObj.value("startOffset").toDouble(0.0));
-                effect.resource = effectObj.value("file").toString().toStdString();
+    AppliedEffect effect;
+    effect.instanceId = effectObj.value("instanceId").toString().toStdString();
+    if (effect.instanceId.empty()) {
+        effect.instanceId = fallbackInstanceId;
+    }
+    effect.pluginId = effectObj.value("pluginId").toString().toStdString();
+    effect.startOffset = std::max(0.0, effectObj.value("startOffset").toDouble(0.0));
+    const auto beforeIn = effectObj.value("startBeforeIn");
+    if (effect.startOffset == 0.0 && beforeIn.isDouble() && beforeIn.toDouble() >= 0.0) {
+        effect.startBeforeIn = beforeIn.toDouble();
+    }
+    effect.resource = effectObj.value("file").toString().toStdString();
 
-                QJsonArray paramsArray = effectObj.value("parameters").toArray();
-                for (int k = 0; k < paramsArray.size(); ++k) {
-                    QJsonObject paramObj = paramsArray[k].toObject();
-                    ShaderParameter param;
-                    param.name = paramObj.value("name").toString().toStdString();
-                    param.label = paramObj.value("label").toString().toStdString();
-                    param.minVal = paramObj.value("min").toDouble();
-                    param.maxVal = paramObj.value("max").toDouble();
-                    param.defaultVal = paramObj.value("default").toDouble();
-                    param.currentVal = paramObj.value("value").toDouble();
-                    param.isBool = paramObj.value("isBool").toBool(false);
-                    param.curve = AnimationCurve(param.defaultVal);
-
-                    QJsonArray curvesArray = paramObj.value("keyframes").toArray();
-                    for (int m = 0; m < curvesArray.size(); ++m) {
-                        KeyframeJson::read(param.curve, curvesArray[m].toObject());
-                    }
-
-                    effect.parameters.push_back(param);
-                }
-
-                if (effect.pluginId == "xor") effect.pluginId = "xor_gate";
-                if (effect.pluginId == "feedback") effect.pluginId = "temporal_echo";
-                auto* plugin = PluginManager::instance().findPlugin(effect.pluginId);
-
-                if (plugin) {
-                    if (effect.parameters.empty()) {
-                        effect.parameters = plugin->parameters;
-                    } else {
-                        for (const auto& p : plugin->parameters) {
-                            bool found = false;
-                            for (auto& ep : effect.parameters) {
-                                if (ep.name == p.name) {
-                                    ep.isBool = p.isBool;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) effect.parameters.push_back(p);
-                        }
-                    }
-                }
+    if (effect.pluginId == "xor") effect.pluginId = "xor_gate";
+    if (effect.pluginId == "feedback") effect.pluginId = "temporal_echo";
+    effect.parameters = readParameters(effectObj.value("parameters").toArray(), effect.pluginId);
+    effect.enabled = effectObj.value("enabled").toBool(true);
     effect.name = effectObj.value("name").toString().toStdString();
     for (const QJsonValue& value : effectObj.value("masks").toArray()) {
         const QJsonObject refObj = value.toObject();
@@ -214,8 +286,8 @@ ClipMask maskFromJson(const QJsonObject& mObj, std::optional<std::vector<std::st
                     std::vector<MaskPoint> keyPoints = pointsFromJson(keyObj.value("points").toArray());
                     // An explicitly empty path is a visibility key (subject lost).
                     if (!keyObj.value("points").isArray()) continue;
-                    const int keyMode = std::clamp(keyObj.value("mode").toInt(0), 0, static_cast<int>(InterpolationMode::Bezier));
-                    MaskPath::setKeyframe(mask.pathKeyframes, std::max(0.0, keyObj.value("time").toDouble()),
+                    const int keyMode = std::clamp(keyObj.value("mode").toInt(0), 0, static_cast<int>(InterpolationMode::AutoBezier));
+                    MaskPath::setKeyframe(mask.pathKeyframes, keyObj.value("time").toDouble(),
                         keyPoints, static_cast<InterpolationMode>(keyMode));
                 }
 
@@ -246,30 +318,14 @@ std::vector<ClipMask> masksFromJson(const QJsonArray& array, std::vector<Applied
 }
 
 QJsonObject effectToJson(const AppliedEffect& effect) {
-                QJsonObject effectObj;
-                effectObj["instanceId"] = QString::fromStdString(effect.instanceId);
-                effectObj["pluginId"] = QString::fromStdString(effect.pluginId);
-                effectObj["startOffset"] = effect.startOffset;
+    QJsonObject effectObj;
+    effectObj["instanceId"] = QString::fromStdString(effect.instanceId);
+    effectObj["pluginId"] = QString::fromStdString(effect.pluginId);
+    effectObj["startOffset"] = effect.startOffset;
+    if (effect.startBeforeIn) effectObj["startBeforeIn"] = *effect.startBeforeIn;
 
-                QJsonArray paramsArray;
-                for (const auto& param : effect.parameters) {
-                    QJsonObject paramObj;
-                    paramObj["name"] = QString::fromStdString(param.name);
-                    paramObj["label"] = QString::fromStdString(param.label);
-                    paramObj["min"] = param.minVal;
-                    paramObj["max"] = param.maxVal;
-                    paramObj["default"] = param.defaultVal;
-                    paramObj["value"] = param.currentVal;
-                    paramObj["isBool"] = param.isBool;
-
-                    QJsonArray keyframesArray;
-                    for (const auto& kf : param.curve.getKeyframes()) {
-                        keyframesArray.append(KeyframeJson::write(kf));
-                    }
-                    paramObj["keyframes"] = keyframesArray;
-                    paramsArray.append(paramObj);
-                }
-                effectObj["parameters"] = paramsArray;
+    effectObj["parameters"] = writeParameters(effect.parameters);
+    if (!effect.enabled) effectObj["enabled"] = false;
     if (!effect.name.empty()) effectObj["name"] = QString::fromStdString(effect.name);
     if (!effect.resource.empty()) effectObj["file"] = QString::fromStdString(effect.resource);
     if (!effect.maskRefs.empty()) {
@@ -340,38 +396,156 @@ QJsonObject maskToJson(const ClipMask& mask) {
 
 } // namespace
 
-void retimeMask(ClipMask& mask, double newStart) {
-    if (newStart == 0.0) return;
-    if (newStart < 0.0) {
-        // The clip's content origin moved earlier (an edge was extended):
-        // every key moves later by the same amount to stay on its footage.
+QJsonObject EffectPreset::toJson() const {
+    QJsonArray stack, shapes;
+    std::set<std::string> used;
+    for (const auto& effect : effects) {
+        stack.append(effectToJson(effect));
+        for (const auto& ref : effect.maskRefs) used.insert(ref.maskId);
+    }
+    for (const auto& mask : masks) {
+        if (used.contains(mask.id)) shapes.append(maskToJson(mask));
+    }
+    return {{"type", "Z.EffectStack"}, {"version", 1}, {"scope", layer ? "layer" : "clip"},
+            {"origin", origin}, {"effects", stack}, {"masks", shapes}};
+}
+
+QString EffectPreset::read(const QJsonObject& object, EffectPreset& preset) {
+    const auto scope = object.value("scope").toString();
+    if (object.value("type").toString() != "Z.EffectStack" || object.value("version").toInt() != 1 ||
+        (scope != "clip" && scope != "layer") || !object.value("origin").isDouble() ||
+        object.value("effects").toArray().isEmpty() || !object.value("masks").isArray()) {
+        return "Not a supported Z effect preset.";
+    }
+    EffectPreset parsed;
+    parsed.layer = scope == "layer";
+    parsed.origin = object.value("origin").toDouble();
+    std::set<std::string> maskIds, instanceIds, used;
+    for (const auto& shape : object.value("masks").toArray()) {
+        auto mask = maskFromJson(shape.toObject());
+        if (mask.id.empty() || mask.id == EffectMasks::kTrackedSubjects || !maskIds.insert(mask.id).second || mask.maskSourceClip) {
+            return "Only manual effect masks can travel with a preset.";
+        }
+        parsed.masks.push_back(std::move(mask));
+    }
+    for (const auto& entry : object.value("effects").toArray()) {
+        const auto data = entry.toObject();
+        if (!data.value("parameters").isArray() || (data.contains("masks") && !data.value("masks").isArray())) {
+            return "Missing preset parameters or malformed masks.";
+        }
+        auto effect = effectFromJson(data, {});
+        if (effect.pluginId.empty() || effect.instanceId.empty() || !instanceIds.insert(effect.instanceId).second ||
+            effect.maskRefs.size() != size_t(data.value("masks").toArray().size())) {
+            return "Invalid effect or duplicate ID in preset.";
+        }
+        for (const auto& ref : effect.maskRefs) {
+            if (ref.maskId == EffectMasks::kTrackedSubjects) return "Subject scans belong to their footage. Remove tracked targets first.";
+            if (!maskIds.contains(ref.maskId)) return "A mask used by the preset is missing.";
+            used.insert(ref.maskId);
+        }
+        parsed.effects.push_back(std::move(effect));
+    }
+    if (used != maskIds) return "Unexpected mask in effect preset.";
+    preset = std::move(parsed);
+    return {};
+}
+
+void AppliedEffect::rebaseStart(double shift) {
+    if (startOffset == 0.0 && !startBeforeIn) return;
+    const double offset = (startBeforeIn ? -*startBeforeIn : startOffset) - shift;
+    startOffset = std::max(0.0, offset);
+    if (offset <= 0.0) startBeforeIn = -offset;
+    else startBeforeIn.reset();
+}
+
+void ProjectClip::pinGeneratorTiming() {
+    if (generator.empty() || generatorSpan > 0.0) return;
+    generatorOrigin = sourceStart;
+    generatorSpan = sourceSpan();
+}
+
+ProjectClip::GeneratorTime ProjectClip::generatorTimeAt(double timelineTime) const {
+    const auto map = timeMap();
+    const double source = map.sourceAt(std::clamp(timelineTime - timelineStart, 0.0, map.duration()));
+    if (generatorSpan > 0.0) return {std::max(0.0, source - generatorOrigin), generatorSpan};
+    return {std::max(0.0, source - sourceStart), map.sourceSpan()};
+}
+
+void retimeClipContent(ProjectClip& clip, double shift, InPointEdit edit) {
+    if (std::abs(shift) < 1e-12) return;
+    const bool split = edit == InPointEdit::Split;
+    for (auto& mask : clip.masks) {
         for (AnimationCurve* curve : { &mask.posXCurve, &mask.posYCurve, &mask.scaleXCurve, &mask.scaleYCurve,
                  &mask.rotationCurve, &mask.featherCurve, &mask.opacityCurve, &mask.expansionCurve }) {
-            for (Keyframe& key : curve->getKeyframes()) key.time -= newStart;
+            if (split) {
+                MaskPath::retime(*curve, shift);
+            } else {
+                for (auto& key : curve->getKeyframes()) key.time -= shift;
+            }
         }
-        for (MaskPathKeyframe& key : mask.pathKeyframes) key.time -= newStart;
-        return;
+        if (split) {
+            MaskPath::retime(mask.pathKeyframes, mask.points, shift);
+        } else {
+            for (auto& key : mask.pathKeyframes) key.time -= shift;
+        }
     }
-    for (AnimationCurve* curve : { &mask.posXCurve, &mask.posYCurve, &mask.scaleXCurve, &mask.scaleYCurve,
-             &mask.rotationCurve, &mask.featherCurve, &mask.opacityCurve, &mask.expansionCurve }) {
-        MaskPath::retime(*curve, newStart);
+    if (split) {
+        for (auto& curve : clip.transform.curves) MaskPath::retime(curve, shift);
+    } else {
+        clip.transform.shiftKeys(-shift);
     }
-    MaskPath::retime(mask.pathKeyframes, mask.points, newStart);
+    for (auto& effect : clip.effects) effect.rebaseStart(shift);
 }
 
-void retimeTransform(ClipTransform& transform, double newStart) {
-    if (newStart == 0.0 || !transform.hasKeyframes()) return;
-    if (newStart < 0.0) {
-        transform.shiftKeys(-newStart);
-        return;
+namespace {
+bool isProjectDocument(const QJsonObject& root) {
+    const auto rows = root.value("tracks");
+    const bool legacyGraph = rows.isUndefined() && root.value("nodes").isArray() && root.value("connections").isArray();
+    if (!rows.isArray() && !legacyGraph) return false;
+    for (const auto& row : rows.toArray()) {
+        if (!row.isObject()) return false;
+        const auto clips = row.toObject().value("clips");
+        if (!clips.isUndefined() && !clips.isArray()) return false;
+        for (const auto& clip : clips.toArray()) if (!clip.isObject()) return false;
     }
-    for (AnimationCurve& curve : transform.curves) MaskPath::retime(curve, newStart);
+    return true;
 }
 
-void retimeClipContent(ProjectClip& clip, double newStart) {
-    for (auto& mask : clip.masks) retimeMask(mask, newStart);
-    retimeTransform(clip.transform, newStart);
+bool preservePreviousSave(const QString& path, QString* error) {
+    const auto fail = [error](const QString& reason) {
+        if (error) *error = reason;
+        return false;
+    };
+    QFile previous(path);
+    if (!previous.exists()) return true;
+    if (!previous.open(QIODevice::ReadOnly)) return fail(previous.errorString());
+    const QByteArray data = previous.readAll();
+    if (previous.error() != QFileDevice::NoError) return fail(previous.errorString());
+    previous.close();
+    if (!isProjectDocument(QJsonDocument::fromJson(data).object())) {
+        return fail("The destination is not a readable Z project. Save under a different name to keep both files.");
+    }
+    const QString backupPath = path + ".bak";
+    const QFileInfo destination(backupPath);
+    if (destination.isSymLink() || (destination.exists() && !destination.isFile())) {
+        return fail("The backup location is not a regular file. Choose a different project name.");
+    }
+    if (destination.exists()) {
+        QFile existing(backupPath);
+        if (!existing.open(QIODevice::ReadOnly) || !isProjectDocument(QJsonDocument::fromJson(existing.readAll()).object()) ||
+            existing.error() != QFileDevice::NoError) {
+            return fail("The backup name is already in use by an unreadable or unrelated file. "
+                        "Use Save As to keep both files.");
+        }
+    }
+    // Never remove the last backup to make room for a replacement.
+    QSaveFile backup(backupPath);
+    if (!backup.open(QIODevice::WriteOnly) || backup.write(data) != data.size() || !backup.commit()) {
+        return fail(QString("Could not update the project backup: %1").arg(backup.errorString()));
+    }
+    return true;
 }
+} // namespace
 
 bool Project::load(const std::string& filePath) {
     QFile file(QString::fromStdString(filePath));
@@ -379,13 +553,16 @@ bool Project::load(const std::string& filePath) {
         return false;
     }
 
-    QByteArray data = file.readAll();
-    QJsonDocument doc = QJsonDocument::fromJson(data);
+    const QByteArray data = file.readAll();
+    if (file.error() != QFileDevice::NoError) return false;
+    const QJsonDocument doc = QJsonDocument::fromJson(data);
     if (!doc.isObject()) {
         return false;
     }
 
-    fromJson(doc.object());
+    const auto root = doc.object();
+    if (!isProjectDocument(root)) return false;
+    fromJson(root);
     return true;
 }
 
@@ -414,6 +591,10 @@ void Project::fromJson(const QJsonObject& root) {
         track.hidden = trackObj.value("hidden").toBool(false);
         track.locked = trackObj.value("locked").toBool(false);
         track.syncLocked = trackObj.value("syncLocked").toBool(true);
+        track.targeted = trackObj.value("targeted").toBool();
+        track.collapsed = trackObj.value("collapsed").toBool();
+        track.opacity = std::clamp(trackObj.value("trackOpacity").toDouble(1.0), 0.0, 1.0);
+        track.blend = Blend::fromKey(trackObj.value("trackBlend").toString());
         track.muted = trackObj.value("muted").toBool(false);
         track.solo = trackObj.value("solo").toBool(false);
         track.volume = std::clamp(trackObj.value("volume").toDouble(1.0), 0.0, 4.0);
@@ -441,8 +622,13 @@ void Project::fromJson(const QJsonObject& root) {
             clip.name = clipObj.value("name").toString(clipObj.value("id").toString()).toStdString();
             clip.label = Labels::normalized(clipObj.value("label").toString().toStdString());
             clip.enabled = clipObj.value("enabled").toBool(true);
+            clip.premultipliedAlpha = clipObj.value("premultipliedAlpha").toBool();
             clip.generator = clipObj.value("generator").toString().toStdString();
             clip.generatorSettings = clipObj.value("generatorSettings").toObject();
+            if (!clip.generator.empty()) {
+                clip.generatorOrigin = clipObj.value("generatorOrigin").toDouble();
+                clip.generatorSpan = std::max(0.0, clipObj.value("generatorSpan").toDouble());
+            }
             clip.filePath = clipObj.value("filePath").toString().toStdString();
             clip.datamoshProxyPath = clipObj.value("datamoshProxyPath").toString().toStdString();
             clip.sourceStart = clipObj.value("sourceStart").toDouble();
@@ -475,7 +661,7 @@ void Project::fromJson(const QJsonObject& root) {
             for (int e = 0; e < clipEffectsArray.size(); ++e) {
                 clip.effects.push_back(effectFromJson(clipEffectsArray[e].toObject(), clip.id + "_effect_" + std::to_string(e)));
             }
-            if (!clipObj.contains("useClipEffects") && !clip.effects.empty()) {
+            if (!clip.effects.empty()) {
                 clip.useClipEffects = true;
             }
 
@@ -490,57 +676,10 @@ void Project::fromJson(const QJsonObject& root) {
             track.clips.push_back(clip);
         }
 
-        QJsonArray effectsArray = trackObj.value("effects").toArray();
+        const auto effectsArray = trackObj.value("effects").toArray();
         for (int j = 0; j < effectsArray.size(); ++j) {
-            QJsonObject effectObj = effectsArray[j].toObject();
-            AppliedEffect effect;
-            effect.instanceId = effectObj.value("instanceId").toString().toStdString();
-            if (effect.instanceId.empty()) {
-                effect.instanceId = "track_" + std::to_string(track.id) + "_effect_" + std::to_string(j);
-            }
-            effect.pluginId = effectObj.value("pluginId").toString().toStdString();
-            effect.startOffset = std::max(0.0, effectObj.value("startOffset").toDouble(0.0));
-
-            QJsonArray paramsArray = effectObj.value("parameters").toArray();
-            for (int k = 0; k < paramsArray.size(); ++k) {
-                QJsonObject paramObj = paramsArray[k].toObject();
-                ShaderParameter param;
-                param.name = paramObj.value("name").toString().toStdString();
-                param.label = paramObj.value("label").toString().toStdString();
-                param.minVal = paramObj.value("min").toDouble();
-                param.maxVal = paramObj.value("max").toDouble();
-                param.defaultVal = paramObj.value("default").toDouble();
-                param.currentVal = paramObj.value("value").toDouble();
-                param.isBool = paramObj.value("isBool").toBool(false);
-                param.curve = AnimationCurve(param.defaultVal);
-                QJsonArray curvesArray = paramObj.value("keyframes").toArray();
-                for (int m = 0; m < curvesArray.size(); ++m) {
-                    KeyframeJson::read(param.curve, curvesArray[m].toObject());
-                }
-                effect.parameters.push_back(param);
-            }
-                if (effect.pluginId == "xor") effect.pluginId = "xor_gate";
-                if (effect.pluginId == "feedback") effect.pluginId = "temporal_echo";
-                auto* plugin = PluginManager::instance().findPlugin(effect.pluginId);
-
-                if (plugin) {
-                    if (effect.parameters.empty()) {
-                        effect.parameters = plugin->parameters;
-                    } else {
-                        for (const auto& p : plugin->parameters) {
-                            bool found = false;
-                            for (auto& ep : effect.parameters) {
-                                if (ep.name == p.name) {
-                                    ep.isBool = p.isBool;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) effect.parameters.push_back(p);
-                        }
-                    }
-                }
-                track.effects.push_back(effect);
+            track.effects.push_back(effectFromJson(effectsArray[j].toObject(),
+                "track_" + std::to_string(track.id) + "_effect_" + std::to_string(j)));
         }
 
         QJsonArray transitionsArray = trackObj.value("transitions").toArray();
@@ -557,46 +696,22 @@ void Project::fromJson(const QJsonObject& root) {
             const bool migratedDatamosh = BuiltinTransitions::isRetiredPluginId(transition.pluginId);
             if (migratedDatamosh) transition.pluginId = "datamosh_melt";
 
-            QJsonArray paramsArray = transObj.value("parameters").toArray();
-            for (int k = 0; !migratedDatamosh && k < paramsArray.size(); ++k) {
-                QJsonObject paramObj = paramsArray[k].toObject();
-                ShaderParameter param;
-                param.name = paramObj.value("name").toString().toStdString();
-                param.label = paramObj.value("label").toString().toStdString();
-                param.minVal = paramObj.value("min").toDouble();
-                param.maxVal = paramObj.value("max").toDouble();
-                param.defaultVal = paramObj.value("default").toDouble();
-                param.currentVal = paramObj.value("value").toDouble();
-                param.curve = AnimationCurve(param.defaultVal);
-                QJsonArray curvesArray = paramObj.value("keyframes").toArray();
-                for (int m = 0; m < curvesArray.size(); ++m) {
-                    KeyframeJson::read(param.curve, curvesArray[m].toObject());
-                }
-                transition.parameters.push_back(param);
-            }
-            auto* plugin = PluginManager::instance().findPlugin(transition.pluginId);
-            if (plugin) {
-                if (transition.parameters.empty()) {
-                    transition.parameters = plugin->parameters;
-                } else {
-                    for (const auto& p : plugin->parameters) {
-                        bool found = false;
-                        for (auto& ep : transition.parameters) {
-                            if (ep.name == p.name) {
-                                ep.isBool = p.isBool;
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found) transition.parameters.push_back(p);
-                    }
-                }
-            }
-            track.transitions.push_back(transition);
+            const auto parameters = migratedDatamosh ? QJsonArray{} : transObj.value("parameters").toArray();
+            transition.parameters = readParameters(parameters, transition.pluginId);
+            track.transitions.push_back(std::move(transition));
         }
 
-        tracks.push_back(track);
+        tracks.push_back(std::move(track));
     }
+    // Older projects interleaved A/V pairs and could reuse an ID after deleting a track.
+    std::set<int> trackIds;
+    for (auto& track : tracks) {
+        if (!trackIds.insert(track.id).second) {
+            track.id = TrackLayout::nextId(tracks);
+            trackIds.insert(track.id);
+        }
+    }
+    TrackLayout::group(tracks);
 
     QJsonArray nodesArray = root.value("nodes").toArray();
     for (int i = 0; i < nodesArray.size(); ++i) {
@@ -714,7 +829,7 @@ int Project::addMissingMediaFromClips() {
     return added;
 }
 
-bool Project::save(const std::string& filePath, QString* error) {
+bool Project::save(const std::string& filePath, QString* error, bool keepBackup) {
     QSaveFile file(QString::fromStdString(filePath));
     if (!file.open(QIODevice::WriteOnly)) {
         if (error) *error = file.errorString();
@@ -724,6 +839,10 @@ bool Project::save(const std::string& filePath, QString* error) {
     const QByteArray data = QJsonDocument(toJson()).toJson();
     if (file.write(data) != data.size()) {
         if (error) *error = file.errorString();
+        file.cancelWriting();
+        return false;
+    }
+    if (keepBackup && !preservePreviousSave(QString::fromStdString(filePath), error)) {
         file.cancelWriting();
         return false;
     }
@@ -750,6 +869,10 @@ QJsonObject Project::toJson() const {
         if (track.hidden) trackObj["hidden"] = true;
         if (track.locked) trackObj["locked"] = true;
         if (!track.syncLocked) trackObj["syncLocked"] = false;
+        if (track.targeted) trackObj["targeted"] = true;
+        if (track.collapsed) trackObj["collapsed"] = true;
+        if (track.opacity != 1.0) trackObj["trackOpacity"] = track.opacity;
+        if (track.blend != BlendMode::Normal) trackObj["trackBlend"] = QString::fromLatin1(Blend::key(track.blend));
         if (track.muted) trackObj["muted"] = true;
         if (track.solo) trackObj["solo"] = true;
         if (std::abs(track.volume - 1.0) > 1e-9) trackObj["volume"] = track.volume;
@@ -777,9 +900,14 @@ QJsonObject Project::toJson() const {
             clipObj["name"] = QString::fromStdString(clip.name);
             if (!clip.label.empty()) clipObj["label"] = QString::fromStdString(clip.label);
             if (!clip.enabled) clipObj["enabled"] = false;
+            if (clip.premultipliedAlpha) clipObj["premultipliedAlpha"] = true;
             if (!clip.generator.empty()) {
                 clipObj["generator"] = QString::fromStdString(clip.generator);
                 clipObj["generatorSettings"] = clip.generatorSettings;
+                if (clip.generatorSpan > 0.0) {
+                    clipObj["generatorOrigin"] = clip.generatorOrigin;
+                    clipObj["generatorSpan"] = clip.generatorSpan;
+                }
             }
             clipObj["filePath"] = QString::fromStdString(clip.filePath);
             clipObj["datamoshProxyPath"] = QString::fromStdString(clip.datamoshProxyPath);
@@ -819,33 +947,7 @@ QJsonObject Project::toJson() const {
         trackObj["clips"] = clipsArray;
 
         QJsonArray effectsArray;
-        for (const auto& effect : track.effects) {
-            QJsonObject effectObj;
-            effectObj["instanceId"] = QString::fromStdString(effect.instanceId);
-            effectObj["pluginId"] = QString::fromStdString(effect.pluginId);
-            effectObj["startOffset"] = effect.startOffset;
-
-            QJsonArray paramsArray;
-            for (const auto& param : effect.parameters) {
-                QJsonObject paramObj;
-                paramObj["name"] = QString::fromStdString(param.name);
-                paramObj["label"] = QString::fromStdString(param.label);
-                paramObj["min"] = param.minVal;
-                paramObj["max"] = param.maxVal;
-                paramObj["default"] = param.defaultVal;
-                paramObj["value"] = param.currentVal;
-                paramObj["isBool"] = param.isBool;
-
-                QJsonArray keyframesArray;
-                for (const auto& kf : param.curve.getKeyframes()) {
-                    keyframesArray.append(KeyframeJson::write(kf));
-                }
-                paramObj["keyframes"] = keyframesArray;
-                paramsArray.append(paramObj);
-            }
-            effectObj["parameters"] = paramsArray;
-            effectsArray.append(effectObj);
-        }
+        for (const auto& effect : track.effects) effectsArray.append(effectToJson(effect));
         trackObj["effects"] = effectsArray;
 
         QJsonArray transitionsArray;
@@ -859,25 +961,7 @@ QJsonObject Project::toJson() const {
             transObj["cutTime"] = transition.cutTime;
             transObj["alignment"] = QString::fromStdString(transition.alignment);
 
-            QJsonArray paramsArray;
-            for (const auto& param : transition.parameters) {
-                QJsonObject paramObj;
-                paramObj["name"] = QString::fromStdString(param.name);
-                paramObj["label"] = QString::fromStdString(param.label);
-                paramObj["min"] = param.minVal;
-                paramObj["max"] = param.maxVal;
-                paramObj["default"] = param.defaultVal;
-                paramObj["value"] = param.currentVal;
-                paramObj["isBool"] = param.isBool;
-
-                QJsonArray keyframesArray;
-                for (const auto& kf : param.curve.getKeyframes()) {
-                    keyframesArray.append(KeyframeJson::write(kf));
-                }
-                paramObj["keyframes"] = keyframesArray;
-                paramsArray.append(paramObj);
-            }
-            transObj["parameters"] = paramsArray;
+            transObj["parameters"] = writeParameters(transition.parameters);
             transitionsArray.append(transObj);
         }
         trackObj["transitions"] = transitionsArray;
@@ -990,9 +1074,7 @@ void Project::clear() {
 }
 
 namespace {
-// After a split, the half that no longer touches a fade's edge keeps the part
-// of the ramp it still contains: `distance` is how far its new edge is from
-// the fade's original edge. A fade entirely outside the half is dropped.
+// Keep the original fade phase on both sides of a split.
 void keepFadeRemnant(double& length, double& outside, double distance) {
     if (length <= 0.0) return;
     outside += distance;
@@ -1001,41 +1083,29 @@ void keepFadeRemnant(double& length, double& outside, double distance) {
         outside = 0.0;
     }
 }
-} // namespace
 
-namespace {
 constexpr double kSplitEps = 0.001;
 
-bool spansTime(const ProjectClip& c, double cutTime) {
-    return cutTime > c.timelineStart + kSplitEps && cutTime < c.timelineStart + c.sourceDuration - kSplitEps;
+std::string freshId(const char* kind) {
+    return kind + QUuid::createUuid().toString(QUuid::Id128).toStdString();
 }
 
-std::string cutSuffix(double cutTime) {
-    return "_cut_" + QString::number(cutTime, 'f', 3).replace('.', '_').toStdString();
-}
-
-// Splits `c` (on `track`) at `cutTime`, which must be strictly inside it. `c`
-// becomes the left half; the right half is returned with id `c.id + suffix`
-// and link group `rightLinkId`.
-ProjectClip splitOne(ProjectClip& c, const TimelineTrack& track, double cutTime,
-                     const std::string& suffix, const std::string& rightLinkId) {
+ProjectClip splitOne(ProjectClip& c, const TimelineTrack& track, double cutTime, const std::string& rightLinkId) {
     if (!c.useClipEffects) {
-        c.effects = track.effects;
+        if (c.effects.empty()) c.effects = track.effects;
         c.useClipEffects = true;
     }
     const double leftDuration = cutTime - c.timelineStart;
     const ClipTimeMap map = c.timeMap();
     const double cutSource = map.sourceAt(leftDuration);
+    if (c.mediaId.empty()) c.mediaId = c.id;
+    c.pinGeneratorTiming();
     ProjectClip right = c;
-    right.id = c.id + suffix;
+    right.id = freshId("clip_");
     right.linkId = rightLinkId;
     right.sourceDuration = c.sourceDuration - leftDuration;
     right.timelineStart = cutTime;
-    // Each half keeps the source range it plays. Forward: the right half
-    // starts at the cut's source time. Reversed: the left half has played
-    // the top of the range [cutSource, end] and the right half keeps the
-    // in-point. Speed points and gain keys are pinned to source times, so
-    // both halves keep them unchanged.
+    // On reversed clips the right half keeps the original source in-point.
     double leftShift = 0.0;
     double rightShift = 0.0;
     if (map.reversed()) {
@@ -1045,18 +1115,21 @@ ProjectClip splitOne(ProjectClip& c, const TimelineTrack& track, double cutTime,
         rightShift = cutSource - c.sourceStart;
         right.sourceStart = cutSource;
     }
-    // Mask keys and effect start offsets run on content time (footage from
-    // the in-point); shift them so each half continues where it was instead
-    // of restarting. Effect keyframes run on timeline time and need nothing.
-    retimeClipContent(right, rightShift);
-    retimeClipContent(c, leftShift);
-    // Both halves keep the effects (as Premiere's razor does); the right
-    // half's copies get their own instance ids.
-    for (auto& effect : right.effects) {
-        effect.instanceId += suffix;
-        effect.startOffset = std::max(0.0, effect.startOffset - rightShift);
+    // Rebase content-relative keys only. Effect keys use timeline time.
+    retimeClipContent(right, rightShift, InPointEdit::Split);
+    retimeClipContent(c, leftShift, InPointEdit::Split);
+    std::map<std::string, std::string> maskIds;
+    for (auto& mask : right.masks) {
+        const auto id = freshId("mask_");
+        maskIds.emplace(mask.id, id);
+        mask.id = id;
     }
-    for (auto& effect : c.effects) effect.startOffset = std::max(0.0, effect.startOffset - leftShift);
+    EffectMasks::renameMasks(right.effects, maskIds);
+    for (size_t index = 0; index < right.effects.size(); ++index) {
+        auto& effect = right.effects[index];
+        if (effect.instanceId.empty()) c.effects[index].instanceId = freshId("effect_");
+        effect.instanceId = freshId("effect_");
+    }
     // Fades stay on their edges; a cut inside a fade leaves the other
     // half continuing the same ramp, so the audible result is unchanged.
     keepFadeRemnant(c.fadeOut, c.fadeOutOutside, c.sourceDuration - leftDuration);
@@ -1070,63 +1143,59 @@ void insertSorted(TimelineTrack& track, ProjectClip clip) {
         [](double t, const ProjectClip& c) { return t < c.timelineStart; }), std::move(clip));
 }
 
-// A transition at the right edge of a clip that was cut now belongs to the
-// right half (same id + suffix).
-void followSplit(TimelineTrack& track, double cutTime, const std::string& suffix) {
+void followSplit(TimelineTrack& track, double cutTime, const SplitIds& ids) {
     for (auto& transition : track.transitions) {
         if (transition.cutTime <= cutTime + kSplitEps) continue;
-        const std::string rightId = transition.leftClipId + suffix;
-        const bool split = std::any_of(track.clips.begin(), track.clips.end(),
-            [&rightId](const ProjectClip& c) { return c.id == rightId; });
-        if (split) transition.leftClipId = rightId;
+        const auto it = ids.find(transition.leftClipId);
+        if (it != ids.end()) transition.leftClipId = it->second;
     }
 }
 } // namespace
 
-bool splitLinkedClips(std::vector<TimelineTrack>& tracks, const std::string& clipId, double cutTime) {
-    const ProjectClip* primary = nullptr;
+bool ProjectClip::canSplitAt(double time) const {
+    return time > timelineStart + kSplitEps && time < timelineStart + sourceDuration - kSplitEps;
+}
+
+bool splitLinkedClips(std::vector<TimelineTrack>& tracks, const std::string& clipId, double cutTime,
+                      SplitIds* rightIds) {
     for (const auto& track : tracks) {
-        for (const auto& c : track.clips) {
-            if (c.id == clipId) primary = &c;
+        for (const auto& clip : track.clips) {
+            if (clip.id != clipId) continue;
+            if (!clip.canSplitAt(cutTime)) return false;
+            const auto linked = [id = clipId, link = clip.linkId](const ProjectClip& c) {
+                return c.id == id || (!link.empty() && c.linkId == link);
+            };
+            return !splitClipsAt(tracks, cutTime, {}, rightIds, linked).empty();
         }
     }
-    if (!primary || !spansTime(*primary, cutTime)) return false;
-
-    const std::string linkId = primary->linkId;
-    const std::string suffix = cutSuffix(cutTime);
-    const std::string rightLinkId = linkId.empty() ? std::string() : linkId + suffix;
-
-    for (auto& track : tracks) {
-        std::vector<ProjectClip> rights;
-        for (auto& c : track.clips) {
-            const bool isTarget = c.id == clipId || (!linkId.empty() && c.linkId == linkId);
-            if (!isTarget || !spansTime(c, cutTime)) continue;
-            rights.push_back(splitOne(c, track, cutTime, suffix, rightLinkId));
-        }
-        for (auto& r : rights) insertSorted(track, std::move(r));
-        followSplit(track, cutTime, suffix);
-    }
-    return true;
+    return false;
 }
 
 std::vector<std::string> splitClipsAt(std::vector<TimelineTrack>& tracks, double cutTime,
-                                      const std::function<bool(int trackIndex)>& include) {
+                                      const std::function<bool(int trackIndex)>& include, SplitIds* rightIds,
+                                      const std::function<bool(const ProjectClip&)>& includeClip) {
     std::vector<std::string> created;
-    const std::string suffix = cutSuffix(cutTime);
+    SplitIds ids, linkIds;
     for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
         if (include && !include(t)) continue;
         TimelineTrack& track = tracks[static_cast<size_t>(t)];
         std::vector<ProjectClip> rights;
         for (auto& c : track.clips) {
-            if (!spansTime(c, cutTime)) continue;
-            // Partners cut at the same time derive the same new group id.
-            const std::string rightLinkId = c.linkId.empty() ? std::string() : c.linkId + suffix;
-            rights.push_back(splitOne(c, track, cutTime, suffix, rightLinkId));
+            if (!c.canSplitAt(cutTime) || (includeClip && !includeClip(c))) continue;
+            std::string rightLinkId;
+            if (!c.linkId.empty()) {
+                auto& linked = linkIds[c.linkId];
+                if (linked.empty()) linked = freshId("link_");
+                rightLinkId = linked;
+            }
+            rights.push_back(splitOne(c, track, cutTime, rightLinkId));
+            ids[c.id] = rights.back().id;
             created.push_back(rights.back().id);
         }
         for (auto& r : rights) insertSorted(track, std::move(r));
-        if (!rights.empty()) followSplit(track, cutTime, suffix);
+        if (!rights.empty()) followSplit(track, cutTime, ids);
     }
+    if (rightIds) rightIds->insert(ids.begin(), ids.end());
     return created;
 }
 

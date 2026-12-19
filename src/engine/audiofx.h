@@ -1,10 +1,7 @@
 #ifndef AUDIOFX_H
 #define AUDIOFX_H
 
-// Audio effect processing for track and master chains (see
-// core/audioeffects.h for the saved description). Processors are stereo,
-// work in place on interleaved float blocks and keep their state between
-// blocks; the mixer resets them when playback jumps.
+// Keep filter state across contiguous stereo blocks; reset it on seeks.
 
 #include "core/audioeffects.h"
 
@@ -24,13 +21,9 @@ public:
     // Still sounding after the input went silent (delay echoes, audio
     // still inside a look-ahead or analysis buffer).
     virtual bool hasTail() const { return false; }
-    // Frames by which the output lags the input (look-ahead, block
-    // processing). The mixer renders the track that much earlier, so it
-    // stays in sync with the other tracks and the picture.
+    // The mixer renders this many frames ahead to compensate for latency.
     virtual int latency() const { return 0; }
-    // Frames of input history needed to reach the steady state (an adaptive
-    // estimate). After a jump the mixer feeds this much of the audio before
-    // the start point through the chain and discards the output.
+    // Discard this many frames of history when priming after a seek.
     virtual int warmup() const { return 0; }
 };
 

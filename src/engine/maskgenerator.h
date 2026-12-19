@@ -10,22 +10,10 @@
 #include "core/project.h"
 #include "engine/detector.h"
 
-// Rasterizes clip masks. Preview, effect masking and export all go through
-// renderMask(), and the preview overlay/hit-testing use the same path
-// builders, so what is drawn while editing is what renders.
-//
-// Combination order is the list order. The first enabled mask combines with
-// an empty selection for Add/Difference and with a full selection for
-// Subtract/Intersect (so "Subtract" alone cuts a hole, as in After Effects).
-// Each mask is feathered, then inverted, then scaled by its opacity before it
-// is combined. Masks marked excludeRegion form a second group whose combined
-// area is removed from the result (or from the whole frame if no other masks
-// apply), so they block effects / punch holes in the clip.
+// Start full for Subtract or Intersect, empty otherwise. Subtract exclusions last.
 class MaskGenerator {
 public:
-    // Feather and expansion values are pixels at this frame height. Masks
-    // scale with the output so a 6 px feather looks the same in a small
-    // preview and in a 4K export.
+    // Feather and expansion use pixels at this reference height.
     static constexpr double kReferenceHeight = 1080.0;
 
     struct Sample {
@@ -50,14 +38,10 @@ public:
     static QPainterPath outlinePath(const ClipMask& mask, const Sample& sample, int width, int height, double pixelScale);
     static bool coversArea(const ClipMask& mask, const Sample& sample);
 
-    // Mask raster size for a render target: the source's aspect ratio at the
-    // target's height. Sampling this through texture coordinates keeps mask
-    // geometry identical for any preview widget shape or export size.
+    // Preserve the source aspect ratio at the target height.
     static QSize rasterSize(int targetWidth, int targetHeight, int sourceWidth, int sourceHeight);
 
-    // One mask taking part in a selection. Masks with `exclude` set form a
-    // second group whose combined area is removed from the others (or from
-    // the whole frame when there are no others).
+    // Combine exclusions separately and subtract them last.
     struct Use {
         const ClipMask* mask = nullptr;
         bool exclude = false;
@@ -109,8 +93,7 @@ public:
     // Converts a rectangle/ellipse into an equivalent editable path, keeping
     // its transform, animation and settings.
     static void convertToPath(ClipMask& mask);
-    // Trace an editable polygon from a detected box. Uses GrabCut when OpenCV
-    // is available and falls back to the detector's guide or box rectangle.
+    // Use GrabCut if available, otherwise the detector outline or box.
     static std::vector<MaskPoint> traceObjectOutline(
         const DecodedVideoFrame& frame,
         const DetectionBox& box,
