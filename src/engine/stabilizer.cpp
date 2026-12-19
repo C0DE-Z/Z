@@ -235,9 +235,7 @@ Result analyze(const std::string& filePath, double start, double end, const Opti
             Similarity motion;
             std::vector<int> inliers;
             if (robustSimilarity(from, to, motion, options.rotationAndScale, rng, inliers)) {
-                // Movement: the median displacement of the agreeing features
-                // (rotation about the centre averages out over them); rotation
-                // and zoom from the similarity fit.
+                // Use median inlier displacement for translation and the similarity fit for rotation and zoom.
                 std::vector<double> moveX;
                 std::vector<double> moveY;
                 for (int i : inliers) {

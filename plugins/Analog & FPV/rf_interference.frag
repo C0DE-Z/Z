@@ -1,8 +1,8 @@
 #version 330 core
 // @name RF Interference
 // @desc Realistic radio frequency interference including herringbone patterns, power line hum bars, motor whine, and ignition noise
-// @param herringbone Herringbone Pattern 0.0 1.0 0.0
-// @param humbars Power Line Hum Bars 0.0 1.0 0.0
+// @param herringbone Herringbone Pattern 0.0 1.0 0.35
+// @param humbars Power Line Hum Bars 0.0 1.0 0.18
 // @param motorWhine Motor Whine Lines 0.0 1.0 0.0
 // @param ignitionNoise Ignition Noise 0.0 1.0 0.0
 // @param digitalBleed Digital Clock Bleed 0.0 1.0 0.0
@@ -94,7 +94,7 @@ void main() {
     // 6. Digital Clock Bleed
     if (digitalBleed > 0.001) {
         float colPos = fract(uv.x * 45.0);
-        float clockLine = smoothstep(0.0, 0.08, colPos) * smoothstep(0.16, 0.08, colPos);
+        float clockLine = smoothstep(0.0, 0.08, colPos) * (1.0 - smoothstep(0.08, 0.16, colPos));
         float busNoise = hash1(vec2(floor(uv.x * 45.0), floor(time * 35.0) + floor(uv.y * 28.0)));
         float clockStripe = clockLine * (0.6 + 0.4 * busNoise);
         signal += vec3(clockStripe * digitalBleed * 0.35 * beatEnv);

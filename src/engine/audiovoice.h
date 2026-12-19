@@ -1,27 +1,7 @@
 #ifndef AUDIOVOICE_H
 #define AUDIOVOICE_H
 
-// Timeline audio rendering shared by preview playback (the AudioEngine mixer
-// thread) and export: the same code turns AudioTimelineSegments into samples
-// in both, so what is heard while editing is what is exported.
-//
-// Per clip, a ClipVoice decodes the source (AudioSourceReader, streaming) and
-// follows the clip's time map:
-//   * normal speed: samples are read straight through (sample accurate);
-//   * varispeed (speed and pitch change together): the source is resampled
-//     at the mapped position of every output sample with a windowed-sinc
-//     interpolator whose cutoff drops with speed (anti-aliasing when faster);
-//   * pitch-preserving time-stretch: WSOLA (waveform-similarity overlap-add):
-//     32 ms Hann grains placed every 16 ms of output, each taken from the
-//     source near the position the time map asks for, shifted by up to 8 ms
-//     to the offset whose waveform best continues the previous grain.
-//     Reversed clips read grains backwards. No drift: every grain is anchored
-//     on the time map, not on accumulated hops.
-// Then the clip's volume envelope (clip volume, gain keys, fades) and the
-// track volume are applied. AudioMixer sums the voices, applies the master
-// gain and measures peaks per track and for the master.
-//
-// None of this runs in the real-time device callback.
+// Anchor WSOLA grains to source positions from the time map to avoid drift.
 
 #include <array>
 #include <chrono>
@@ -45,9 +25,7 @@ struct MixMeters {
     bool clipped = false;                    // a master sample reached full scale
 };
 
-// Random access to a window of decoded source frames (stereo float at the
-// mixer rate). Sequential access streams; jumps (seeks, reverse playback)
-// refill from the reader. Frames before 0 or past the end read as silence.
+// Out-of-range source frames read as silence.
 class SourceWindow {
 public:
     void attach(AudioSourceReader* reader, int rate);
@@ -72,11 +50,7 @@ public:
     static constexpr int kHop = kGrain / 2;
     static constexpr int kSearch = 384;   // +/- 8 ms
 
-    // Writes output frames [outStart, outStart + count) to `out` (stereo).
-    // `idealSource(frame)` is the fractional source frame the time map plays
-    // at output frame `frame`. Grains start on a grid of hops from `origin`
-    // (the clip start), so where playback starts does not move them. Calls
-    // continue seamlessly while contiguous; a jump restarts the stretcher.
+    // Anchor the hop grid to the clip start so seeks reproduce the same grains.
     template <typename IdealSource>
     void render(int64_t outStart, int count, const IdealSource& idealSource, bool reverse, SourceWindow& source,
                 float* out, int64_t origin = 0);
@@ -134,16 +108,10 @@ public:
     int rate() const { return rate_; }
     void setRate(int rate);
 
-    // Overwrites `out` (2 * frames floats) with timeline frames
-    // [startFrame, startFrame + frames) of `segments` (sorted by start):
-    // every overlapping clip summed, master gain applied. Meters optional.
+    // Overwrite the interleaved stereo output, summing overlapping clips.
     void render(const std::vector<AudioTimelineSegment>& segments, int64_t startFrame, int frames,
                 float masterGain, float* out, MixMeters* meters = nullptr);
-    // Track and master effect chains (kept running while unchanged). Their
-    // state is reset whenever rendering does not continue where it stopped,
-    // then primed with the audio just before the new start (see preroll).
-    // Chains that delay their output are compensated: their track is
-    // rendered that much ahead, so every track lines up with the timeline.
+    // Reset and prime the mix after a discontinuity.
     void setBuses(const AudioBusConfig& config);
     // Opens and positions voices of clips starting within `seconds` (one per call).
     void prefetch(const std::vector<AudioTimelineSegment>& segments, int64_t startFrame, double seconds);
@@ -153,9 +121,7 @@ public:
 
 private:
     ClipVoice* voiceFor(const AudioTimelineSegment& segment);
-    // Mixes internal frames [position, position + frames) into `out`; see
-    // the definition for the latency offsets. `activeFrom` (priming only):
-    // the frame where each track slot starts taking part.
+    // During priming, activeFrom sets the first frame for each track slot.
     void mix(const std::vector<AudioTimelineSegment>& segments, int64_t position, int frames, float* out,
              MixMeters* meters, const int64_t* activeFrom, bool runMaster);
     // After a reset: feeds each chain the audio before `startFrame` it needs
@@ -177,10 +143,7 @@ private:
     std::vector<float> prerollMix_;
 };
 
-// Export: renders `frames` stereo frames of `segments` (positions relative to
-// the export start) at `rate` with the playback mixer, master gain included,
-// handing consecutive blocks to `sink(samples, frameCount)`. A false return
-// from the sink stops rendering; renderSoundtrack then returns false.
+// Unlike live playback, export must stop on a source failure. A false sink result cancels the mix.
 bool renderSoundtrack(const std::vector<AudioTimelineSegment>& segments, int rate, int64_t frames, float masterGain,
                       const std::function<bool(const float*, int)>& sink, const AudioBusConfig* buses = nullptr);
 

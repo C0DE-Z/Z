@@ -1,9 +1,6 @@
 name: Auto-Build & Publish Release (Windows, Linux, macOS)
 
-# main/master and version tags publish normal releases. The dev branch
-# publishes development builds: a pre-release (never marked "latest", so the
-# in-app update check ignores it) built with Z_DEVELOPER_BUILD=ON (console
-# window with live logs) and labelled with the run number and commit.
+# Keep dev builds off Latest so the stable updater ignores them.
 
 on:
   push:
@@ -95,7 +92,6 @@ jobs:
       - name: Stamp Version
         shell: bash
         run: sed -i.bak -E 's/^(project\(z VERSION )[0-9]+\.[0-9]+\.[0-9]+/\1${{ needs.version.outputs.version }}/' CMakeLists.txt && rm -f CMakeLists.txt.bak
-      # --- Linux Setup ---
       - name: Install Linux Dependencies
         if: matrix.platform == 'linux'
         run: |
@@ -107,14 +103,12 @@ jobs:
             libswscale-dev libswresample-dev portaudio19-dev \
             libsqlite3-dev libopencv-dev pkg-config zip tar
 
-      # --- macOS Setup ---
       - name: Install macOS Dependencies
         if: matrix.platform == 'macos'
         run: |
           brew update
           brew install qt6 ffmpeg opencv portaudio sqlite3 pkg-config ninja cmake
 
-      # --- Windows Setup ---
       - name: Setup MSYS2 UCRT64 on Windows
         if: matrix.platform == 'windows'
         uses: msys2/setup-msys2@v2
@@ -133,16 +127,12 @@ jobs:
             mingw-w64-ucrt-x86_64-sqlite3
             zip
 
-      # --- Build Process (Linux & macOS) ---
-      # Release packages only need the app; the test suites are compiled by
-      # the Multi-Platform Build CI workflow instead.
       - name: Build Executable (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
           cmake --build build --config Release --target z
 
-      # --- Build Process (Windows) ---
       - name: Build Executable (Windows)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
@@ -180,7 +170,6 @@ jobs:
             exit 1
           fi
 
-      # --- Packaging Binaries ---
       - name: Package Windows Binary (bundle all DLLs)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
@@ -239,7 +228,6 @@ jobs:
           cp -r docs release_pkg/
           cd release_pkg && zip -r ../Z-VideoEditor-macOS.zip .
 
-      # --- Upload Package Artifact ---
       - name: Upload Package Artifact
         uses: actions/upload-artifact@v4
         with:

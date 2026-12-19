@@ -1,7 +1,7 @@
 #include "ui/components/scopespanel.h"
+#include "ui/editorcontrols.h"
 
 #include <QComboBox>
-#include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
 #include <QPainterPath>
@@ -81,8 +81,6 @@ void drawLevelGraticule(QPainter& painter, const QRectF& area) {
 
 } // namespace
 
-// ------------------------------------------------------------ view
-
 class ScopesPanel::View : public QWidget {
 public:
     explicit View(ScopesPanel* owner) : QWidget(owner), panel(owner) {
@@ -101,15 +99,12 @@ private:
     ScopesPanel* panel;
 };
 
-// ------------------------------------------------------------ panel
-
 ScopesPanel::ScopesPanel(QWidget* parent) : QWidget(parent) {
     setObjectName("scopesPanel");
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(6, 6, 6, 6);
     layout->setSpacing(4);
-    auto* top = new QHBoxLayout();
-    modeBox = new QComboBox(this);
+    modeBox = new FocusWheel<QComboBox>(this);
     modeBox->setObjectName("scopesMode");
     modeBox->addItem("Waveform (Luma)");
     modeBox->addItem("RGB Parade");
@@ -118,13 +113,13 @@ ScopesPanel::ScopesPanel(QWidget* parent) : QWidget(parent) {
     connect(modeBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
         setMode(static_cast<Mode>(index));
     });
-    top->addWidget(modeBox);
-    top->addStretch();
+    modeBox->setAccessibleName("Video scope");
+    layout->addWidget(modeBox);
     readout = new QLabel(this);
     readout->setObjectName("scopesReadout");
-    readout->setStyleSheet("color: #918B92; font-family: Consolas, monospace;");
-    top->addWidget(readout);
-    layout->addLayout(top);
+    readout->setProperty("zRole", "meta");
+    readout->setWordWrap(true);
+    layout->addWidget(readout);
     view = new View(this);
     layout->addWidget(view, 1);
     updateReadout();

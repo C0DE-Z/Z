@@ -1,15 +1,7 @@
 #ifndef THUMBNAILCACHE_H
 #define THUMBNAILCACHE_H
 
-// Small video frames for the clip thumbnails on the timeline (Premiere's
-// video track thumbnails), decoded in the background.
-//
-// One worker thread decodes with its own software decoders (one per file,
-// the three most recently used kept open), so thumbnails never compete with
-// playback's decoder or block the UI. Requests are answered newest first: the
-// part of the timeline being looked at fills in before anything scrolled
-// away, and the queue is bounded. Times are rounded to 1/10 s and images are
-// kept in a bounded least-recently-used cache.
+// Use independent decoders so thumbnail seeks cannot disrupt playback.
 
 #include <QImage>
 #include <QObject>
@@ -31,14 +23,13 @@ class ThumbnailCache : public QObject {
 public:
     static ThumbnailCache& instance();
 
-    // The frame of `path` at `sourceTime` (seconds), scaled to `height`
-    // pixels. A null image until it has been decoded: the request is queued
-    // and updated() follows.
-    QImage thumbnail(const QString& path, double sourceTime, int height);
+    enum class Sample { Nearby, At, Before };
+    QImage thumbnail(const QString& path, double sourceTime, int height, bool queueMissing = true,
+                     Sample sample = Sample::Nearby);
     // True when the file could not be opened (it gets no thumbnails).
     bool failed(const QString& path) const;
-    // Drops queued requests (e.g. when the window closes).
-    void cancelPending();
+    // Drop a restored file's previous results, or all sources on a project switch.
+    void invalidate(const QString& path = {});
     // Stops the worker (application exit); later requests are ignored.
     void shutdown();
     // Test hook: waits until every queued request is done (or timeout).
@@ -56,10 +47,11 @@ private:
 
     struct Key {
         QString path;
-        int tenths = 0; // source time in 1/10 s
+        double sourceTime = 0.0;
         int height = 0;
+        bool before = false;
         bool operator<(const Key& other) const;
-        bool operator==(const Key& other) const;
+        bool operator==(const Key& other) const = default;
     };
     void workerLoop();
     QImage decode(const Key& key, bool& openFailed);
@@ -74,6 +66,7 @@ private:
     std::deque<Key> queue_;          // newest at the back
     std::set<Key> queued_;
     std::set<QString> failed_;
+    std::set<QString> expired_; // worker must also close these decoders; empty path means all
     std::set<QString> notifyPending_;
     bool busy_ = false;
     bool stopping_ = false;

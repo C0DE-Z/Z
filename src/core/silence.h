@@ -1,12 +1,6 @@
 #ifndef SILENCE_H
 #define SILENCE_H
 
-// Remove Silence (jump cuts for talking-head footage and podcasts): the
-// quiet stretches of audio clips, found on their rendered sound, are cut out
-// of the sequence and the gaps closed (linked and sync-locked tracks follow).
-// A stretch counts when its RMS level stays below the threshold for at least
-// the minimum length; the padding keeps a little air around the speech.
-
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -21,9 +15,7 @@ struct Options {
 
 using Interval = std::pair<double, double>; // timeline seconds [start, end)
 
-// Silent stretches to remove, from RMS levels (dBFS) of consecutive windows
-// starting at `start`, each `window` seconds long. Ranges are already
-// shortened by the padding and never empty.
+// Returned ranges already exclude padding.
 inline std::vector<Interval> find(const std::vector<double>& rmsDb, double start, double window, const Options& options) {
     std::vector<Interval> runs;
     for (size_t i = 0; i < rmsDb.size(); ++i) {

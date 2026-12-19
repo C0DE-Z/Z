@@ -3,6 +3,8 @@
 
 #include <QWidget>
 #include <QPainter>
+#include <QPixmap>
+#include <QTimer>
 #include <QMouseEvent>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -38,12 +40,6 @@ public:
     static constexpr double kLineMinDb = -60.0;
     static constexpr double kLineMaxDb = 12.0;
 
-    // Premiere's timeline tools: Selection (V), Razor (C), Ripple Edit (B),
-    // Rolling Edit (N), Slip (Y) and Slide (U).
-    // TrackSelectForward / Backward (Premiere's A / Shift+A): a click selects
-    // every clip from that point on (or before it), on all tracks (Shift:
-    // only the clicked track); dragging a selected clip moves them together.
-    // Hand (H) drags the view; Zoom (Z) zooms in where clicked (Alt: out).
     enum class Tool { Selection, Razor, Ripple, Rolling, Slip, Slide, RateStretch, TrackSelectForward, TrackSelectBackward,
                       Hand, Zoom };
     // What an edge or clip drag does (sent with trimStarted).
@@ -54,15 +50,19 @@ public:
     void setPlayhead(double time);
     void setDuration(double duration);
     void setSnapDistancePx(int pixels);
-    void selectParameter(const QString& effectId, const QString& paramName);
+    void selectParameter(const QString& effectId, const QString& paramName, const QString& instanceId = {});
     double hoverTime() const;
     void zoomIn();
     void zoomOut();
-    void zoomFit(int viewWidth);
+    void zoomFit(int viewWidth, double span = 0.0);
+    void fitSequence();
+    bool fitSelection();
+    void zoomPlayhead(bool frameLevel);
+    void setSequenceRate(double fps);
     // Zooms by `factor` keeping the time under widget x `anchorX` in place.
     void zoomAt(double factor, int anchorX);
     double scale() const { return pixelsPerSecond; }
-    // Premiere's Show Duplicate Frame Markers: a coloured stripe under the
+    // Show Duplicate Frame Markers: a coloured stripe under the
     // parts of video clips whose footage another clip also shows.
     void setShowDuplicateFrames(bool show) {
         showDuplicateFrames = show;
@@ -71,30 +71,31 @@ public:
     bool duplicateFramesShown() const { return showDuplicateFrames; }
 
     void setInOutPoints(double inPoint, double outPoint);
+    void setStackPreviews(std::vector<std::pair<double, double>> ranges);
     void clearInOutPoints();
 
     void setTool(Tool tool);
     Tool tool() const { return currentTool; }
-    // Snap in Timeline (S): clip drags, trims, the razor, markers and
-    // keyframes snap to edits, markers and the playhead. Ctrl inverts it
-    // while dragging.
     void setSnappingEnabled(bool enabled);
     bool snappingEnabled() const { return snappingOn; }
     // Linked Selection: clicking one clip of a linked pair selects (and
     // moves and trims) both. Off: each clip on its own (as Alt-click).
     void setLinkedSelection(bool enabled);
     bool linkedSelection() const { return linkedSelectionOn; }
-    // Video clip thumbnails (Premiere's Show Video Thumbnails).
+    // Video clip thumbnails.
     enum class Thumbnails { Off, Head, HeadAndTail, Continuous };
     void setThumbnailMode(Thumbnails mode);
     Thumbnails thumbnailMode() const { return thumbnails; }
 
     void clearSelection();
+    bool selectGapAt(int row, double time);
+    bool closeSelectedGap();
 
     // Clip selection (by clip id). Linked clips are selected together unless
     // Alt is held. The primary clip is the one shown in the inspector.
     const std::set<std::string>& selectedClips() const { return selectedIds; }
     std::string primaryClip() const { return primaryId; }
+    bool clipDragActive() const { return draggingClip; }
     void setSelection(const std::set<std::string>& ids, const std::string& primary);
     // Forgets clips that no longer exist (after undo, delete, load).
     void pruneSelection();
@@ -128,6 +129,7 @@ public:
     int getSelectedTransIndex() const { return selectedTransIndex; }
 
     // Geometry (also used by the editor tests).
+    void revealTrack(int index);
     int trackTop(int index) const;
     int trackHeight(int index) const;
     int trackAtY(int y) const;
@@ -139,12 +141,8 @@ public:
 signals:
     void scrubbed(double time);
     void keyframeAdded(double time, double value);
-    // Group drag of the selection: offsets are relative to where the drag
-    // started (the receiver applies them to the pre-drag state, so clips
-    // never drift apart). trackSteps counts tracks of the clip's own type.
-    void selectionMoveStarted();
-    void selectionMoveRequested(double deltaTime, int trackSteps);
-    void selectionMoveFinished();
+    void clipDragChanged(bool active);
+    void selectionMoveRequested(double deltaTime, int trackSteps, bool copy);
     // Edge trimming and the trim tools: delta is relative to where the drag
     // began; `mode` is a TrimMode (normal, ripple, roll, slip, slide).
     void trimStarted(const QString& clipId, bool leftEdge, int mode);
@@ -152,13 +150,10 @@ signals:
     void trimFinished();
     void clipSelected(int trackIndex, int clipIndex);
     void selectionChanged();
-    // Context menu commands acting on the selection: "cut", "copy", "paste",
-    // "duplicate", "delete", "ripple_delete", "enable", "paste_attributes",
-    // "remove_attributes", "link", "unlink", "volume", "speed", "select_all".
     void editCommandRequested(const QString& command);
     void renameClipRequested(int trackIndex, int clipIndex);
     void effectDropped(int trackIndex, double time, const QString& effectName);
-    void fileDropped(int trackIndex, double time, const QString& filePath);
+    void filesDropped(int trackIndex, double time, const QStringList& paths);
     // A media item dragged from the Project panel (`insert` with Ctrl held).
     void mediaDropped(int trackIndex, double time, const QString& mediaId, bool insert);
     void transitionSelected(int trackIndex, int transIndex);
@@ -166,11 +161,7 @@ signals:
     void transitionApplyRequested(int trackIndex, double cutTime, const QString& transitionId);
     void transitionEditRequested(int trackIndex, int transIndex);
 
-    // Audio edits made directly on the timeline (volume line and keyframes,
-    // fade handles, track faders and heights, the master fader). The
-    // timeline changes the project itself: `audioEditStarted` comes before
-    // the first change of a gesture (one undo step), `audioEditChanged`
-    // after each change (refresh playback), `audioEditFinished` at the end.
+    // Bracket each drag with one undo step, even when it updates playback repeatedly.
     void audioEditStarted(const QString& description);
     void audioEditChanged();
     void audioEditFinished();
@@ -182,10 +173,7 @@ signals:
     void speedEditStarted(const QString& clipId);
     void speedEditRequested(const QString& clipId, const ClipSpeed& speed);
     void speedEditFinished();
-    // Markers: add one at a time (named and numbered by the receiver), or
-    // open a marker's dialog. Moving, colouring and deleting markers, track
-    // names and colours and clip labels are edited here directly, as one
-    // undo step each (audioEditStarted / audioEditFinished).
+    // Marker drags share the audio edit undo boundary.
     void markerAddRequested(double time);
     void markerEditRequested(const QString& markerId);
     // Razor tool click on a clip: cut it (and its linked clips unless
@@ -211,11 +199,16 @@ protected:
 
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dragMoveEvent(QDragMoveEvent* event) override;
+    void dragLeaveEvent(QDragLeaveEvent* event) override;
     void dropEvent(QDropEvent* event) override;
 
 private:
     Tool currentTool = Tool::Selection;
     Thumbnails thumbnails = Thumbnails::Continuous;
+    QRect clipRectAt(int top, int h, bool audio, const ProjectClip& clip) const;
+    void paintContents(QPainter& painter, const QRect& exposed, const std::vector<int>& tops, int tracksBottom);
+    void paintDragBackground(QPainter& painter, const QRect& exposed, const std::vector<int>& tops, int tracksBottom);
+    void paintDropPreview(QPainter& painter, const QRect& exposed, const std::vector<int>& tops);
     void paintThumbnails(QPainter& painter, const ProjectClip& clip, const QRect& area, const QRect& exposed);
     void paintGeneratorPreview(QPainter& painter, const ProjectClip& clip, const QRect& area, const QRect& exposed);
     bool snappingOn = true;
@@ -228,7 +221,7 @@ private:
     bool razorAllTracks = false;
     double razorTimeAt(const QPoint& pos, Qt::KeyboardModifiers modifiers) const;
     void updateRazorHover(const QPoint& pos, Qt::KeyboardModifiers modifiers);
-    // The gap a context menu acts on (highlighted while the menu is open).
+    int selectedGapTrackId = -1;
     int gapHighlightTrack = -1;
     double gapHighlightStart = 0.0;
     double gapHighlightEnd = 0.0;
@@ -236,14 +229,18 @@ private:
     double playheadTime = 0.0;
     double totalDuration = 30.0;
     double pixelsPerSecond = 20.0;
+    double sequenceFps = 30.0;
+    double scaleLimit() const;
+    void centerTime(double time);
     int snapDistancePx = 15;
+    std::vector<std::pair<double, double>> stackRanges;
     double inPoint = -1.0;
     double outPoint = -1.0;
     QString activeEffectId;
+    QString activeEffectInstance;
     QString activeParamName;
     int selectedTrack = -1;
 
-    // Clip selection
     std::set<std::string> selectedIds;
     std::string primaryId;
     std::string rangeAnchorId;
@@ -261,8 +258,40 @@ private:
     std::string dragAnchorId;
     std::vector<std::pair<double, double>> dragSelectedSpans; // original [start, end]
     std::vector<double> dragSnapEdges;                         // other clips + playhead
-    double lastEmittedDelta = 0.0;
-    int lastEmittedSteps = 0;
+    struct DragTarget { int row; bool audio; bool newTrack; };
+    std::vector<DragTarget> dragTargets;
+    using TimeIntervals = std::vector<std::pair<double, double>>;
+    std::vector<TimeIntervals> stationarySpans, originalSpans;
+    bool destinationOccupied() const;
+    double anchorStart = 0.0;
+    QString dragError;
+    double dragDelta = 0.0;
+    int dragSteps = 0;
+    int dragVideos = 0;
+    int dragRows = 0;
+    double dragEarliest = 0.0;
+    double dragSnapTime = -1.0;
+    bool dragSolo = false;
+    bool dragCopy = false;
+    QString dragDestination;
+    Qt::KeyboardModifiers dragModifiers;
+    QTimer dragScroll;
+    QPoint dragViewportPos;
+    QPoint dragViewportStart;
+    QPixmap dragBackground;
+    QRect dragView;
+    double dragScale = 0;
+    int mediaDropRow = -1;
+    int fileDropCount = 0;
+    bool dropVideo = true;
+    bool dropAudio = false;
+    int mediaRowAt(const QPoint& pos) const;
+    void updateMediaDrag(const QPoint& pos, Qt::KeyboardModifiers modifiers);
+    void endMediaDrag();
+    void trackDragPointer(const QPoint& pos, Qt::KeyboardModifiers modifiers);
+    QPoint dragScrollStep() const;
+    void scrollDuringDrag();
+    void cancelClipDrag(bool publishSelection = true);
 
     // Edge trim drag (and slip/slide drags of a clip body)
     bool trimming = false;
@@ -281,11 +310,9 @@ private:
     QPoint marqueeCurrent;
     std::set<std::string> marqueeBase;
 
-    // Transition selection
     int selectedTransTrackIndex = -1;
     int selectedTransIndex = -1;
 
-    // Transition edge drag state
     bool draggingTransitionEdge = false;
     int dragTransTrackIndex = -1;
     int dragTransIndex = -1;
@@ -379,7 +406,7 @@ private:
     void deleteMarker(std::string markerId);
     void paintMarkers(QPainter& painter, const QRect& exposed, int tracksBottom);
 
-    // Clip labels (the selection) and Premiere's "Select Label Group".
+    // Clip labels (the selection) and "Select Label Group".
     void setSelectionLabel(const std::string& hex);
     void selectLabelGroup(int trackIndex, int clipIndex);
     // A one-step edit of project data from a menu (one undo step).
@@ -402,7 +429,7 @@ private:
     double yToSpeed(const QRect& lane, double y) const;
     double snapTimelineTime(double time, const std::string& clipId, Qt::KeyboardModifiers modifiers) const;
 
-    void paintHeaders(QPainter& painter, const QRect& exposed);
+    void paintHeaders(QPainter& painter, const QRect& exposed, const std::vector<int>& tops);
     void paintMasterStrip(QPainter& painter);
     void paintAudioClip(QPainter& painter, int trackIndex, const ProjectClip& clip, const QRect& rect, const QRect& exposed);
     void paintSpeedCurve(QPainter& painter, int trackIndex, const ProjectClip& clip, const QRect& rect, const QRect& exposed);
@@ -417,8 +444,8 @@ private:
     void nudgeSelectedPart(int key, Qt::KeyboardModifiers modifiers);
 
     void selectClipAt(int trackIndex, int clipIndex, Qt::KeyboardModifiers modifiers);
-    void beginDrag(const QPoint& pos, int trackIndex, int clipIndex);
-    void updateDrag(QMouseEvent* event);
+    void beginDrag(const QPoint& pos, int trackIndex, int clipIndex, Qt::KeyboardModifiers modifiers);
+    void updateDrag(const QPoint& pos, Qt::KeyboardModifiers modifiers);
     void updateMarquee(const QPoint& pos);
     void emitSelection();
     void showClipContextMenu(const QPoint& globalPos, int trackIndex, int clipIndex, double clickTime);

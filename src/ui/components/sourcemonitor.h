@@ -4,32 +4,29 @@
 #include <QElapsedTimer>
 #include <QImage>
 #include <QKeySequence>
+#include <QThreadPool>
 #include <QTimer>
 #include <QWidget>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <string>
 
 class QLabel;
 class QToolButton;
 
-// Premiere's Source Monitor: a media item from the Project panel, with its
-// own playhead, In and Out points and Insert / Overwrite into the sequence.
-// The picture comes from a frame provider (the shared decoders); the
-// monitor itself never touches the project: it reports marks and edits.
+// The monitor emits edit requests without changing the project.
 class SourceMonitor : public QWidget {
     Q_OBJECT
 public:
-    // Returns the picture at `time` (media seconds), at most `maxSize`.
-    using FrameProvider = std::function<QImage(const std::string& mediaId, double time, QSize maxSize)>;
+    // Runs serially on a worker; do not capture a widget or mutable project data.
+    using FrameProvider = std::function<QImage(double, QSize, const std::function<bool()>&)>;
 
     explicit SourceMonitor(QWidget* parent = nullptr);
+    ~SourceMonitor() override;
 
-    void setFrameProvider(FrameProvider provider) { frameProvider = std::move(provider); }
-    // Sound while playing: `start` begins the media's audio at a media time
-    // (false: no sound, the monitor keeps time itself), `stop` ends it, and
-    // `clock` is the audible media time, which the picture then follows.
+    // Follow the audible media clock unless start returns false.
     void setAudioHooks(std::function<bool(double)> start, std::function<void()> stop, std::function<double()> clock) {
         audioStart = std::move(start);
         audioStop = std::move(stop);
@@ -38,7 +35,7 @@ public:
     bool playingWithSound() const { return audioActive; }
     // Shows a media item; an empty id clears the monitor.
     void setMedia(const std::string& id, const QString& name, double duration, double fps, double markIn, double markOut,
-                  bool hasAudio);
+                  bool hasAudio, FrameProvider provider = {});
     const std::string& mediaId() const { return media; }
     QString mediaName() const { return name; }
     bool hasMedia() const { return !media.empty(); }
@@ -83,6 +80,9 @@ private:
     class FrameView;
     class ScrubBar;
 
+    QThreadPool reader;
+    std::atomic<quint64> generation{0};
+    bool frameBusy = false;
     FrameProvider frameProvider;
     std::string media;
     QString name;
@@ -120,8 +120,10 @@ private:
     QKeySequence insertKey{Qt::Key_Comma};
     QKeySequence overwriteKey{Qt::Key_Period};
 
+    void seek(double time, bool clockTick);
     void refreshFrame();
     void updateLabels();
+    void updateTitle();
     void onPlayTick();
     double frameStep() const { return 1.0 / std::max(1.0, rate); }
     // The key matches one of the monitor's keys: which one (or -1).

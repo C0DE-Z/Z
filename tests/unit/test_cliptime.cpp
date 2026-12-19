@@ -1,6 +1,4 @@
-// Clip time remapping (fixed speed, ramps, reverse), the volume envelope
-// (gain keys, fades, shapes) and the edits that must preserve both: split,
-// trim, retime with ripple, and project save/load.
+#include "test_checks.h"
 #include "core/cliptime.h"
 #include "core/clipenvelope.h"
 #include "core/project.h"
@@ -8,17 +6,14 @@
 
 #include <QCoreApplication>
 #include <QTemporaryDir>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <functional>
 
 namespace {
-int failures = 0;
-
-void check(bool condition, const char* what) {
-    std::printf("%s %s\n", condition ? "ok:  " : "FAIL:", what);
-    if (!condition) ++failures;
-}
+using ZTest::check;
+using ZTest::failures;
 
 bool near(double a, double b, double tolerance = 1e-9) {
     return std::abs(a - b) <= tolerance;
@@ -198,6 +193,120 @@ void testSplitPreservesSound() {
           "split away from the fades leaves no extra fades at the cut");
 }
 
+void testSplitPreservesPicture() {
+    ProjectClip original = makeClip("anim", 1.0, 3.0, 6.0);
+    auto& opacity = original.transform.curves[ClipTransform::Opacity];
+    opacity.insertKeyframe(0.0, 10.0, InterpolationMode::Bezier);
+    opacity.insertKeyframe(6.0, 90.0);
+    opacity.getKeyframes().front().handleOutY = 1.5;
+    ClipMask mask;
+    mask.id = "shape";
+    mask.shapeType = MaskShapeType::Polygon;
+    mask.points = MaskPath::rectanglePoints();
+    mask.posXCurve.insertKeyframe(0.0, 0.25, InterpolationMode::AutoBezier);
+    mask.posXCurve.insertKeyframe(3.0, 0.50, InterpolationMode::AutoBezier);
+    mask.posXCurve.insertKeyframe(6.0, 0.90);
+    mask.opacityCurve.insertKeyframe(0.0, 0.1, InterpolationMode::Step);
+    mask.opacityCurve.insertKeyframe(2.0, 0.4, InterpolationMode::Linear);
+    mask.opacityCurve.insertKeyframe(5.0, 1.0);
+    auto end = mask.points;
+    end.front().x += 0.2f;
+    MaskPath::setKeyframe(mask.pathKeyframes, 0.0, mask.points, InterpolationMode::Bezier);
+    MaskPath::setKeyframe(mask.pathKeyframes, 6.0, end);
+    original.masks.push_back(mask);
+
+    for (int variant = 0; variant < 3; ++variant) {
+        original.speed.reverse = variant == 1;
+        if (variant == 2) original.speed.points = {{3.0, 0.5}, {6.0, 1.0}, {9.0, 2.0}};
+        original.sourceDuration = ClipTime::durationForSpan(3.0, 6.0, original.speed);
+        auto& project = Project::instance();
+        project.clear();
+        auto& tracks = project.getTracks();
+        tracks.push_back(makeTrack(1, TimelineTrackType::Video));
+        tracks[0].clips.push_back(original);
+        for (double key : {2.0, 1.25, 4.75}) {
+            check(splitClipsAt(tracks, original.timelineAtContent(key)).size() == 1, "one picture cut");
+        }
+        project.fromJson(project.toJson());
+        if (tracks.size() != 1 || tracks[0].clips.size() != 4) {
+            check(false, "reopen all four animated pieces");
+            continue;
+        }
+        double motion = 0, automatic = 0, hold = 0, path = 0;
+        for (const auto& piece : tracks[0].clips) {
+            if (piece.masks.size() != 1) {
+                check(false, "each piece has its own mask");
+                continue;
+            }
+            const auto& shape = piece.masks.front();
+            for (int sample = 0; sample < 100; ++sample) {
+                const double t = piece.timelineStart + piece.sourceDuration * (sample + 0.5) / 100.0;
+                const double before = original.contentAtTimeline(t);
+                const double after = piece.contentAtTimeline(t);
+                motion = std::max(motion, std::abs(opacity.evaluate(before) - piece.transform.at(ClipTransform::Opacity, after)));
+                automatic = std::max(automatic, std::abs(mask.posXCurve.evaluate(before) - shape.posXCurve.evaluate(after)));
+                hold = std::max(hold, std::abs(mask.opacityCurve.evaluate(before) - shape.opacityCurve.evaluate(after)));
+                const auto points = shape.evalPoints(after);
+                path = points.empty() ? 1.0 : std::max(path, std::abs(double(mask.evalPoints(before).front().x) - points.front().x));
+            }
+        }
+        std::printf("[ANIMATION] mode=%d max errors: opacity %.9f, auto %.9f, hold %.9f, path %.9f\n",
+                    variant, motion, automatic, hold, path);
+        check(motion < 1e-7, "repeated cuts preserve curved opacity and custom handles");
+        check(automatic < 1e-8, "cuts retain automatic tangents");
+        check(hold < 1e-8, "a cut on a key keeps its outgoing interpolation, not the preceding hold");
+        check(path < 1e-6, "a moving mask does not ease in again after every cut");
+        project.clear();
+    }
+}
+
+void testNonDestructiveInPoint() {
+    auto original = makeClip("trim", 1.0, 0.0, 5.0);
+    original.useClipEffects = true;
+    original.effects.emplace_back().startOffset = 3.0;
+    auto& opacity = original.transform.curves[ClipTransform::Opacity];
+    opacity.insertKeyframe(0.0, 0.0);
+    opacity.insertKeyframe(1.0, 75.0);
+    opacity.insertKeyframe(4.0, 100.0);
+    auto& mask = original.masks.emplace_back();
+    mask.id = "box";
+    mask.points = MaskPath::rectanglePoints();
+    MaskPath::setKeyframe(mask.pathKeyframes, 0.0, {}, InterpolationMode::Step);
+    MaskPath::setKeyframe(mask.pathKeyframes, 1.0, mask.points);
+    std::vector<TimelineTrack> tracks{makeTrack(1, TimelineTrackType::Video)};
+    tracks.front().clips.push_back(original);
+    const auto& cut = tracks.front().clips.front();
+    const auto media = [](const ProjectClip&) { return 10.0; };
+    using namespace TimelineEdit;
+    check(trimClips(tracks, {"trim"}, TrimEdge::Left, 2.0, media).ok && near(cut.effects.front().startOffset, 1.0),
+          "a delayed effect stays on its footage after trimming the head");
+    check(trimClips(tracks, {"trim"}, TrimEdge::Left, -2.0, media).ok &&
+          near(cut.transform.at(ClipTransform::Opacity, 0.25), opacity.evaluate(0.25)) &&
+          cut.masks.front().evalPoints(0.25).empty() && !cut.masks.front().evalPoints(1.5).empty(),
+          "re-extending a trim reveals the original motion and mask visibility");
+    check(slipClips(tracks, {"trim"}, -1.0, media).ok && near(cut.effects.front().startOffset, 2.0),
+          "slipping an effect moves its offset by the actual source displacement");
+
+    auto& project = Project::instance();
+    for (const double removed : {3.0, 4.0}) {
+        project.clear();
+        auto& rows = project.getTracks();
+        rows.push_back(makeTrack(1, TimelineTrackType::Video));
+        auto& item = rows[0].clips.emplace_back(original);
+        item.effects[0].instanceId = "later";
+        item.effects.emplace_back().instanceId = "all";
+        check(trimClips(rows, {"trim"}, TrimEdge::Left, removed, media).ok, "trim up to or beyond a delayed effect");
+        project.fromJson(project.toJson());
+        const auto restored = trimClips(rows, {"trim"}, TrimEdge::Left, -removed, media);
+        const auto* back = clipById(rows, "trim");
+        check(restored.ok && back && back->effects.size() == 2 && near(back->effects[0].startOffset, 3.0) &&
+              near(back->effects[1].startOffset, 0.0), "reopen and extend: delayed and whole-clip effects stay distinct");
+        check(back && back->masks.size() == 1 && back->masks[0].evalPoints(0.25).empty() &&
+              !back->masks[0].evalPoints(1.5).empty(), "negative visibility keys survive reopening and extension");
+    }
+    project.clear();
+}
+
 void testTrim() {
     const auto noMedia = [](const ProjectClip&) { return 0.0; };
     const auto media20 = [](const ProjectClip&) { return 20.0; };
@@ -277,6 +386,108 @@ void testRetime() {
           "without ripple an overlapping change is rejected and nothing changes");
 }
 
+void testAdjacentSpeedChanges() {
+    using namespace TimelineEdit;
+    const auto row = makeTrack(1, TimelineTrackType::Video);
+    const auto head = makeClip("head", 0.0, 0.0, 2.0);
+    const auto middle = makeClip("middle", 2.0, 2.0, 2.0);
+    auto tail = makeClip("tail", 4.0, 4.0, 2.0);
+    const auto reset = [&] {
+        std::vector<TimelineTrack> tracks{row};
+        tracks[0].clips = {head, middle, tail};
+        return tracks;
+    };
+    const ClipSpeed slow{0.5};
+    const ClipSpeed fast{2.0};
+    auto tracks = reset();
+    auto result = setClipSpeeds(tracks, {{"head", slow}, {"middle", fast}}, true);
+    check(result.ok && near(clipById(tracks, "middle")->timelineStart, 4.0) && near(clipById(tracks, "tail")->timelineStart, 5.0),
+          "speed ripple carries later selected clips as well as the tail");
+    tracks = reset();
+    result = setClipSpeeds(tracks, {{"head", slow}, {"middle", fast}}, false);
+    check(!result.ok && near(tracks.front().clips.front().sourceDuration, 2.0),
+          "without ripple, selected neighbours also block an overlap");
+    tracks = reset();
+    tracks.front().clips.back().linkId = "pair";
+    tracks.push_back(makeTrack(2, TimelineTrackType::Audio));
+    auto sound = tail;
+    sound.id = "sound";
+    sound.linkId = "pair";
+    tracks[1].clips = {sound};
+    tracks[1].locked = true;
+    result = setClipSpeeds(tracks, {{"head", slow}}, true);
+    check(!result.ok && !result.error.empty() && near(clipById(tracks, "sound")->timelineStart, 4.0) &&
+          near(clipById(tracks, "middle")->timelineStart, 2.0) && near(clipById(tracks, "head")->sourceDuration, 2.0),
+          "speed ripple cannot move a later clip's locked partner or partially change the edit");
+}
+
+void testLongSpeedRipple() {
+    constexpr int pairs = 1000;
+    std::vector<TimelineTrack> tracks{makeTrack(1, TimelineTrackType::Video), makeTrack(2, TimelineTrackType::Audio)};
+    std::map<std::string, ClipSpeed> speeds;
+    for (int i = 0; i <= pairs; ++i) {
+        const auto tag = std::to_string(i);
+        auto v = makeClip("v" + tag, i, i, 1.0);
+        auto a = makeClip("a" + tag, i, i, 1.0);
+        v.linkId = a.linkId = "pair" + tag;
+        v.useClipEffects = true;
+        AppliedEffect effect;
+        ShaderParameter parameter;
+        parameter.curve.insertKeyframe(i + 0.5, 0.25);
+        effect.parameters = {parameter};
+        v.effects = {effect};
+        if (i < pairs) {
+            speeds[v.id] = speeds[a.id] = ClipSpeed{i % 2 == 0 ? 0.5 : 2.0};
+            ProjectTransition cut;
+            cut.id = "cut" + tag;
+            cut.leftClipId = v.id;
+            cut.rightClipId = "v" + std::to_string(i + 1);
+            cut.cutTime = i + 1.0;
+            cut.duration = 0.2;
+            tracks[0].transitions.push_back(cut);
+        }
+        tracks[0].clips.push_back(std::move(v));
+        tracks[1].clips.push_back(std::move(a));
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = TimelineEdit::setClipSpeeds(tracks, speeds, true);
+    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+    std::printf("[RIPPLE] %d linked pairs with transitions and effect keys: %.3f ms\n", pairs, elapsed.count());
+    check(result.ok, "retime a long selection of linked clips");
+    double next = 0.0;
+    int wrong = 0;
+    for (int i = 0; i <= pairs; ++i) {
+        const auto& v = tracks[0].clips[i];
+        const auto& a = tracks[1].clips[i];
+        const double duration = i == pairs ? 1.0 : (i % 2 == 0 ? 2.0 : 0.5);
+        const auto& keys = v.effects[0].parameters[0].curve.getKeyframes();
+        if (v.linkId != a.linkId || !near(v.timelineStart, next) || !near(a.timelineStart, next) ||
+            !near(v.sourceDuration, duration) || !near(a.sourceDuration, duration) ||
+            keys.size() != 1 || !near(keys.front().time, next + duration / 2.0)) ++wrong;
+        next += duration;
+        if (i < pairs && !near(tracks[0].transitions[i].cutTime, next)) ++wrong;
+    }
+    check(wrong == 0, "all linked rows, transitions, effect keys and the unselected tail stay aligned");
+}
+
+void testParallelSpeedRipple() {
+    for (const double rate : {0.5, 2.0}) {
+        std::vector<TimelineTrack> tracks{makeTrack(1, TimelineTrackType::Video), makeTrack(2, TimelineTrackType::Audio)};
+        tracks[0].clips = {makeClip("v", 0, 0, 2), makeClip("nextV", 2, 2, 2)};
+        tracks[1].clips = {makeClip("a", 0, 0, 2), makeClip("nextA", 2, 2, 2)};
+        tracks[0].clips.back().linkId = tracks[1].clips.back().linkId = "next";
+        auto unequal = tracks;
+        const auto mixed = TimelineEdit::setClipSpeeds(unequal, {{"v", ClipSpeed{rate}}, {"a", ClipSpeed{rate * 1.5}}}, true);
+        check(mixed.ok && near(unequal[0].clips.back().timelineStart, 2.0 / rate) &&
+              near(unequal[1].clips.back().timelineStart, 2.0 / rate),
+              "the longer retimed row sets the shared cut, regardless of direction");
+        const auto result = TimelineEdit::setClipSpeeds(tracks, {{"v", ClipSpeed{rate}}, {"a", ClipSpeed{rate}}}, true);
+        check(result.ok && near(tracks[0].clips.back().timelineStart, 2.0 / rate) &&
+              near(tracks[1].clips.back().timelineStart, 2.0 / rate),
+              "retiming two parallel unlinked clips moves the next linked pair once, not twice");
+    }
+}
+
 void testPersistence() {
     QTemporaryDir dir;
     auto& project = Project::instance();
@@ -315,6 +526,11 @@ int main(int argc, char** argv) {
     testMapping();
     testEnvelope();
     testSplitPreservesSound();
+    testSplitPreservesPicture();
+    testNonDestructiveInPoint();
+    testAdjacentSpeedChanges();
+    testLongSpeedRipple();
+    testParallelSpeedRipple();
     testTrim();
     testRetime();
     testPersistence();

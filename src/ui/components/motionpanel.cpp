@@ -1,4 +1,8 @@
 #include "ui/components/motionpanel.h"
+#include "core/cliptime.h"
+#include "ui/editorcontrols.h"
+#include "ui/vector_icons.h"
+#include "ui/thememanager.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -17,24 +21,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 
 namespace {
 
-QToolButton* smallButton(QWidget* parent, const QString& text, const QString& tip, const QString& name) {
+QToolButton* smallButton(QWidget* parent, VectorIcon::Type icon, const QString& tip, const QString& name) {
     auto* button = new QToolButton(parent);
-    button->setText(text);
+    button->setIcon(VectorIcon::create(icon));
+    button->setIconSize(QSize(UiMetrics::icon, UiMetrics::icon));
+    button->setAccessibleName(tip);
     button->setToolTip(tip);
     button->setObjectName(name);
     button->setAutoRaise(true);
     button->setFixedSize(20, 20);
-    button->setStyleSheet("QToolButton { padding: 0; }");
+    button->setProperty("zRole", "icon");
     return button;
 }
 
 QLabel* sectionLabel(QWidget* parent, const QString& text) {
     auto* label = new QLabel(text, parent);
-    label->setStyleSheet("color: #FFB8D2; font-weight: bold; padding-top: 4px;");
+    label->setProperty("zRole", "section");
     return label;
 }
 
@@ -94,8 +101,6 @@ QString interpolationText(const AnimationCurve& curve, size_t index) {
 
 } // namespace
 
-// ------------------------------------------------------------ KeyframeLane
-
 KeyframeLane::KeyframeLane(MotionPanel* owner, int laneProperty) : QWidget(owner), panel(owner), property(laneProperty) {
     setMouseTracking(true);
     setFocusPolicy(Qt::ClickFocus);
@@ -105,21 +110,23 @@ KeyframeLane::KeyframeLane(MotionPanel* owner, int laneProperty) : QWidget(owner
 }
 
 QSize KeyframeLane::sizeHint() const {
-    return QSize(160, property < 0 ? 18 : 20);
+    return QSize(160, property < 0 ? 22 : 20);
 }
 
 QSize KeyframeLane::minimumSizeHint() const {
-    return QSize(60, property < 0 ? 16 : 18);
+    return QSize(60, sizeHint().height());
 }
 
 double KeyframeLane::xAt(double time) const {
     const double usable = std::max(1.0, width() - 2.0 * kLaneMargin);
-    return kLaneMargin + (panel->span > 0.0 ? time / panel->span : 0.0) * usable;
+    const double elapsed = panel->reversePlayback ? panel->span - time : time;
+    return kLaneMargin + (panel->span > 0.0 ? elapsed / panel->span : 0.0) * usable;
 }
 
 double KeyframeLane::timeAt(double x) const {
     const double usable = std::max(1.0, width() - 2.0 * kLaneMargin);
-    return (x - kLaneMargin) / usable * panel->span;
+    const double elapsed = (x - kLaneMargin) / usable * panel->span;
+    return panel->reversePlayback ? panel->span - elapsed : elapsed;
 }
 
 int KeyframeLane::hitKey(double x) const {
@@ -139,46 +146,49 @@ int KeyframeLane::hitKey(double x) const {
 
 void KeyframeLane::paintEvent(QPaintEvent*) {
     QPainter painter(this);
+    const auto& colors = ThemeManager::instance().palette();
     painter.setRenderHint(QPainter::Antialiasing);
-    painter.fillRect(rect(), property < 0 ? QColor("#141418") : QColor("#18181D"));
+    painter.fillRect(rect(), property < 0 ? colors.surface : colors.raised);
     if (!panel->clipShown || panel->span <= 0.0) return;
     const double middle = height() / 2.0;
     if (property < 0) {
-        // Ticks every 0.1 s .. 5 min, at least 40 px apart, labelled m:ss.
-        const double pixelsPerSecond = (width() - 2.0 * kLaneMargin) / panel->span;
-        double tick = 300.0;
+        // Keep time labels apart even on a very narrow, multi-hour clip.
+        const double pixelsPerSecond = std::max(1.0, width() - 2.0 * kLaneMargin) / panel->span;
+        double tick = 300.0 * std::ceil(40.0 / (300.0 * pixelsPerSecond));
         for (const double candidate : {0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0}) {
             if (candidate * pixelsPerSecond >= 40.0) {
                 tick = candidate;
                 break;
             }
         }
-        QFont font = painter.font();
-        font.setPointSizeF(7.0);
+        QFont font("Consolas");
+        font.setPixelSize(std::clamp(fontMetrics().height() - 2, 11, 13));
         painter.setFont(font);
         for (int i = 0; i * tick <= panel->span + 1e-9; ++i) {
             const double seconds = i * tick;
-            const double x = xAt(seconds);
-            painter.setPen(QColor("#4A464E"));
+            const double x = xAt(panel->reversePlayback ? panel->span - seconds : seconds);
+            painter.setPen(colors.lineStrong);
             painter.drawLine(QPointF(x, height() - 5.0), QPointF(x, height()));
             const int whole = static_cast<int>(std::floor(seconds + 1e-9));
             const QString label = tick < 1.0 ? QString::number(seconds, 'f', 1)
                                              : QString("%1:%2").arg(whole / 60).arg(whole % 60, 2, 10, QChar('0'));
-            painter.setPen(QColor("#8A858C"));
-            painter.drawText(QPointF(x + 2.0, height() - 6.0), label);
+            painter.setPen(colors.inkMuted);
+            if (x + 2 + painter.fontMetrics().horizontalAdvance(label) <= width()) {
+                painter.drawText(QPointF(x + 2.0, height() - 6.0), label);
+            }
         }
     } else {
-        painter.setPen(QColor("#26262C"));
+        painter.setPen(colors.line);
         painter.drawLine(QPointF(xAt(0.0), middle), QPointF(xAt(panel->span), middle));
     }
     const double playheadX = xAt(panel->playhead);
-    painter.setPen(QPen(QColor("#FF4F91"), 1.0));
+    painter.setPen(QPen(colors.accent, 1.0));
     painter.drawLine(QPointF(playheadX, 0.0), QPointF(playheadX, height()));
     if (property < 0) {
         QPolygonF marker;
         marker << QPointF(playheadX - 4.0, 0.0) << QPointF(playheadX + 4.0, 0.0) << QPointF(playheadX, 5.0);
         painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor("#FF4F91"));
+        painter.setBrush(colors.accent);
         painter.drawPolygon(marker);
         return;
     }
@@ -190,10 +200,10 @@ void KeyframeLane::paintEvent(QPaintEvent*) {
         const double time = keys[i].time + (selected && panel->dragActive ? panel->dragDelta : 0.0);
         const QPointF centre(xAt(time), middle);
         QPainterPath path;
-        addHalf(path, centre, radius, curve.incomingMode(i), false);
-        addHalf(path, centre, radius, keys[i].mode, true);
-        painter.setPen(QPen(selected ? QColor("#FFFFFF") : QColor("#0E0E12"), 1.0));
-        painter.setBrush(selected ? QColor("#FF4F91") : QColor("#B8B2B9"));
+        addHalf(path, centre, radius, curve.incomingMode(i), panel->reversePlayback);
+        addHalf(path, centre, radius, keys[i].mode, !panel->reversePlayback);
+        painter.setPen(QPen(selected ? colors.ink : colors.canvas, 1.0));
+        painter.setBrush(selected ? colors.accent : colors.inkMuted);
         painter.drawPath(path);
     }
 }
@@ -236,7 +246,7 @@ void KeyframeLane::mouseMoveEvent(QMouseEvent* event) {
     const double x = event->position().x();
     if (draggingKeys) {
         const double pixelsPerSecond = std::max(1e-9, (width() - 2.0 * kLaneMargin) / std::max(1e-9, panel->span));
-        panel->dragTo((x - pressX) / pixelsPerSecond, pressedTime, pixelsPerSecond);
+        panel->dragTo(timeAt(x) - timeAt(pressX), pressedTime, pixelsPerSecond);
         return;
     }
     if (scrubbing) {
@@ -291,30 +301,31 @@ void KeyframeLane::keyPressEvent(QKeyEvent* event) {
     QWidget::keyPressEvent(event);
 }
 
-// ------------------------------------------------------------ MotionPanel
-
 MotionPanel::MotionPanel(QWidget* parent) : QWidget(parent) {
     setObjectName("motionPanel");
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 6);
-    layout->setSpacing(2);
-    title = new QLabel("Select a video clip to set its Motion and Opacity.", this);
+    layout->setSpacing(UiMetrics::tight);
+    title = new ElidedLabel({}, this);
     title->setObjectName("motionPanelTitle");
-    title->setWordWrap(true);
-    title->setStyleSheet("color: #918B92;");
+    title->setProperty("zRole", "hint");
     layout->addWidget(title);
 
-    auto* grid = new QGridLayout();
-    grid->setHorizontalSpacing(4);
-    grid->setVerticalSpacing(2);
+    controls = new QWidget(this);
+    // The dock can shrink horizontally; additional rows should scroll vertically.
+    controls->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
+    auto* grid = new QGridLayout(controls);
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(UiMetrics::tight);
+    grid->setVerticalSpacing(3);
     int gridRow = 0;
     const auto addHeader = [&](const QString& text, QToolButton*& reset, bool motion) {
         auto* header = new QHBoxLayout();
         header->addWidget(sectionLabel(this, text));
         header->addStretch();
         if (motion) {
-            // Premiere's direct manipulation: the clip's box in the Program Monitor.
-            directManipulation = smallButton(this, QString::fromUtf8("â¶"),
+            // Direct manipulation: the clip's box in the Program Monitor.
+            directManipulation = smallButton(this, VectorIcon::Type::Transform,
                                              "Edit Motion in the Program Monitor: drag the clip to move it, a handle to scale, "
                                              "the round handle (or just outside a corner) to rotate, the crosshair to move the anchor point",
                                              "motionDirectManipulation");
@@ -323,47 +334,60 @@ MotionPanel::MotionPanel(QWidget* parent) : QWidget(parent) {
             connect(directManipulation, &QToolButton::toggled, this, &MotionPanel::directManipulationToggled);
             header->addWidget(directManipulation);
         }
-        reset = smallButton(this, QString::fromUtf8("\xE2\x86\xBA"), QString("Reset %1").arg(text),
+        reset = smallButton(this, VectorIcon::Type::Reset, QString("Reset %1").arg(text),
                             motion ? "motionReset" : "opacityReset");
         connect(reset, &QToolButton::clicked, this, [this, motion] { emit resetRequested(motion); });
         header->addWidget(reset);
-        grid->addLayout(header, gridRow, 0, 1, 6);
+        grid->addLayout(header, gridRow, 0, 1, 3);
         if (motion) {
             ruler = new KeyframeLane(this, -1);
             ruler->setObjectName("motionKeyRuler");
-            grid->addWidget(ruler, gridRow, 6);
+            ++gridRow;
         }
         ++gridRow;
+    };
+    const auto group = [this](std::initializer_list<QWidget*> widgets) {
+        auto* container = new QWidget(controls);
+        auto* line = new QHBoxLayout(container);
+        line->setContentsMargins(0, 0, 0, 0);
+        line->setSpacing(UiMetrics::tight);
+        for (auto* widget : widgets) line->addWidget(widget);
+        return container;
     };
     const auto addRow = [&](ClipTransform::Property property, const QString& suffix, int decimals, double step) {
         Row& row = rows[property];
         const QString key = QString::fromLatin1(ClipTransform::key(property));
-        row.stopwatch = smallButton(this, QString::fromUtf8("\xE2\x8F\xB1"), "Animate (stopwatch): keyframes on or off",
+        row.stopwatch = smallButton(this, VectorIcon::Type::Stopwatch, "Animate (stopwatch): keyframes on or off",
                                     "motionStopwatch_" + key);
         row.stopwatch->setCheckable(true);
         row.label = new QLabel(ClipTransform::label(property), this);
-        row.spin = new QDoubleSpinBox(this);
+        row.spin = new FocusWheel<QDoubleSpinBox>(this);
         row.spin->setObjectName("motion_" + key);
+        row.spin->setMinimumWidth(94);
+        row.spin->setButtonSymbols(QAbstractSpinBox::PlusMinus);
+        row.spin->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        row.label->setBuddy(row.spin);
+        row.spin->setAccessibleName(row.label->text());
+        row.stopwatch->setAccessibleName("Animate " + row.label->text());
         row.spin->setDecimals(decimals);
         row.spin->setSingleStep(step);
         row.spin->setSuffix(suffix);
         row.spin->setRange(-1e6, 1e6);
         row.spin->setKeyboardTracking(false);
         row.spin->setAccelerated(true);
-        row.previous = smallButton(this, QString::fromUtf8("\xE2\x97\x80"), "Go to the previous keyframe", "motionPrev_" + key);
-        row.key = smallButton(this, QString::fromUtf8("\xE2\x97\x86"), "Add or remove a keyframe at the playhead", "motionKey_" + key);
+        row.previous = smallButton(this, VectorIcon::Type::KeyframePrev, "Go to the previous keyframe", "motionPrev_" + key);
+        row.key = smallButton(this, VectorIcon::Type::Keyframe, "Add or remove a keyframe at the playhead", "motionKey_" + key);
         row.key->setCheckable(true);
-        row.next = smallButton(this, QString::fromUtf8("\xE2\x96\xB6"), "Go to the next keyframe", "motionNext_" + key);
-        grid->addWidget(row.stopwatch, gridRow, 0);
-        grid->addWidget(row.label, gridRow, 1);
-        grid->addWidget(row.spin, gridRow, 2);
-        grid->addWidget(row.previous, gridRow, 3);
-        grid->addWidget(row.key, gridRow, 4);
-        grid->addWidget(row.next, gridRow, 5);
+        row.next = smallButton(this, VectorIcon::Type::KeyframeNext, "Go to the next keyframe", "motionNext_" + key);
+        row.previous->setAccessibleName("Previous " + row.label->text() + " keyframe");
+        row.next->setAccessibleName("Next " + row.label->text() + " keyframe");
+        row.key->setAccessibleName("Toggle " + row.label->text() + " keyframe");
+        row.line = gridRow;
+        row.caption = group({row.stopwatch, row.label});
+        row.navigation = group({row.previous, row.key, row.next});
         row.lane = new KeyframeLane(this, static_cast<int>(property));
         row.lane->setObjectName("motionLane_" + key);
-        grid->addWidget(row.lane, gridRow, 6);
-        ++gridRow;
+        gridRow += 3;
         const int index = static_cast<int>(property);
         connect(row.spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this, index](double shown) {
             if (updating) return;
@@ -394,13 +418,13 @@ MotionPanel::MotionPanel(QWidget* parent) : QWidget(parent) {
         rows[ClipTransform::Scale].label->setText(on ? "Scale" : "Scale Height");
         if (!updating) emit uniformScaleChanged(on);
     });
-    grid->addWidget(uniformScale, gridRow++, 1, 1, 5);
+    grid->addWidget(uniformScale, gridRow++, 0, 1, -1);
     addRow(ClipTransform::Rotation, QString::fromUtf8(" \xC2\xB0"), 1, 1.0);
     addRow(ClipTransform::AnchorX, " px", 1, 1.0);
     addRow(ClipTransform::AnchorY, " px", 1, 1.0);
     addHeader("Opacity", resetOpacity, false);
     addRow(ClipTransform::Opacity, " %", 1, 1.0);
-    blendMode = new QComboBox(this);
+    blendMode = new FocusWheel<QComboBox>(this);
     blendMode->setObjectName("motionBlendMode");
     for (const Blend::Info& info : Blend::all()) {
         if (info.groupStart) blendMode->insertSeparator(blendMode->count());
@@ -410,12 +434,85 @@ MotionPanel::MotionPanel(QWidget* parent) : QWidget(parent) {
         if (updating || index < 0) return;
         emit blendModeChanged(blendMode->itemData(index).toInt());
     });
-    auto* blendLabel = new QLabel("Blend Mode", this);
-    grid->addWidget(blendLabel, gridRow, 1);
-    grid->addWidget(blendMode, gridRow++, 2, 1, 4);
-    grid->setColumnStretch(6, 1);
-    layout->addLayout(grid);
+    auto* blendLabel = new QLabel("Blend mode", this);
+    blendLabel->setBuddy(blendMode);
+    blendMode->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    blendRow = new QHBoxLayout();
+    blendRow->addWidget(blendLabel);
+    blendRow->addWidget(blendMode, 1);
+    grid->addLayout(blendRow, gridRow, 0, 1, -1);
+    controls->setMinimumWidth(rows.front().navigation->sizeHint().width() + grid->horizontalSpacing() +
+                              ruler->minimumSizeHint().width());
+    layout->addWidget(controls);
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &MotionPanel::arrangeRows);
+    arrangeRows();
     setClip(nullptr, 0.0, 0.0, frame, source, QString());
+}
+
+void MotionPanel::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    arrangeRows();
+}
+
+void MotionPanel::changeEvent(QEvent* event) {
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::FontChange && blendRow) arrangeRows();
+}
+
+void MotionPanel::arrangeRows() {
+    auto* grid = static_cast<QGridLayout*>(controls->layout());
+    const auto& first = rows.front();
+    const int gap = grid->horizontalSpacing();
+    const int navigation = first.navigation->sizeHint().width();
+    const int lane = ruler->minimumSizeHint().width();
+    const int available = contentsRect().width();
+    int caption = first.stopwatch->width() + gap + first.label->fontMetrics().horizontalAdvance("Scale Height");
+    int value = first.spin->minimumWidth();
+    for (const auto& row : rows) {
+        caption = std::max(caption, row.caption->sizeHint().width());
+        value = std::max(value, row.spin->sizeHint().width());
+    }
+
+    const int blendWidth = blendRow->itemAt(0)->sizeHint().width() + blendRow->spacing() + blendMode->sizeHint().width();
+    blendRow->setDirection(available < blendWidth ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+
+    const int roomForValue = available - gap - std::max(navigation, lane);
+    const int minimumValue = std::max(first.spin->minimumWidth(), value - 2 * first.spin->fontMetrics().horizontalAdvance('0'));
+    RowLayout mode = RowLayout::Stacked;
+    if (available >= caption + value + navigation + lane + 3 * gap) mode = RowLayout::Inline;
+    else if (roomForValue >= std::max(caption, minimumValue)) mode = RowLayout::Wrapped;
+
+    const bool wide = mode == RowLayout::Inline;
+    grid->setColumnMinimumWidth(0, mode == RowLayout::Wrapped ? std::min(value, roomForValue) : 0);
+    grid->setColumnMinimumWidth(1, wide ? value : 0);
+    if (mode == rowLayout) return;
+    rowLayout = mode;
+
+    // Keep the ruler and lanes in the same expanding column. No button shares
+    // a cell with the value editor, even during a live dock resize.
+    grid->setColumnStretch(1, wide ? 0 : 1);
+    grid->setColumnStretch(3, wide ? 1 : 0);
+    grid->addWidget(ruler, wide ? 0 : 1, wide ? 3 : 1, 1, -1);
+    for (const auto& row : rows) {
+        const int line = row.line;
+        if (wide) {
+            grid->addWidget(row.caption, line, 0);
+            grid->addWidget(row.spin, line, 1);
+            grid->addWidget(row.navigation, line, 2);
+            grid->addWidget(row.lane, line, 3);
+        } else if (mode == RowLayout::Wrapped) {
+            grid->addWidget(row.caption, line, 0);
+            grid->addWidget(row.navigation, line, 1, 1, -1, Qt::AlignRight);
+            grid->addWidget(row.spin, line + 1, 0);
+            grid->addWidget(row.lane, line + 1, 1, 1, -1);
+        } else {
+            grid->addWidget(row.caption, line, 0, 1, -1);
+            grid->addWidget(row.spin, line + 1, 0, 1, -1);
+            grid->addWidget(row.navigation, line + 2, 0);
+            grid->addWidget(row.lane, line + 2, 1, 1, -1);
+        }
+    }
+    controls->updateGeometry();
 }
 
 double MotionPanel::toDisplay(int property, double value) const {
@@ -439,15 +536,24 @@ double MotionPanel::fromDisplay(int property, double shown) const {
 }
 
 void MotionPanel::setClip(const ClipTransform* transform, double contentTime, double contentSpan, QSize frameSize,
-                          QSize sourceSize, const QString& clipName) {
+                          QSize sourceSize, const QString& clipName, bool reversed) {
     updating = true;
+    const bool updateLayout = transform && (!clipShown || frameSize != frame ||
+        (sourceSize.isEmpty() ? frameSize : sourceSize) != source);
     clipShown = transform != nullptr;
+    reversePlayback = clipShown && reversed;
+    controls->setVisible(clipShown);
     // Lanes: a copy of the keyframes; the selection survives refreshes of
     // the same clip for keyframes that still exist.
     if (transform != shownTransform) selection.clear();
     shownTransform = transform;
     for (int p = 0; p < ClipTransform::PropertyCount; ++p) {
-        laneCurves[static_cast<size_t>(p)] = transform ? transform->curves[static_cast<size_t>(p)] : AnimationCurve();
+        auto& lane = laneCurves[p];
+        lane = transform ? transform->curves[p] : AnimationCurve();
+        // Hidden control keys shape the curve but aren't editable in this piece.
+        std::erase_if(lane.getKeyframes(), [contentSpan, reversed](const Keyframe& key) {
+            return !ClipTime::visibleKey(key.time, contentSpan, reversed);
+        });
     }
     for (auto it = selection.begin(); it != selection.end();) {
         if (laneCurves[static_cast<size_t>(it->first)].indexAt(it->second, 1e-6) < 0) {
@@ -462,8 +568,9 @@ void MotionPanel::setClip(const ClipTransform* transform, double contentTime, do
     dragDelta = 0.0;
     if (frameSize.isValid() && !frameSize.isEmpty()) frame = frameSize;
     source = sourceSize.isValid() && !sourceSize.isEmpty() ? sourceSize : frame;
+    title->setToolTip(clipName);
     title->setText(transform ? QString("Motion and Opacity of \"%1\"").arg(clipName)
-                             : QString("Select a video clip to set its Motion and Opacity."));
+                             : QString("Select a video clip to move, resize or rotate it, change opacity and add keyframes."));
     for (int p = 0; p < ClipTransform::PropertyCount; ++p) {
         const auto property = static_cast<ClipTransform::Property>(p);
         Row& row = rows[p];
@@ -478,8 +585,11 @@ void MotionPanel::setClip(const ClipTransform* transform, double contentTime, do
         row.spin->setEnabled(clipShown && (p != ClipTransform::ScaleWidth || !(transform && transform->uniformScale)));
         row.stopwatch->setEnabled(clipShown);
         row.key->setEnabled(clipShown);
-        row.previous->setEnabled(animated);
-        row.next->setEnabled(animated);
+        const auto& keys = laneCurves[p].getKeyframes();
+        const bool lower = !keys.empty() && keys.front().time < contentTime - 1e-4;
+        const bool higher = !keys.empty() && keys.back().time > contentTime + 1e-4;
+        row.previous->setEnabled(reversePlayback ? higher : lower);
+        row.next->setEnabled(reversePlayback ? lower : higher);
     }
     uniformScale->setChecked(!transform || transform->uniformScale);
     uniformScale->setEnabled(clipShown);
@@ -488,6 +598,7 @@ void MotionPanel::setClip(const ClipTransform* transform, double contentTime, do
     blendMode->setEnabled(clipShown);
     resetMotion->setEnabled(clipShown);
     resetOpacity->setEnabled(clipShown);
+    if (updateLayout) arrangeRows();
     updating = false;
     updateLanes();
 }
@@ -499,8 +610,6 @@ bool MotionPanel::directManipulationOn() const {
 void MotionPanel::setDirectManipulation(bool on) {
     if (directManipulation) directManipulation->setChecked(on);
 }
-
-// ------------------------------------------------------------ keyframe lanes
 
 bool MotionPanel::isSelected(int property, double time) const {
     return std::any_of(selection.begin(), selection.end(), [&](const std::pair<int, double>& key) {

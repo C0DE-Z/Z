@@ -11,18 +11,7 @@
 
 struct TimelineTrack;
 
-// One clip's contribution to the soundtrack, as heard in preview playback and
-// export alike. The segment covers `duration` timeline seconds from
-// `timelineStart`, starting `clipOffset` seconds into its clip (export
-// ranges cut clips). `envelope` describes the whole clip: its time map
-// (speed, ramps, reverse) and its volume automation (clip volume, gain keys,
-// fades). Track volume is applied on top; the master gain after mixing.
-// Segments may overlap; overlapping segments are summed.
-//
-// An audio transition (crossfade) extends the clips into their handles: the
-// outgoing segment plays past its clip's end and the incoming one starts
-// before its clip (negative clipOffset), each with a crossfade gain over a
-// window in clip-local seconds.
+// Crossfades can start before the clip (negative clipOffset) or end past it.
 struct SegmentCrossfade {
     double start = 0.0;  // clip-local seconds where the fade begins
     double length = 0.0; // 0: none
@@ -66,8 +55,7 @@ struct AudioTimelineSegment {
     bool operator==(const AudioTimelineSegment&) const = default;
 };
 
-// The effect chains of the mix: one per track index (on that track's sum)
-// and the master's (on the sum of all tracks, before the master fader).
+// Track chains process summed clips. The master chain runs before the master fader.
 struct AudioBusConfig {
     std::vector<std::vector<AudioEffect>> trackEffects;
     std::vector<AudioEffect> masterEffects;
@@ -79,17 +67,7 @@ namespace AudioTimeline {
 // The bus configuration of a project's tracks and master.
 AudioBusConfig buses(const std::vector<TimelineTrack>& tracks, const std::vector<AudioEffect>& masterEffects);
 
-// The audible clips of a project, shared by preview playback and export so
-// both hear the same mix:
-//  * projects with dedicated Audio tracks: every clip on an Audio track
-//    (video tracks are silent; their sound lives on the linked audio clip);
-//  * older projects without Audio tracks: clips on visible Video tracks.
-// Muted tracks are skipped. When any such track is soloed, only soloed tracks
-// are heard (a muted soloed track stays silent). Clips with no duration or
-// static zero volume (and no keys) are skipped. Ordered by timelineStart.
-// Audio transitions on audio tracks become crossfades; `mediaDurations`
-// (media id -> seconds, when known) keeps their pre- and post-roll inside
-// the media.
+// Only use audio from visible video tracks if the project has no dedicated audio tracks.
 std::vector<AudioTimelineSegment> build(const std::vector<TimelineTrack>& tracks,
                                         const std::map<std::string, double>& mediaDurations = {});
 

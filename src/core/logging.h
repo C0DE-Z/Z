@@ -29,8 +29,6 @@ inline void setEnabled(bool value) {
 // Platform stderr writer (logging_platform.cpp).
 void writeStderr(const char* data, size_t size);
 
-// Messages also go to <app data>/logs/z.log so release builds, which have no
-// console window, keep diagnostics. The previous run is kept as z.previous.log.
 struct FileSink {
     std::mutex mutex;
     std::FILE* file = nullptr;
@@ -47,8 +45,6 @@ inline QString logFilePath() {
     return fileSink().path;
 }
 
-// Current log is capped; when it reaches kMaxLogBytes it is rotated to
-// z.1.log, z.2.log (oldest dropped), so a long session cannot fill the disk.
 constexpr long long kMaxLogBytes = 16LL * 1024 * 1024;
 constexpr int kRotatedLogs = 2;
 

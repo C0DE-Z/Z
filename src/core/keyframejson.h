@@ -1,8 +1,7 @@
 #ifndef KEYFRAMEJSON_H
 #define KEYFRAMEJSON_H
 
-// Keyframes in project files: time, value, mode, inMode (when set) and the
-// Bezier handles. Kept apart from keyframe.h, which has no Qt dependency.
+// Keep Qt serialization out of the curve model.
 
 #include "core/keyframe.h"
 
@@ -26,9 +25,7 @@ inline QJsonObject write(const Keyframe& key) {
     return object;
 }
 
-// Adds the keyframe stored in `object` to `curve` (ignored when not finite).
-// Without "inMode" (older projects) its incoming side keeps following the
-// previous keyframe's outgoing mode.
+// Preserve legacy interpolation when the incoming mode is absent.
 inline void read(AnimationCurve& curve, const QJsonObject& object) {
     const double time = object.value("time").toDouble();
     const double value = object.value("value").toDouble();

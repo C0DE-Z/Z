@@ -208,10 +208,7 @@ const char* AnimationCurve::commandName(KeyframeInterpolation command) {
     return "";
 }
 
-// Auto Bezier: the slope through the keyframe from its neighbours (central
-// difference), zero at a peak or dip and limited to three times the smaller
-// neighbouring slope, so the curve never overshoots (Fritsch-Carlson). The
-// first and last keyframes take the slope towards their one neighbour.
+// Limit slopes to prevent overshoot and flatten extrema (Fritsch-Carlson).
 double AnimationCurve::autoSlope(size_t index) const {
     const size_t count = keyframes.size();
     if (count < 2 || index >= count) return 0.0;
@@ -290,10 +287,7 @@ double AnimationCurve::evaluate(double time) const {
     if (k1.mode == InterpolationMode::Linear && in == InterpolationMode::Linear) {
         return k1.value + t * (k2.value - k1.value);
     }
-    // Cubic Hermite between the two keyframes with the slope each side asks
-    // for: linear sides keep the straight line's slope, Bezier sides their
-    // handle's (flat: an ease), Auto Bezier the neighbours'. The same as a
-    // Bezier curve with handles one third of the way along.
+    // Hermite interpolation lets each end use its own tangent.
     const double secant = (k2.value - k1.value) / duration;
     const double m1 = outgoingSlope(first, secant) * duration;
     const double m2 = incomingSlope(second, secant) * duration;

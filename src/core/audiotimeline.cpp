@@ -12,9 +12,7 @@ double knownDuration(const ProjectClip& clip, const std::map<std::string, double
     return it != mediaDurations.end() && it->second > 0.0 ? it->second : 0.0;
 }
 
-// Timeline seconds of media the clip could play after its end (tail) or
-// before its start (head), through its time map. Source time 0 always
-// limits; the media's end only when its length is known.
+// Handle length is in timeline seconds. Unknown media length leaves the end unbounded.
 double tailHandle(const ProjectClip& clip, const std::map<std::string, double>& mediaDurations) {
     const ClipTimeMap map = clip.timeMap();
     if (map.hold()) return 0.0;

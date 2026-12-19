@@ -1,5 +1,4 @@
-// Transition tests: the genuine datamosh renderer (packet surgery on a real
-// H.264 bridge stream) and the transition catalogue metadata.
+#include "test_checks.h"
 #include "media/datamoshtransition.h"
 #include "engine/videodecoder.h"
 #include "engine/builtintransitions.h"
@@ -13,12 +12,8 @@
 #include <cstdio>
 
 namespace {
-int failures = 0;
-void check(bool condition, const char* what) {
-    std::printf("%s %s\n", condition ? "ok:  " : "FAIL:", what);
-    if (!condition) ++failures;
-}
-
+using ZTest::check;
+using ZTest::failures;
 bool makeClip(const QString& path, const QString& source, double seconds) {
     QProcess ffmpeg;
     ffmpeg.start("ffmpeg", {"-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",

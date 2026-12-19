@@ -17,15 +17,7 @@ class QTimer;
 class QToolButton;
 class MixerMeter;
 
-// Premiere's Audio Track Mixer: one channel strip per audio track (pan,
-// mute and solo, a volume fader with a numeric dB field, a live peak meter)
-// and a master strip. The strips edit the project's tracks directly (the
-// same values as the timeline's track headers). Every gesture is one undo
-// step: editStarted comes before its first change, editChanged after each
-// change (the receiver refreshes playback, so edits are heard at once) and
-// editFinished at the end: on release for a drag, shortly after the last
-// wheel or key step otherwise. Mute and solo are requested from the
-// receiver, which owns those commands.
+// Group each gesture as one undo step. The receiver handles mute and solo.
 class AudioMixerPanel : public QWidget {
     Q_OBJECT
 public:

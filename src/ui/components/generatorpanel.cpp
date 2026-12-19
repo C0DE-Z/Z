@@ -1,4 +1,5 @@
 #include "ui/components/generatorpanel.h"
+#include "ui/editorcontrols.h"
 
 #include "engine/generators.h"
 
@@ -24,7 +25,7 @@
 namespace {
 
 QDoubleSpinBox* spin(QWidget* parent, const QString& name, double low, double high, double step, int decimals, const QString& suffix) {
-    auto* box = new QDoubleSpinBox(parent);
+    auto* box = new FocusWheel<QDoubleSpinBox>(parent);
     box->setObjectName(name);
     box->setRange(low, high);
     box->setSingleStep(step);
@@ -44,10 +45,10 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     layout->setContentsMargins(0, 0, 0, 6);
     layout->setSpacing(4);
     title = new QLabel(this);
-    title->setStyleSheet("color: #FFB8D2; font-weight: bold;");
+    title->setProperty("zRole", "section");
     layout->addWidget(title);
 
-    // ---- Text (Essential Graphics)
+    // Text (Essential Graphics)
     textGroup = new QGroupBox("Text", this);
     auto* textForm = new QFormLayout(textGroup);
     textForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -56,7 +57,7 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     text->setMaximumHeight(72);
     textForm->addRow(text);
     connect(text, &QPlainTextEdit::textChanged, this, [this] { change("text", text->toPlainText(), "Edit text"); });
-    font = new QFontComboBox(textGroup);
+    font = new FocusWheel<QFontComboBox>(textGroup);
     font->setObjectName("generatorFont");
     // Narrow docks: the font list must not force a horizontal scroll bar.
     font->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -67,7 +68,6 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     size = spin(textGroup, "generatorSize", 4, 1000, 2, 0, " px");
     size->setToolTip("Font size in pixels of a 1080-line frame.");
     connect(size, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) { change("size", v, "Font size"); });
-    // Faux-style toggles, as in Essential Graphics: B, I, U.
     const auto styleButton = [this](const QString& name, const QString& glyph, const QString& tip, void (QFont::*apply)(bool)) {
         auto* button = new QToolButton(this);
         button->setObjectName(name);
@@ -75,7 +75,7 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
         button->setToolTip(tip);
         button->setCheckable(true);
         button->setFixedSize(26, 22);
-        button->setStyleSheet("QToolButton { padding: 0; }");
+        button->setProperty("zRole", "icon");
         QFont glyphFont = button->font();
         (glyphFont.*apply)(true);
         button->setFont(glyphFont);
@@ -97,7 +97,7 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     sizeRow->addLayout(styleRow);
     textForm->addRow("Size", sizeRow);
     color = colorButton("generatorColor", "color", "Text color", "#FFFFFF");
-    align = new QComboBox(textGroup);
+    align = new FocusWheel<QComboBox>(textGroup);
     align->setObjectName("generatorAlign");
     align->addItem("Left", "left");
     align->addItem("Center", "center");
@@ -165,7 +165,7 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     backgroundDetails->addWidget(backgroundOpacity);
     backgroundDetails->addWidget(padding);
     textForm->addRow("Opacity / Padding", backgroundDetails);
-    animation = new QComboBox(textGroup);
+    animation = new FocusWheel<QComboBox>(textGroup);
     animation->setObjectName("generatorAnimation");
     animation->addItem("Still", "none");
     animation->addItem("Roll (credits, bottom to top)", "roll");
@@ -176,17 +176,15 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     textForm->addRow("Motion", animation);
     layout->addWidget(textGroup);
 
-    // ---- Color matte
     matteGroup = new QGroupBox("Color Matte", this);
     auto* matteForm = new QFormLayout(matteGroup);
     matteColor = colorButton("generatorMatteColor", "color", "Matte color", "#000000");
     matteForm->addRow("Color", matteColor);
     layout->addWidget(matteGroup);
 
-    // ---- Counting leader
     countdownGroup = new QGroupBox("Counting Leader", this);
     auto* countdownForm = new QFormLayout(countdownGroup);
-    countdownStart = new QSpinBox(countdownGroup);
+    countdownStart = new FocusWheel<QSpinBox>(countdownGroup);
     countdownStart->setObjectName("generatorCountdownStart");
     countdownStart->setRange(2, 30);
     connect(countdownStart, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) { change("start", v, "Countdown"); });
@@ -201,11 +199,11 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     countdownForm->addRow("Wipe / Back / Digits", countdownColors);
     layout->addWidget(countdownGroup);
 
-    // ---- Shape (Essential Graphics)
+    // Shape (Essential Graphics)
     shapeGroup = new QGroupBox("Shape", this);
     auto* shapeForm = new QFormLayout(shapeGroup);
     shapeForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    shapeKind = new QComboBox(shapeGroup);
+    shapeKind = new FocusWheel<QComboBox>(shapeGroup);
     shapeKind->setObjectName("generatorShapeKind");
     shapeKind->addItem("Rectangle", "rectangle");
     shapeKind->addItem("Rounded Rectangle", "rounded");
@@ -263,7 +261,7 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
 
     note = new QLabel(this);
     note->setWordWrap(true);
-    note->setStyleSheet("color: #918B92;");
+    note->setProperty("zRole", "hint");
     layout->addWidget(note);
     setClip(std::string(), {}, QString());
 }
@@ -273,7 +271,7 @@ QToolButton* GeneratorPanel::colorButton(const QString& name, const QString& key
     button->setObjectName(name);
     button->setToolTip(what);
     button->setFixedSize(34, 22);
-    button->setStyleSheet("QToolButton { padding: 0; }");
+    button->setProperty("zRole", "icon");
     button->setProperty("colorKey", key);
     button->setProperty("colorFallback", fallback);
     connect(button, &QToolButton::clicked, this, [this, button, key, what, fallback] {

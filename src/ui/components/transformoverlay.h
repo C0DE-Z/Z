@@ -6,17 +6,7 @@
 #include <QString>
 #include <QWidget>
 
-// Direct manipulation of a clip's Motion in the Program Monitor (Premiere's
-// bounding box when Motion is selected in Effect Controls): drag inside to
-// move, a corner or edge handle to scale (about the anchor point), the round
-// handle above the box or just outside a corner to rotate (Shift: 15 degree
-// steps), and the anchor point to move it without moving the picture.
-//
-// The overlay covers the preview (its parent), which shows exactly the
-// sequence frame, and uses the compositor's geometry: the picture is fitted
-// into the frame, scaled about its anchor, rotated clockwise and placed with
-// the anchor at Position. Presses away from the box pass through to the
-// preview (mask tools keep working).
+// Pass clicks outside the box through to the mask tools.
 class TransformOverlay : public QWidget {
     Q_OBJECT
 public:

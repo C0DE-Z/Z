@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <iterator>
 #include <numeric>
+#include <map>
 #include <sstream>
 
 #ifdef Z_HAS_OPENCV_DNN
@@ -32,7 +33,6 @@ Detector& Detector::instance() {
 namespace {
 constexpr size_t kMaxTrackTrailPoints = 120;
 constexpr int kMaxMissedTrackUpdates = 12;
-constexpr size_t kMaxYoloResults = 128;
 
 float intersectionOverUnion(const DetectionBox& box, float trackX, float trackY, float trackW, float trackH) {
     const float left = std::max(box.x, trackX);
@@ -77,10 +77,10 @@ std::string describeYoloLoadFailure(const std::string& modelPath, const std::str
                   "end-to-end head: run tools\\export_yolo26x_seg.py (uses end2end=False, opset 12).";
     } else if (fileName.find("yolo11") != std::string::npos) {
         message = "This YOLO11 ONNX export is not supported by this OpenCV DNN importer. "
-                  "Use 'Download Recommended YOLO26x-seg Model' instead.";
+                  "Use Detect → Models instead.";
     } else {
         message = "OpenCV DNN could not import this ONNX model. Use a static YOLOv5-style COCO ONNX model "
-                  "or 'Download Recommended YOLO26x-seg Model'.";
+                  "or Detect → Models.";
     }
     if (!detail.empty()) {
         message += " Details: " + compactErrorDetail(detail);
@@ -89,10 +89,7 @@ std::string describeYoloLoadFailure(const std::string& modelPath, const std::str
 }
 
 int automaticInputSizeForModel(const std::filesystem::path&) {
-    // Most supported YOLO exports use 640px. The recommended P6/x6 checkpoint
-    // is physically trained for 1280px, but OpenCV 4.12's ONNX importer cannot
-    // evaluate that graph at 1280 (its Reshape node fails). It is verified at
-    // 640px, so this is the automatic compatibility input for all models.
+    // OpenCV 4.12 fails to reshape some P6 graphs at 1280.
     return 640;
 }
 
@@ -114,9 +111,7 @@ float distanceToSegmentPixels(
     return std::hypot(px - (ax + projection * dx), py - (ay + projection * dy));
 }
 
-// Squared distance from every cell to the nearest cell where `seed` is set:
-// exact Euclidean distance transform (Felzenszwalb & Huttenlocher), linear in
-// the number of cells. Cells with no seed in the grid stay at kFar.
+// Exact squared Euclidean distance transform (Felzenszwalb and Huttenlocher).
 std::vector<float> squaredDistanceToSeeds(const std::vector<uint8_t>& seed, int columns, int rows) {
     constexpr double kFar = 1e12;
     std::vector<double> grid(seed.size());
@@ -166,11 +161,7 @@ std::vector<float> squaredDistanceToSeeds(const std::vector<uint8_t>& seed, int 
     return squared;
 }
 
-// Silhouette matte for one box: even-odd scanline fill of the outline at pixel
-// centres, grown by `padding` and feathered inwards
-// from that grown edge. Distances come from a distance transform over a local
-// grid around the padded box [bx0, bx1) x [by0, by1), so the cost no longer
-// scales with the number of outline points.
+// Measure feathering inward from the padded silhouette.
 template <typename Store>
 void rasterizeSilhouette(const DetectionBox& box, int width, int height, int bx0, int by0, int bx1, int by1,
                          float feather, float padding, Store&& store) {
@@ -248,6 +239,11 @@ std::string Detector::classSource() const {
     return m_classSource;
 }
 
+std::string Detector::modelTask() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return m_modelTask;
+}
+
 std::string Detector::modelPath() const {
     std::lock_guard<std::mutex> lock(mutex);
     return m_modelPath;
@@ -278,13 +274,13 @@ void Detector::reset(bool keepNextId) {
     prevW = 0;
     prevH = 0;
     prevGray.clear();
-    if (keepNextId) m_tracks.clear();
-    else resetTracksLocked();
+    tracker.reset(keepNextId);
 }
 
 bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
     std::lock_guard<std::mutex> lock(mutex);
     m_modelPath.clear();
+    m_modelTask.clear();
     m_classNames.clear();
     m_classSource.clear();
     m_classCountKnown = false;
@@ -293,7 +289,7 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
     m_yoloInputFixed = false;
     m_requestedYoloInputSize = 0;
     m_failedYoloInputSize = 0;
-    resetTracksLocked();
+    tracker.reset();
 #ifdef Z_HAS_OPENCV_DNN
     m_yoloNet = cv::dnn::Net();
     m_preSelectionLayer.clear();
@@ -335,9 +331,7 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
         }
         m_defaultYoloInputSize = automaticInputSizeForModel(modelFile);
         if (!info.inputs.empty() && info.inputs.front().dimensions.size() == 4) {
-            // A numeric height and width mean the graph was exported for one
-            // input size: its reshapes and anchor grids are constants, so any
-            // other size fails inside OpenCV (reshape_layer: total == maskTotal).
+            // Fixed graph dimensions must match the reshape nodes.
             const auto& dims = info.inputs.front().dimensions;
             const auto numericSide = [](const std::string& dim) {
                 if (dim.empty() || dim.size() > 4 || dim.find_first_not_of("0123456789") != std::string::npos) return 0;
@@ -352,7 +346,7 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
         m_yoloInputSize = m_defaultYoloInputSize;
         m_yoloNet = cv::dnn::readNetFromONNX(modelPath);
         if (m_yoloNet.empty()) {
-            m_status = "OpenCV DNN imported an empty YOLO network. Use 'Download Recommended YOLO26x-seg Model'.";
+            m_status = "OpenCV DNN imported an empty YOLO network. Use Detect → Models.";
             if (error) *error = m_status;
             return false;
         }
@@ -360,9 +354,7 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
         m_classNames = info.classNames;
         m_classSource = info.classSource;
         m_classCountKnown = !m_classNames.empty();
-        // OpenCV DNN can silently mis-gather YOLO26's TopK indices, returning
-        // mixed coordinates, identical scores and class zero for every row.
-        // Only bypass this exact Ultralytics end-to-end segmentation head.
+        // Bypass only this YOLO26 segmentation head: OpenCV can gather the wrong TopK indices.
         if (info.endToEnd && info.task == "segment" && m_classCountKnown) {
             const auto outputs = m_yoloNet.getUnconnectedOutLayersNames();
             if (outputs.size() == 2 && std::find(outputs.begin(), outputs.end(), "output0") != outputs.end() &&
@@ -391,6 +383,7 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
             detectYolo(probe);
             m_yoloReady = false;
         }
+        m_modelTask = info.task;
         m_modelPath = modelPath;
         prepareDirectML();
         m_yoloReady = true;
@@ -403,7 +396,7 @@ bool Detector::setYoloModel(const std::string& modelPath, std::string* error) {
             (m_yoloInputFixed ? " (fixed by the model export)." : " (dynamic; 320-1536 px selectable).") +
             (m_directML ? " DirectML GPU ready." : (m_directMLFailed ? " DirectML unavailable; using OpenCV." : ""));
         m_status += info.tensorSummary();
-        resetTracksLocked();
+        tracker.reset();
         return true;
     } catch (const cv::Exception& e) {
         m_status = describeYoloLoadFailure(modelPath, e.what());
@@ -454,9 +447,7 @@ int Detector::resolveYoloInputSize(int requested, int modelDefault, bool fixedIn
 
 void Detector::setYoloInputSize(int pixels) {
     std::lock_guard<std::mutex> lock(mutex);
-    // The worker re-applies its settings for every request. Only a different
-    // request clears a remembered failure, so a failing size is not retried
-    // (and does not throw) on every frame of a scan.
+    // Remember failed sizes until the request changes to avoid retrying every frame.
     if (pixels != m_requestedYoloInputSize) m_failedYoloInputSize = 0;
     m_requestedYoloInputSize = pixels;
     int resolved = resolveYoloInputSize(pixels, m_defaultYoloInputSize, m_yoloInputFixed);
@@ -514,15 +505,32 @@ bool Detector::includeMotionRegions() const {
     return m_includeMotionRegions;
 }
 
-std::vector<DetectionBox> Detector::detectFrame(const DecodedVideoFrame& frame, bool bottomUp) {
+bool Detector::inferenceSucceeded(const std::string& status) {
+    return status.starts_with("YOLO CPU") || status.starts_with("YOLO OpenCL") || status.starts_with("YOLO DirectML");
+}
+
+std::vector<DetectionBox> Detector::detectFrame(const DecodedVideoFrame& frame, bool bottomUp,
+        bool peopleDetail, const std::function<bool()>& cancelled) {
     std::lock_guard<std::mutex> lock(mutex);
 
     std::vector<DetectionBox> modelDetections;
     bool appendMotionRegions = false;
+    const auto finishTracking = [&](std::vector<DetectionBox>& detections) {
+        tracker.update(detections, frame, m_yoloConfidence, m_trackingAssist);
+        if (m_yoloReady) {
+            const int recovered = int(std::count_if(detections.begin(), detections.end(),
+                [](const DetectionBox& b) { return b.recovered; }));
+            m_status += " · " + std::to_string(detections.size()) + " found";
+            if (recovered) m_status += " (" + std::to_string(recovered) + " recovered)";
+        }
+    };
 
 #ifdef Z_HAS_OPENCV_DNN
     if (m_yoloReady) {
         modelDetections = detectYolo(frame, bottomUp);
+        if (!inferenceSucceeded(m_status)) return {};
+        if (peopleDetail && std::any_of(m_classNames.begin(), m_classNames.end(), SubjectTracker::isPerson) &&
+            !refinePeople(frame, bottomUp, modelDetections, cancelled)) return {};
         if (bottomUp) {
             for (auto& box : modelDetections) {
                 box.y = 1.0f - box.y - box.h;
@@ -531,10 +539,8 @@ std::vector<DetectionBox> Detector::detectFrame(const DecodedVideoFrame& frame, 
         }
         appendMotionRegions = m_includeMotionRegions;
         if (!appendMotionRegions) {
-            // Do not silently substitute contrast blobs for an active YOLO
-            // model. It made inference failures look like unlabelled regions,
-            // hiding the actual class-label problem from the editor.
-            updateTracksLocked(modelDetections);
+            // Never pass motion regions off as results of a failed inference.
+            finishTracking(modelDetections);
             return modelDetections;
         }
     }
@@ -542,7 +548,7 @@ std::vector<DetectionBox> Detector::detectFrame(const DecodedVideoFrame& frame, 
 
     std::vector<DetectionBox> results;
     if (frame.width <= 0 || frame.height <= 0 || frame.rgbData.empty()) {
-        updateTracksLocked(results);
+        tracker.update(results, frame, m_yoloConfidence, m_trackingAssist);
         return results;
     }
 
@@ -550,7 +556,7 @@ std::vector<DetectionBox> Detector::detectFrame(const DecodedVideoFrame& frame, 
     const int h = frame.height;
     const size_t pxCount = static_cast<size_t>(w) * static_cast<size_t>(h);
     if (frame.rgbData.size() < pxCount * 3) {
-        updateTracksLocked(results);
+        tracker.update(results, frame, m_yoloConfidence, m_trackingAssist);
         return results;
     }
 
@@ -601,10 +607,7 @@ std::vector<DetectionBox> Detector::detectFrame(const DecodedVideoFrame& frame, 
 
             const bool motionHit = hasPrev && motion >= static_cast<float>(motionThresh);
             const bool contrastHit = var >= static_cast<float>(contrastThresh * contrastThresh);
-            // A static high-contrast object should remain detectable when a
-            // user adjusts a detection or mask control on the same frame.
-            // The former motion-gated condition made a second manual pass
-            // erase otherwise valid fallback regions.
+            // Rechecking a paused frame must not require motion.
             if (motionHit || contrastHit) {
                 active[static_cast<size_t>(cy * gw + cx)] = 1;
             }
@@ -694,9 +697,7 @@ std::vector<DetectionBox> Detector::detectFrame(const DecodedVideoFrame& frame, 
     });
     if (m_classFilterEnabled) {
         std::erase_if(results, [this](const DetectionBox& box) {
-            // Motion regions are geometric rather than semantic classes, so
-            // a COCO class selection must not hide an explicitly enabled
-            // motion layer.
+            // Class filters do not apply to motion regions.
             return !isGenericRegionLabel(box.label) && !m_allowedClasses.contains(box.label);
         });
     }
@@ -713,106 +714,272 @@ std::vector<DetectionBox> Detector::detectFrame(const DecodedVideoFrame& frame, 
     } else {
         m_status = "Motion regions: " + std::to_string(motionRegionCount);
     }
-    updateTracksLocked(results);
+    finishTracking(results);
     return results;
 }
 
-void Detector::resetTracksLocked() {
-    m_tracks.clear();
-    m_nextTrackId = 1;
+void Detector::setTrackingAssist(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex);
+    m_trackingAssist = enabled;
 }
 
-void Detector::updateTracksLocked(std::vector<DetectionBox>& detections) {
-    std::vector<bool> trackMatched(m_tracks.size(), false);
-
-    for (auto& detection : detections) {
-        const float centerX = detection.x + detection.w * 0.5f;
-        const float centerY = detection.y + detection.h * 0.5f;
-        int bestTrack = -1;
-        float bestScore = -1.0f;
-        const bool detectionIsRegion = isGenericRegionLabel(detection.label);
-
-        for (size_t index = 0; index < m_tracks.size(); ++index) {
-            const auto& track = m_tracks[index];
-            if (trackMatched[index]) continue;
-            const bool trackIsRegion = isGenericRegionLabel(track.label);
-            // A supplementary motion region may overlap a named YOLO box,
-            // but it represents a separate visual layer and must not inherit
-            // the object's label or track ID.
-            if (detectionIsRegion != trackIsRegion) continue;
-            if (!detectionIsRegion && detection.label != track.label) {
-                continue;
-            }
-
-            const float trackCenterX = track.x + track.w * 0.5f;
-            const float trackCenterY = track.y + track.h * 0.5f;
-            const float centerDistance = std::hypot(centerX - trackCenterX, centerY - trackCenterY);
-            const float iou = intersectionOverUnion(detection, track.x, track.y, track.w, track.h);
-            const float allowedDistance = std::max(0.12f, 0.75f * std::max(track.w, track.h));
-            if (iou < 0.08f && centerDistance > allowedDistance) continue;
-
-            const float score = iou + std::max(0.0f, 1.0f - centerDistance / allowedDistance) * 0.2f;
-            if (score > bestScore) {
-                bestScore = score;
-                bestTrack = static_cast<int>(index);
-            }
-        }
-
-        if (bestTrack < 0) {
-            TrackedObject track;
-            track.id = m_nextTrackId++;
-            track.label = detection.label;
-            track.x = detection.x;
-            track.y = detection.y;
-            track.w = detection.w;
-            track.h = detection.h;
-            track.confidence = detection.confidence;
-            track.trail.push_back({centerX, centerY});
-            m_tracks.push_back(std::move(track));
-            bestTrack = static_cast<int>(m_tracks.size() - 1);
-            trackMatched.push_back(true);
-        } else {
-            auto& track = m_tracks[static_cast<size_t>(bestTrack)];
-            trackMatched[static_cast<size_t>(bestTrack)] = true;
-            track.label = detectionIsRegion && !track.label.empty()
-                ? track.label : detection.label;
-            track.x = detection.x;
-            track.y = detection.y;
-            track.w = detection.w;
-            track.h = detection.h;
-            track.confidence = detection.confidence;
-            track.missedUpdates = 0;
-            if (track.trail.empty() || std::hypot(track.trail.back().x - centerX, track.trail.back().y - centerY) > 0.002f) {
-                track.trail.push_back({centerX, centerY});
-                if (track.trail.size() > kMaxTrackTrailPoints) {
-                    track.trail.erase(track.trail.begin(), track.trail.begin() +
-                        static_cast<std::ptrdiff_t>(track.trail.size() - kMaxTrackTrailPoints));
+namespace {
+// Give each detection a zero-cost unmatched column to avoid forcing an ID swap.
+using TrackCandidates = std::vector<std::vector<std::pair<int, float>>>;
+std::vector<int> assignTracks(const TrackCandidates& costs, int columns) {
+    const int rows = int(costs.size());
+    std::vector<int> matches(rows, -1);
+    if (!rows || !columns) return matches;
+    const int width = rows + columns;
+    std::vector<double> u(rows + 1), v(width + 1);
+    std::vector<int> owner(width + 1), previous(width + 1);
+    for (int row = 1; row <= rows; ++row) {
+        if (costs[row - 1].empty()) continue;
+        owner[0] = row;
+        int col = 0;
+        std::vector<double> best(width + 1, 1e9);
+        std::vector<bool> visited(width + 1);
+        do {
+            visited[col] = true;
+            const int i = owner[col];
+            int next = 0;
+            double step = 1e9;
+            const auto relax = [&](int j, double cost) {
+                if (visited[j]) return;
+                const double reduced = cost - u[i] - v[j];
+                if (reduced < best[j]) {
+                    best[j] = reduced;
+                    previous[j] = col;
+                }
+            };
+            for (const auto& [track, cost] : costs[i-1]) relax(track + 1, cost);
+            relax(columns + i, 0.0);
+            for (int j = 1; j <= width; ++j) {
+                if (visited[j]) continue;
+                if (best[j] < step) {
+                    step = best[j];
+                    next = j;
                 }
             }
+            for (int j = 0; j <= width; ++j) {
+                if (visited[j]) {
+                    u[owner[j]] += step;
+                    v[j] -= step;
+                } else best[j] -= step;
+            }
+            col = next;
+        } while (owner[col]);
+        while (col) {
+            owner[col] = owner[previous[col]];
+            col = previous[col];
         }
-
-        const auto& matchedTrack = m_tracks[static_cast<size_t>(bestTrack)];
-        detection.trackId = matchedTrack.id;
-        detection.label = matchedTrack.label.empty() ? detection.label : matchedTrack.label;
-        detection.trail = matchedTrack.trail;
     }
+    for (int j = 1; j <= columns; ++j) {
+        if (owner[j]) matches[owner[j]-1] = j-1;
+    }
+    return matches;
+}
 
-    for (size_t index = 0; index < m_tracks.size(); ++index) {
-        if (!trackMatched[index]) {
-            ++m_tracks[index].missedUpdates;
+float trackingFloor(float confidence) {
+    return std::min(confidence, std::max(0.07f, confidence * 0.4f));
+}
+} // namespace
+
+bool SubjectTracker::isPerson(const std::string& label) {
+    const auto start = label.find_first_not_of(" \r\n\t");
+    if (start == std::string::npos) return false;
+    const auto value = lowerAscii(label.substr(start, label.find_last_not_of(" \r\n\t") - start + 1));
+    return value == "person" || value == "human" || value == "people" || value == "pedestrian";
+}
+
+// Ephemeral upper/lower colour distributions distinguish similar average colours.
+SubjectTracker::Appearance SubjectTracker::sampleAppearance(const DetectionBox& b, const DecodedVideoFrame& frame) {
+    Appearance a;
+    if (frame.width <= 0 || frame.height <= 0 ||
+        frame.rgbData.size() < size_t(frame.width) * frame.height * 3) return a;
+    a.valid = true;
+    for (int row = 0; row < 8; ++row) {
+        const int y = std::clamp(int((b.y + b.h * (0.22f + 0.08f * row)) * frame.height), 0, frame.height - 1);
+        for (int col = 0; col < 5; ++col) {
+            const int x = std::clamp(int((b.x + b.w * (0.30f + 0.10f * col)) * frame.width), 0, frame.width - 1);
+            const auto* p = frame.rgbData.data() + (size_t(y) * frame.width + x) * 3;
+            for (int c = 0; c < 3; ++c) a.mean[(row / 4) * 3 + c] += p[c] / (20.0f * 255);
+            const int hi = std::max({p[0], p[1], p[2]}), lo = std::min({p[0], p[1], p[2]});
+            const float span = float(hi - lo);
+            auto* bins = a.histogram.data() + (row / 4) * 16;
+            if (span < 18 || span < hi * 0.16f) {
+                bins[12 + hi / 64] += 0.025f;
+            } else {
+                const float hue = hi == p[0] ? (p[1] - p[2]) / span :
+                    hi == p[1] ? 2 + (p[2] - p[0]) / span : 4 + (p[0] - p[1]) / span;
+                const float pos = (hue + 6) * 2;
+                const float part = pos - int(pos);
+                bins[int(pos) % 12] += 0.025f * (1 - part);
+                bins[(int(pos) + 1) % 12] += 0.025f * part;
+            }
         }
     }
-    std::erase_if(m_tracks, [](const TrackedObject& track) {
-        return track.missedUpdates > kMaxMissedTrackUpdates;
+    return a;
+}
+
+float SubjectTracker::Appearance::distance(const Appearance& other) const {
+    if (!valid || !other.valid) return 0;
+    float rgb = 0, bins = 0;
+    for (size_t i = 0; i < mean.size(); ++i) rgb += std::abs(mean[i] - other.mean[i]) / mean.size();
+    for (size_t i = 0; i < histogram.size(); ++i) bins += std::abs(histogram[i] - other.histogram[i]) * 0.5f;
+    return std::min(1.0f, rgb + bins * 0.68f);
+}
+
+void SubjectTracker::Appearance::blend(const Appearance& other) {
+    if (!other.valid) return;
+    if (!valid) {
+        *this = other;
+        return;
+    }
+    for (size_t i = 0; i < mean.size(); ++i) mean[i] = std::lerp(mean[i], other.mean[i], 0.2f);
+    for (size_t i = 0; i < histogram.size(); ++i) histogram[i] = std::lerp(histogram[i], other.histogram[i], 0.2f);
+}
+
+void SubjectTracker::reset(bool keepNextId) {
+    tracks.clear();
+    if (!keepNextId) nextId = 1;
+}
+
+void SubjectTracker::update(std::vector<DetectionBox>& boxes, const DecodedVideoFrame& frame,
+                            float confidence, bool assist) {
+    const double now = frame.timestamp;
+    std::erase_if(tracks, [now, assist](const Track& t) {
+        const double lifetime = assist && isPerson(t.last.label) ? 1.5 : 1.25;
+        return now < t.time - 0.001 || now - t.strongTime > lifetime;
+    });
+    std::vector<Appearance> appearances;
+    appearances.reserve(boxes.size());
+    std::vector<int> strong, weak;
+    for (int i = 0; i < int(boxes.size()); ++i) {
+        auto& b = boxes[i];
+        b.trackId = -1;
+        b.recovered = false;
+        appearances.push_back(sampleAppearance(b, frame));
+        if (b.confidence >= confidence || isGenericRegionLabel(b.label)) strong.push_back(i);
+        else if (assist && b.confidence >= trackingFloor(confidence)) weak.push_back(i);
+    }
+    std::vector<int> matched(boxes.size(), -1);
+    std::vector<bool> taken(tracks.size());
+    const auto associate = [&](const std::vector<int>& indices, bool recovery) {
+        if (indices.empty() || tracks.empty()) return;
+        TrackCandidates costs(indices.size());
+        for (size_t row = 0; row < indices.size(); ++row) {
+            const int i = indices[row];
+            const auto& b = boxes[i];
+            const bool region = isGenericRegionLabel(b.label);
+            const bool person = assist && isPerson(b.label);
+            for (size_t j = 0; j < tracks.size(); ++j) {
+                const auto& t = tracks[j];
+                const auto& last = t.last;
+                if (taken[j] || (region ? !isGenericRegionLabel(last.label) : b.label != last.label)) continue;
+                if (recovery && now - t.strongTime > maxGapSeconds) continue;
+                const float dt = float(std::clamp(now - t.time, 0.0, person ? 0.65 : maxGapSeconds));
+                const float x = last.x + t.vx * dt;
+                const float y = last.y + t.vy * dt;
+                const float dx = b.x - x + (b.w - last.w) * 0.5f;
+                const float dy = b.y - y + (b.h - last.h) * 0.5f;
+                const float distance = std::hypot(dx, dy);
+                const float scale = std::max(0.055f, std::hypot(last.w, last.h) * 0.56f);
+                const float iou = intersectionOverUnion(b, x, y, last.w, last.h);
+                const float area = b.w * b.h, oldArea = last.w * last.h;
+                const float ratio = std::min(area, oldArea) / std::max(1e-7f, std::max(area, oldArea));
+                const bool visual = person && appearances[i].valid && t.appearance.valid;
+                if (ratio < (recovery ? 0.45f : 0.18f) ||
+                    (iou < 0.06f && distance > scale * (visual && !recovery ? 1.5f : 1.0f))) continue;
+                if (recovery && iou < 0.25f) continue;
+                const float diff = region ? 0.0f : t.appearance.distance(appearances[i]);
+                if (recovery && t.weakRun + t.misses >= maxGapSamples &&
+                    (!visual || diff > 0.22f || iou < 0.45f || t.weakRun + t.misses >= personBridgeSamples)) continue;
+                if ((recovery || t.misses) && diff > (visual ? 0.65f : 0.75f)) continue;
+                if (distance > scale && iou < 0.06f && (diff > 0.2f || ratio < 0.5f)) continue;
+                const float proximity = std::max(0.0f, 1.0f - distance / scale);
+                const float penalty = person ? float(std::min(0.18, (now - t.time) * 0.20)) : std::min(t.misses, 6) * 0.035f;
+                const float score = (visual
+                    ? 0.38f * iou + 0.25f * proximity + 0.13f * ratio + 0.35f - 0.75f * diff
+                    : 0.50f * iou + 0.36f * proximity + 0.14f * ratio - 0.34f * diff) - penalty;
+                const float cost = (recovery ? 0.33f : 0.16f) - score;
+                if (cost < 0) costs[row].emplace_back(int(j), cost);
+            }
+        }
+        const auto assigned = assignTracks(costs, int(tracks.size()));
+        for (size_t row = 0; row < indices.size(); ++row) {
+            if (assigned[row] < 0) continue;
+            taken[assigned[row]] = true;
+            matched[indices[row]] = assigned[row];
+            boxes[indices[row]].recovered = recovery;
+        }
+    };
+    associate(strong, false);
+    associate(weak, true);
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        if (!taken[i]) ++tracks[i].misses;
+    }
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        auto& b = boxes[i];
+        const float cx = b.x + b.w * 0.5f, cy = b.y + b.h * 0.5f;
+        const bool region = isGenericRegionLabel(b.label);
+        if (matched[i] < 0) {
+            if (!region && b.confidence < confidence) continue;
+            b.trackId = nextId++;
+            matched[i] = int(tracks.size());
+            tracks.emplace_back().appearance = appearances[i];
+        } else {
+            auto& t = tracks[matched[i]];
+            auto& last = t.last;
+            b.trackId = last.trackId;
+            if (region) b.label = last.label;
+            const double dt = now - t.time;
+            if (dt > 0.0001 && dt <= maxGapSeconds) {
+                const float weight = t.moving ? 0.55f : 1.0f;
+                const auto velocity = [&](float old, float delta) {
+                    return std::lerp(old, std::clamp(delta / float(dt), -3.0f, 3.0f), weight);
+                };
+                t.vx = velocity(t.vx, cx - last.x - last.w * 0.5f);
+                t.vy = velocity(t.vy, cy - last.y - last.h * 0.5f);
+                t.moving = true;
+            } else if (dt > maxGapSeconds) {
+                t.moving = false;
+                t.vx = t.vy = 0;
+            }
+            if (!b.recovered) t.appearance.blend(appearances[i]);
+            if (assist && !b.outlineIsSemantic && last.outlineIsSemantic && last.w > 0 && last.h > 0 &&
+                now - t.contourTime <= maxGapSeconds && t.contourAge + t.misses < maxGapSamples) {
+                b.outline = last.outline;
+                for (auto& point : b.outline) {
+                    point.x = std::clamp(b.x + (point.x - last.x) / last.w * b.w, 0.0f, 1.0f);
+                    point.y = std::clamp(b.y + (point.y - last.y) / last.h * b.h, 0.0f, 1.0f);
+                }
+                b.outlineIsSemantic = b.estimatedOutline = true;
+            }
+            b.trail = std::move(last.trail);
+        }
+        if (b.trail.empty() || std::hypot(b.trail.back().x - cx, b.trail.back().y - cy) > 0.002f) {
+            b.trail.push_back({cx, cy});
+            if (b.trail.size() > kMaxTrackTrailPoints) b.trail.erase(b.trail.begin());
+        }
+        auto& t = tracks[matched[i]];
+        if (!b.recovered) t.strongTime = now;
+        if (b.outlineIsSemantic && !b.estimatedOutline) t.contourTime = now;
+        t.weakRun = b.recovered ? t.weakRun + t.misses + 1 : 0;
+        t.contourAge = b.estimatedOutline ? t.contourAge + t.misses + 1 : 0;
+        t.time = now;
+        t.misses = 0;
+        t.last = b;
+    }
+    std::erase_if(boxes, [](const DetectionBox& b) { return b.trackId < 0; });
+    std::erase_if(tracks, [now, assist](const Track& t) {
+        return t.misses > kMaxMissedTrackUpdates && (!assist || !isPerson(t.last.label) || now <= t.time);
     });
 }
 
 #ifdef Z_HAS_OPENCV_DNN
 namespace {
-// The one-to-one head already predicts corners, not center/size boxes. Rank
-// anchor/class pairs, not individual columns. Taking the top K pairs directly
-// is equivalent to first shortlisting K anchors by their best score. Keep the
-// coefficients from the very same anchor; this head does not require NMS.
+// Rank anchor/class pairs without NMS. Keep mask coefficients from the same anchor.
 cv::Mat selectSegmentationRows(const cv::Mat& predictions, int classes, int masks, float threshold) {
     struct Hit { float score; int row; int id; };
     std::vector<Hit> hits;
@@ -839,8 +1006,7 @@ cv::Mat selectSegmentationRows(const cv::Mat& predictions, int classes, int mask
     return rows;
 }
 
-// Decodes one instance mask (coefficients x prototypes) inside its letterbox
-// box and returns the outer contour in normalized frame coordinates.
+// Return the outer contour in normalized frame coordinates.
 std::vector<DetectionBox::TrailPoint> segmentationContour(
     const cv::Mat& protoMatrix, int protoH, int protoW, const float* coefficients,
     const cv::Rect2f& box, int input, int padX, int padY, float scale, int frameW, int frameH) {
@@ -898,7 +1064,53 @@ void Detector::prepareDirectML() {
 #endif
 }
 
-std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, bool bottomUp) {
+bool Detector::refinePeople(const DecodedVideoFrame& frame, bool bottomUp, std::vector<DetectionBox>& results,
+        const std::function<bool()>& cancelled) {
+    const int w = frame.width, h = frame.height;
+    const int edge = (std::max(w, h) * 3 + 4) / 5;
+    const int tw = std::min(w, edge), th = std::min(h, edge);
+    if (tw < 16 || th < 16) return true;
+    const int columns = tw == w ? 1 : 2, rows = th == h ? 1 : 2;
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < columns; ++col) {
+            if (cancelled && cancelled()) return false;
+            const int x = col * (w - tw), y = row * (h - th);
+            auto extra = detectYolo(frame, bottomUp, cv::Rect(x, bottomUp ? h - y - th : y, tw, th));
+            if (!inferenceSucceeded(m_status)) return false;
+            for (auto& box : extra) {
+                // A crop boundary can split a person into two plausible detections.
+                if ((x && box.x * tw <= 2) || (y && box.y * th <= 2) ||
+                    (x + tw < w && (1 - box.x - box.w) * tw <= 2) ||
+                    (y + th < h && (1 - box.y - box.h) * th <= 2)) continue;
+                box.x = (x + box.x * tw) / w;
+                box.y = (y + box.y * th) / h;
+                box.w *= float(tw) / w;
+                box.h *= float(th) / h;
+                for (auto& p : box.outline) {
+                    p.x = (x + p.x * tw) / w;
+                    p.y = (y + p.y * th) / h;
+                }
+                auto duplicate = results.end();
+                float overlap = 0.49f;
+                for (auto it = results.begin(); it != results.end(); ++it) {
+                    if (it->label != box.label) continue;
+                    const float iou = intersectionOverUnion(box, it->x, it->y, it->w, it->h);
+                    if (iou > overlap) {
+                        overlap = iou;
+                        duplicate = it;
+                    }
+                }
+                if (duplicate == results.end()) results.push_back(std::move(box));
+                else if (box.confidence > duplicate->confidence &&
+                         (box.outlineIsSemantic || !duplicate->outlineIsSemantic)) *duplicate = std::move(box);
+            }
+        }
+    }
+    m_status += " · people detail";
+    return true;
+}
+
+std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, bool bottomUp, const cv::Rect& crop) {
     try {
         cv::dnn::Net& net = m_yoloNet;
         bool usedOpenCL = false;
@@ -910,13 +1122,16 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, b
             return {};
         }
 
+        const float threshold = m_trackingAssist && tracker.hasTracks()
+            ? trackingFloor(m_yoloConfidence) : m_yoloConfidence;
         const int input = m_yoloInputSize;
         cv::Mat rgb(frame.height, frame.width, CV_8UC3, const_cast<uint8_t*>(frame.rgbData.data()));
+        if (!crop.empty()) rgb = rgb(crop);
         const float scale = std::min(
-            static_cast<float>(input) / static_cast<float>(frame.width),
-            static_cast<float>(input) / static_cast<float>(frame.height));
-        const int resizedW = std::max(1, static_cast<int>(std::round(frame.width * scale)));
-        const int resizedH = std::max(1, static_cast<int>(std::round(frame.height * scale)));
+            static_cast<float>(input) / static_cast<float>(rgb.cols),
+            static_cast<float>(input) / static_cast<float>(rgb.rows));
+        const int resizedW = std::max(1, static_cast<int>(std::round(rgb.cols * scale)));
+        const int resizedH = std::max(1, static_cast<int>(std::round(rgb.rows * scale)));
         const int padX = (input - resizedW) / 2;
         const int padY = (input - resizedH) / 2;
         cv::Mat letterboxed(input, input, CV_8UC3, cv::Scalar(114, 114, 114));
@@ -972,9 +1187,7 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, b
             } catch (const cv::Exception&) {
                 if (!usedOpenCL) throw;
 
-                // A model that renders no boxes because an OpenCL driver or layer
-                // fails is worse than a slower CPU pass. Remember the fallback so
-                // subsequent live detections do not repeatedly throw on the GPU.
+                // Keep the CPU fallback after OpenCL fails rather than retrying every frame.
                 cv::ocl::setUseOpenCL(false);
                 net.setPreferableTarget(cv::dnn::DNN_TARGET_CPU);
                 net.setInput(blob);
@@ -999,15 +1212,13 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, b
                 m_status = "YOLO inference failed: unexpected segmentation prediction or mask dimensions.";
                 return {};
             }
-            rows = selectSegmentationRows(out.reshape(1, out.size[1]), classes, protos.size[1], m_yoloConfidence);
+            rows = selectSegmentationRows(out.reshape(1, out.size[1]), classes, protos.size[1], threshold);
         } else if (out.dims == 3) {
             const int first = out.size[1];
             const int second = out.size[2];
             if (first < 5 || second < 1) { m_status = "YOLO output has no classes"; return {}; }
 
-            // YOLO11 commonly returns [1, 84, 8400], while some OpenCV and
-            // ONNX variants return [1, 8400, 84]. Normalize both to one
-            // candidate per row before reading classes.
+            // Normalize both output layouts to one candidate per row.
             if (first <= second && first <= 256) {
                 rows = cv::Mat(first, second, CV_32F, out.ptr<float>()).t();
             } else {
@@ -1029,9 +1240,7 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, b
         const bool segmentation = maskChannels > 0 && protos.dims == 4;
         // YOLO26 exports end-to-end by default: x1,y1,x2,y2,score,class,coefs.
         const bool endToEnd = segmentation && attributes == 6 + maskChannels;
-        // Class count: from the model's metadata when present; otherwise from
-        // the output shape (v8+ heads: 4 box values + classes [+ mask coefs];
-        // the classic 85-wide v5 head has an objectness column).
+        // Without metadata, account for mask coefficients and any objectness column.
         int numClasses = static_cast<int>(m_classNames.size());
         bool hasObjectness = false;
         if (!segmentation) {
@@ -1064,7 +1273,7 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, b
         for (int i = 0; i < rows.rows; ++i) {
             const float* d = rows.ptr<float>(i);
             if (endToEnd) {
-                if (d[4] < m_yoloConfidence) continue;
+                if (d[4] < threshold) continue;
                 const float bw = (d[2] - d[0]) / scale;
                 const float bh = (d[3] - d[1]) / scale;
                 if (bw <= 1.0f || bh <= 1.0f) continue;
@@ -1076,14 +1285,14 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, b
                 continue;
             }
             const float objectness = hasObjectness ? d[4] : 1.0f;
-            if (objectness < m_yoloConfidence) continue;
+            if (objectness < threshold) continue;
             int bestClass = -1; float bestScore = 0.0f;
             for (int c = classOffset; c < classEnd; ++c) {
                 const float score = d[c];
                 if (score > bestScore) { bestScore = score; bestClass = c - classOffset; }
             }
             const float score = objectness * bestScore;
-            if (bestClass < 0 || score < m_yoloConfidence) continue;
+            if (bestClass < 0 || score < threshold) continue;
             const float cx = (d[0] - padX) / scale;
             const float cy = (d[1] - padY) / scale;
             const float bw = d[2] / scale;
@@ -1099,10 +1308,22 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, b
             kept.resize(rects.size());
             std::iota(kept.begin(), kept.end(), 0);
         } else {
-            // NMSBoxes is present in older Ubuntu-packaged OpenCV DNN headers;
-            // NMSBoxesBatched is not. Class IDs still accompany every candidate.
-            cv::dnn::NMSBoxes(rects, scores, m_yoloConfidence, m_yoloNmsThreshold, kept);
+            // Suppress overlaps per class: e.g. a bicycle must not suppress its rider.
+            std::map<int, std::vector<int>> groups;
+            for (int i = 0; i < int(classIds.size()); ++i) groups[classIds[i]].push_back(i);
+            for (const auto& [id, indices] : groups) {
+                std::vector<cv::Rect> boxes;
+                std::vector<float> classScores;
+                for (int index : indices) {
+                    boxes.push_back(rects[index]);
+                    classScores.push_back(scores[index]);
+                }
+                std::vector<int> local;
+                cv::dnn::NMSBoxes(boxes, classScores, threshold, m_yoloNmsThreshold, local);
+                for (int index : local) kept.push_back(indices[index]);
+            }
         }
+        std::stable_sort(kept.begin(), kept.end(), [&](int a, int b) { return scores[a] > scores[b]; });
 
         cv::Mat protoMatrix;
         if (segmentation) {
@@ -1110,43 +1331,37 @@ std::vector<DetectionBox> Detector::detectYolo(const DecodedVideoFrame& frame, b
         }
         std::vector<DetectionBox> results;
         for (int i : kept) {
-            const cv::Rect r = rects[i] & cv::Rect(0, 0, frame.width, frame.height);
+            const cv::Rect r = rects[i] & cv::Rect(0, 0, rgb.cols, rgb.rows);
             if (r.empty()) continue;
-            DetectionBox b; b.x = float(r.x) / frame.width; b.y = float(r.y) / frame.height;
-            b.w = float(r.width) / frame.width; b.h = float(r.height) / frame.height; b.confidence = scores[i];
+            DetectionBox b; b.x = float(r.x) / rgb.cols; b.y = float(r.y) / rgb.rows;
+            b.w = float(r.width) / rgb.cols; b.h = float(r.height) / rgb.rows; b.confidence = scores[i];
             b.label = labelFor(classIds[i]);
+            if (!crop.empty() && !SubjectTracker::isPerson(b.label)) continue;
             if (m_classFilterEnabled && !m_allowedClasses.contains(b.label)) continue;
             if (segmentation) {
                 const float* d = rows.ptr<float>(candidateRows[i]);
                 b.outline = segmentationContour(protoMatrix, protos.size[2], protos.size[3],
                     d + (attributes - maskChannels), inputBoxes[i], input, padX, padY, scale,
-                    frame.width, frame.height);
+                    rgb.cols, rgb.rows);
                 b.outlineIsSemantic = !b.outline.empty();
             }
-            results.push_back(b);
+            results.push_back(std::move(b));
         }
-        std::sort(results.begin(), results.end(), [](const DetectionBox& a, const DetectionBox& b) {
-            return a.confidence > b.confidence;
-        });
-        if (results.size() > kMaxYoloResults) results.resize(kMaxYoloResults);
         std::ostringstream status;
         status << "YOLO " << (usedDirectML ? "DirectML" : (usedOpenCL ? "OpenCL" : "CPU"))
              << (m_preferOpenCL && m_directMLFailed ? " (DirectML fallback)" : "")
              << (fellBackToCpu ? " (OpenCL fallback)" : (m_openClFallbackActive ? " (OpenCL unavailable)" : ""))
-               << ": " << results.size() << (results.size() == 1 ? " object" : " objects")
-               << inputSizeNoteLocked();
+               << ": " << input << " px" << inputSizeNoteLocked();
         m_status = status.str();
         return results;
     } catch (const cv::Exception& e) {
         if (!m_yoloInputFixed && m_failedYoloInputSize == 0 && m_yoloInputSize != m_defaultYoloInputSize) {
-            // Dynamic-shape exports can still contain size-specific nodes.
-            // Retry this frame once at the model's automatic size and keep
-            // that size until the user picks another one; the status notes it.
+            // Some dynamic graphs still have fixed-size nodes. Retry once at automatic size.
             std::fprintf(stderr, "[YOLO] inference failed at %d px; retrying at %d px: %s\n",
                 m_yoloInputSize, m_defaultYoloInputSize, compactErrorDetail(e.what()).c_str());
             m_failedYoloInputSize = m_yoloInputSize;
             m_yoloInputSize = m_defaultYoloInputSize;
-            return detectYolo(frame, bottomUp);
+            return detectYolo(frame, bottomUp, crop);
         }
         m_status = "YOLO inference failed at " + std::to_string(m_yoloInputSize) +
             " px; the model remains loaded. " +
@@ -1182,10 +1397,7 @@ std::vector<uint8_t> Detector::buildMaskFromBoxes(
     };
 
     for (const auto& box : boxes) {
-        // Pixel-snapped padded bounds [bx0, bx1) x [by0, by1), deliberately not
-        // clamped: geometry comes from the real box and only its visible part is
-        // rasterized, so a box that leaves the frame (often because of padding)
-        // is cut by the frame edge instead of being squeezed or redrawn along it.
+        // Clip the raster, not the box, to avoid drawing a false border at the frame edge.
         const int bx0 = static_cast<int>(std::floor(box.x * width - padding));
         const int by0 = static_cast<int>(std::floor(box.y * height - padding));
         const int bx1 = static_cast<int>(std::ceil((box.x + box.w) * width + padding));

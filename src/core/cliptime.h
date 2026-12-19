@@ -1,30 +1,8 @@
 #ifndef CLIPTIME_H
 #define CLIPTIME_H
 
-// Clip time remapping: which source (media) time plays at each moment of a
-// clip on the timeline. Header-only so every target that compiles the
-// project model gets it.
-//
-// A clip plays the source range [sourceStart, sourceStart + span]. Its speed v
-// is in source seconds per timeline second and is either constant or a ramp:
-// speed points pinned to *source* times (so they stay on the same footage when
-// the clip is trimmed, split, moved or retimed), interpolated linearly in
-// source time and held constant before the first and after the last point.
-// Speeds are clamped to [kMinSpeed, kMaxSpeed] > 0, so the mapping is strictly
-// increasing and invertible: no jumps, no reversals inside a clip.
-//
-// A frame hold (Premiere's Add Frame Hold) shows the frame at the in-point
-// for the clip's whole duration: its source span is zero, the speed is 0 and
-// the clip can be any length.
-//
-//   timeline offset at which source s plays:  U(s) = integral_{sourceStart}^{s} ds / v(s)
-//   timeline duration of the clip:            D    = U(sourceStart + span)
-//   forward clip:  source(u) = U^-1(u)
-//   reversed clip: source(u) = U^-1(D - u)   (same footage and speeds, played backwards)
-//
-// On each linear ramp segment v(s) = v0 + k (s - s0), the integral is
-// ln(v1 / v0) / k and its inverse s = s0 + v0 (e^{k u} - 1) / k, so mapping in
-// both directions is exact (no numeric integration or iteration).
+// Speed ramps are linear in source time. Integrate reciprocal speed for timeline time.
+// Reverse mirrors the timeline offset. A frame hold spans no source time.
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +22,7 @@ struct ClipSpeed {
     double speed = 1.0;              // constant speed when `points` is empty
     std::vector<SpeedPoint> points;  // ramp, sorted by sourceTime
     bool reverse = false;
-    bool hold = false;               // frame hold: speed, points and reverse unused
+    bool hold = false;               // reverse still selects the frame before the held boundary
 
     bool isRamp() const { return !hold && !points.empty(); }
     bool isIdentity() const { return !hold && points.empty() && std::abs(speed - 1.0) < 1e-12 && !reverse; }
@@ -52,6 +30,15 @@ struct ClipSpeed {
 };
 
 namespace ClipTime {
+
+// The timeline out-point belongs to the next clip. On reversed footage
+// it corresponds to content time zero, not the end of the source span.
+inline bool visibleKey(double content, double span, bool reversed) {
+    constexpr double epsilon = 1e-9;
+    if (span <= epsilon) return std::abs(content) <= epsilon;
+    return reversed ? content > epsilon && content <= span + epsilon
+                    : content >= -epsilon && content < span - epsilon;
+}
 
 inline double clampSpeed(double speed) {
     if (!std::isfinite(speed)) return 1.0;
@@ -61,11 +48,11 @@ inline double clampSpeed(double speed) {
 // Sorted points with clamped speeds; points closer than 1 µs are merged.
 inline ClipSpeed sanitized(const ClipSpeed& input) {
     ClipSpeed out;
+    out.reverse = input.reverse;
     if (input.hold) {
         out.hold = true;
         return out;
     }
-    out.reverse = input.reverse;
     out.speed = clampSpeed(input.speed);
     for (const SpeedPoint& point : input.points) {
         if (!std::isfinite(point.sourceTime)) continue;
@@ -118,8 +105,7 @@ public:
     bool hold() const { return hold_; }
     double constantSpeed() const { return constant_; }
 
-    // Source time playing `local` timeline seconds into the clip. Not clamped:
-    // outside [0, duration] the speed curve is extrapolated (used for trims).
+    // Extrapolate past clip edges for trims.
     double sourceAt(double local) const {
         if (hold_) return start_;
         return reverse_ ? forwardSource(duration_ - local) : forwardSource(local);

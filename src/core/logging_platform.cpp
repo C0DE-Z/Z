@@ -6,9 +6,7 @@
 
 namespace AppLogging {
 
-// A windowed (GUI-subsystem) build has no console, and the C runtime does not
-// always attach stderr to an inherited pipe. Write to the inherited handle
-// directly so smoke tests and terminals that redirect output still get logs.
+// GUI builds may need to reconnect redirected console streams.
 void writeStderr(const char* data, size_t size) {
 #ifdef _WIN32
     HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);

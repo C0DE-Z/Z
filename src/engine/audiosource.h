@@ -11,10 +11,7 @@ struct SwrContext;
 struct AVPacket;
 struct AVFrame;
 
-// Streaming decoder for the first audio stream of a media file, converted to
-// interleaved stereo float at `outputRate` (any input rate, sample format or
-// channel layout; multichannel is downmixed by libswresample). Used by the
-// playback mixer thread; never from the real-time audio callback.
+// Decode on the mixer thread, never in the device callback.
 class AudioSourceReader {
 public:
     AudioSourceReader() = default;
@@ -34,8 +31,7 @@ public:
     // Positions the reader so the next read() starts at `seconds` (source
     // time), sample-accurately: seeks to the preceding packet, then discards.
     bool seek(double seconds);
-    // Writes `frames` stereo frames (2 * frames floats). Past the end of the
-    // stream the remainder is silence. Returns the number of decoded frames.
+    // Zero-fill past EOF. The return count excludes padding.
     int read(float* stereoOut, int frames);
     // Source position (in output-rate frames) of the next frame read() returns.
     int64_t positionFrames() const { return nextFrame; }

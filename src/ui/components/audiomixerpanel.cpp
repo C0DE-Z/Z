@@ -1,4 +1,5 @@
 #include "ui/components/audiomixerpanel.h"
+#include "ui/editorcontrols.h"
 
 #include "core/labels.h"
 #include "core/project.h"
@@ -26,9 +27,6 @@
 #include <algorithm>
 #include <cmath>
 
-// A vertical peak meter of one or two channels, with the timeline's
-// ballistics: instant attack, 20 dB/s release, a 1.5 s peak hold and a clip
-// indicator that stays lit until clicked.
 class MixerMeter : public QWidget {
 public:
     MixerMeter(int channels, QWidget* parent) : QWidget(parent), channels(static_cast<size_t>(std::max(1, channels))) {
@@ -126,10 +124,10 @@ private:
 
 namespace {
 
-// Pan as Premiere shows it: L100 … C … R100 (also accepts -100 … 100).
-class PanSpinBox : public QSpinBox {
+// Pan: L100 … C … R100 (also accepts -100 … 100).
+class PanSpinBox : public FocusWheel<QSpinBox> {
 public:
-    using QSpinBox::QSpinBox;
+    using FocusWheel<QSpinBox>::FocusWheel;
 
 protected:
     QString textFromValue(int value) const override {
@@ -164,7 +162,7 @@ protected:
 const QString kMinusInfinity = QString::fromUtf8("\xE2\x88\x92\xE2\x88\x9E"); // −∞
 
 QDoubleSpinBox* makeDbBox(QWidget* parent, const QString& name) {
-    auto* box = new QDoubleSpinBox(parent);
+    auto* box = new FocusWheel<QDoubleSpinBox>(parent);
     box->setObjectName(name);
     box->setRange(AudioMixerPanel::kMinDbTenths / 10.0, AudioMixerPanel::kMaxDbTenths / 10.0);
     box->setDecimals(1);
@@ -173,13 +171,13 @@ QDoubleSpinBox* makeDbBox(QWidget* parent, const QString& name) {
     box->setButtonSymbols(QAbstractSpinBox::NoButtons);
     box->setAlignment(Qt::AlignCenter);
     box->setKeyboardTracking(false);
-    box->setToolTip("Volume in dB. Type a value, or use the wheel / arrow keys.");
+    box->setToolTip("Volume in dB. Type a value, or focus here and use the wheel or arrow keys.");
     box->setFixedWidth(54);
     return box;
 }
 
 QSlider* makeFader(QWidget* parent, const QString& name) {
-    auto* fader = new QSlider(Qt::Vertical, parent);
+    auto* fader = new FocusWheel<QSlider>(Qt::Vertical, parent);
     fader->setObjectName(name);
     fader->setRange(AudioMixerPanel::kMinDbTenths, AudioMixerPanel::kMaxDbTenths);
     fader->setSingleStep(5);  // 0.5 dB
@@ -207,17 +205,6 @@ int AudioMixerPanel::tenthsFromGain(double gain) {
 
 AudioMixerPanel::AudioMixerPanel(QWidget* parent) : QWidget(parent) {
     setObjectName("audioMixerPanel");
-    setStyleSheet(
-        "QFrame#mixerStrip, QFrame#mixerMasterStrip { background: #1A1A1F; border: 1px solid #26262C; border-radius: 4px; }"
-        "QToolButton#mixerMute, QToolButton#mixerSolo { min-width: 22px; max-width: 22px; min-height: 18px; padding: 0;"
-        " border: 1px solid #3A3A42; border-radius: 3px; background: #24242A; color: #C8C8D0; font-weight: bold; }"
-        "QToolButton#mixerMute:checked { background: #E8B43C; color: #141414; border-color: #E8B43C; }"
-        "QToolButton#mixerSolo:checked { background: #51B858; color: #141414; border-color: #51B858; }"
-        "QToolButton#mixerEffects { border: 1px solid #3A3A42; border-radius: 3px; background: #24242A; color: #C8C8D0; padding: 0 4px; }"
-        "QToolButton#mixerEffects[active=\"true\"] { background: #3B2440; color: #FFB8D2; border-color: #FF4F91; }"
-        "QToolButton#mixerTrackName { border: none; color: #E6E6EC; padding: 0 2px; }"
-        "QToolButton#mixerTrackName:hover { color: #FFB8D2; }");
-
     auto* root = new QHBoxLayout(this);
     root->setContentsMargins(4, 4, 4, 4);
     root->setSpacing(4);
@@ -226,7 +213,7 @@ AudioMixerPanel::AudioMixerPanel(QWidget* parent) : QWidget(parent) {
     scroll->setObjectName("mixerScroll");
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     stripHost = new QWidget(scroll);
     stripLayout = new QHBoxLayout(stripHost);
@@ -234,7 +221,7 @@ AudioMixerPanel::AudioMixerPanel(QWidget* parent) : QWidget(parent) {
     stripLayout->setSpacing(3);
     emptyNote = new QLabel("No audio tracks.\nAdd an audio track to mix it here.", stripHost);
     emptyNote->setAlignment(Qt::AlignCenter);
-    emptyNote->setStyleSheet("color: #8A8A94;");
+    emptyNote->setProperty("zRole", "hint");
     emptyNote->setWordWrap(true);
     stripLayout->addWidget(emptyNote, 1);
     scroll->setWidget(stripHost);
@@ -258,16 +245,16 @@ QWidget* AudioMixerPanel::makeMasterStrip() {
     layout->setSpacing(4);
     auto* bar = new QLabel(strip);
     bar->setFixedHeight(4);
-    bar->setStyleSheet("background: #FF4F91; border-radius: 2px;");
+    bar->setObjectName("mixerAccent");
     layout->addWidget(bar);
     auto* title = new QLabel("Master", strip);
     title->setAlignment(Qt::AlignCenter);
-    title->setStyleSheet("color: #FFB8D2; font-weight: bold;");
+    title->setProperty("zRole", "heading");
     title->setToolTip("The mix of all tracks, after the master volume (what playback and export output).");
     layout->addWidget(title);
     auto* stereo = new QLabel("Stereo", strip);
     stereo->setAlignment(Qt::AlignCenter);
-    stereo->setStyleSheet("color: #8A8A94;");
+    stereo->setProperty("zRole", "hint");
     layout->addWidget(stereo);
 
     auto* faderRow = new QHBoxLayout();
@@ -302,7 +289,7 @@ QWidget* AudioMixerPanel::makeMasterStrip() {
     loudnessLabel->setObjectName("mixerLoudness");
     loudnessLabel->setAlignment(Qt::AlignCenter);
     loudnessLabel->setWordWrap(true);
-    loudnessLabel->setStyleSheet("color: #C8C8D0; font-size: 10px;");
+    loudnessLabel->setProperty("zRole", "meta");
     loudnessLabel->setText(QString::fromUtf8("â")); // —
     layout->addWidget(loudnessLabel);
 
@@ -334,7 +321,7 @@ AudioMixerPanel::Strip AudioMixerPanel::makeStrip(int trackIndex) {
     strip.name->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     layout->addWidget(strip.name);
 
-    strip.pan = new QDial(widget);
+    strip.pan = new FocusWheel<QDial>(widget);
     strip.pan->setObjectName("mixerPan");
     strip.pan->setRange(-100, 100);
     strip.pan->setNotchesVisible(true);
@@ -344,7 +331,7 @@ AudioMixerPanel::Strip AudioMixerPanel::makeStrip(int trackIndex) {
     strip.pan->setPageStep(10);
     strip.pan->setFixedSize(38, 38);
     strip.pan->setToolTip("Pan (balance): L100 to R100. Drag up or right to turn right (Shift: fine), "
-                          "use the wheel, or double-click to centre.");
+                          "use the wheel after focusing, or double-click to centre.");
     strip.pan->installEventFilter(this);
     layout->addWidget(strip.pan, 0, Qt::AlignHCenter);
     strip.panValue = new PanSpinBox(widget);
@@ -459,7 +446,10 @@ void AudioMixerPanel::updateStrip(Strip& strip) {
     const TimelineTrack& track = tracks[static_cast<size_t>(strip.trackIndex)];
     const QColor color = LabelUi::color(track.color, track.type == TimelineTrackType::Audio ? Labels::kDefaultAudio
                                                                                            : Labels::kDefaultVideo);
-    strip.colorBar->setStyleSheet(QString("background: %1; border-radius: 2px;").arg(color.name()));
+    if (strip.colorBar->property("trackColor").value<QColor>() != color) {
+        strip.colorBar->setProperty("trackColor", color);
+        strip.colorBar->setStyleSheet(QString("background: %1; border-radius: 2px;").arg(color.name()));
+    }
     const QString name = QString::fromStdString(track.name);
     strip.name->setText(strip.name->fontMetrics().elidedText(name, Qt::ElideRight, 64));
     strip.name->setToolTip(QString("%1\nClick to select the track.").arg(name));

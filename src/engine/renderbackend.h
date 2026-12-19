@@ -1,8 +1,6 @@
 #pragma once
 
-// Deliberately small seam for the renderer rewrite. New backends (D3D11/Metal/
-// Vulkan) can implement this choice without changing the editor's timeline or
-// effect APIs. For now both modes use the mature OpenGL effect renderer.
+// Both modes use OpenGL.
 enum class RenderBackendKind {
     OpenGLCompatibility,
     OpenGLPipelined,

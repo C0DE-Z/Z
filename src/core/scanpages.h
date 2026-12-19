@@ -8,8 +8,7 @@
 #include <algorithm>
 #include <cmath>
 
-// Pages are immutable Qt implicitly shared values. Only a page intersecting
-// an edit is split; undo and duplicated clips keep their original page values.
+// Split only edited pages so undo and duplicate clips can share the rest.
 namespace ScanPages {
 constexpr int capacity = 64;
 inline double timeOf(const QJsonValue& row) { return row.toArray().at(0).toDouble(); }
@@ -94,7 +93,7 @@ public:
 struct Subject {
     QString label;
     double first = 0, last = 0, sum = 0;
-    int count = 0;
+    int count = 0, estimates = 0;
 };
 inline QMap<int, Subject> subjects(const View& view, double start, double end) {
     QMap<int, Subject> tracks;
@@ -105,11 +104,15 @@ inline QMap<int, Subject> subjects(const View& view, double start, double end) {
             const auto b = value.toArray();
             if (b.at(0).toInt() <= 0) continue;
             auto& s = tracks[b.at(0).toInt()];
-            if (!s.count) {
+            if (!s.count && !s.estimates) {
                 s.first = timeOf(row);
                 s.label = b.at(1).toString();
             }
             s.last = timeOf(row);
+            if (b.size() > 10 && b.at(10).toObject().value("interpolated").toBool()) {
+                ++s.estimates;
+                continue;
+            }
             s.sum += b.at(2).toDouble();
             ++s.count;
         }

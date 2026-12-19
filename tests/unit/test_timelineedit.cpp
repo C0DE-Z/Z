@@ -1,5 +1,4 @@
-// Timeline editing model: linked selection, group moves, delete, copy/paste,
-// duplicate, link/unlink and their persistence.
+#include "test_checks.h"
 #include "core/project.h"
 #include "core/timecode.h"
 #include "core/captions.h"
@@ -10,12 +9,8 @@
 #include <cstdio>
 
 namespace {
-int failures = 0;
-void check(bool condition, const char* what) {
-    std::printf("%s %s\n", condition ? "ok:  " : "FAIL:", what);
-    if (!condition) ++failures;
-}
-
+using ZTest::check;
+using ZTest::failures;
 ProjectClip clip(const std::string& id, double start, double duration, const std::string& link = {}) {
     ProjectClip c;
     c.id = id;
@@ -61,6 +56,183 @@ int trackOf(const std::vector<TimelineTrack>& tracks, const std::string& id) {
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     using namespace TimelineEdit;
+    {
+        auto copiedFrom = sample();
+        copiedFrom[0].clips[0].timelineStart = copiedFrom[2].clips[0].timelineStart = 1.0;
+        copiedFrom[1].clips = {clip("title", 0, 3)};
+        copiedFrom[3].clips = {clip("music", 0, 4)};
+        for (auto& track : copiedFrom) {
+            for (auto& item : track.clips) item.name = item.id;
+        }
+        const auto layers = copyClips(copiedFrom, {"v1", "a1", "title", "music"});
+        auto reordered = copiedFrom;
+        std::swap(reordered[0], reordered[1]);
+        std::swap(reordered[2], reordered[3]);
+        const auto pasted = pasteClips(reordered, layers, 14.0);
+        bool sameRows = reordered.size() == 4 && pasted.size() == 4;
+        for (const auto& row : reordered) {
+            for (const auto& item : row.clips) {
+                if (!pasted.contains(item.id)) continue;
+                const int original = trackOf(copiedFrom, item.name);
+                if (original < 0 || copiedFrom[original].id != row.id) sameRows = false;
+            }
+        }
+        check(sameRows, "paste follows each unlocked track ID after the layers are reordered");
+        for (bool insert : {false, true}) {
+            auto tracks = sample();
+            tracks[0].locked = tracks[2].locked = true;
+            const auto ids = insert ? pasteInsertClips(tracks, layers, 8.0) : pasteClips(tracks, layers, 8.0);
+            std::set<int> rows;
+            for (const auto& id : ids) rows.insert(trackOf(tracks, id));
+            check(ids.size() == 4 && rows.size() == 4 && !rows.contains(-1) && tracks.size() == 6,
+                  insert ? "insert keeps each pasted layer separate around locks" : "paste cannot collapse two layers onto one unlocked lane");
+            const int audioLock = TrackLayout::indexOf(tracks, 3);
+            check(audioLock >= 0 && tracks.front().clips.size() == 2 && tracks[audioLock].clips.size() == 1,
+                  "paste leaves locked tracks alone");
+            if (rows.size() == 4 && tracks.size() == 6) {
+                const auto placed = [&](int row, const char* name) {
+                    for (const auto& item : tracks[row].clips) {
+                        if (ids.contains(item.id) && item.name == name) return true;
+                    }
+                    return false;
+                };
+                check(placed(1, "v1") && placed(2, "title") && placed(4, "a1") && placed(5, "music"),
+                      "a fallback keeps layer order for video and audio");
+            }
+        }
+    }
+    {
+        auto t = track(1, TimelineTrackType::Video);
+        t.clips = {clip("later", 4, 1), clip("left", 0, 2), clip("gap", 5.05, 1),
+                   clip("middle", 2, 2), clip("tail", 6.05, 1)};
+        const auto cuts = transitionCuts(t);
+        check(cuts.size() == 3, "only joined edges can receive a transition, even on unsorted tracks");
+        auto cut = nearestTransitionCut(t, 3.9);
+        check(cut && cut.left->id == "middle" && cut.right->id == "later", "nearest cut uses the original playhead");
+        cut = nearestTransitionCut(t, 4.9, &t.clips[2]);
+        check(cut && cut.right->id == "tail", "clip context menu cannot change a cut on another clip");
+        t.clips = {clip("a", 0, 0.2), clip("b", 0.2, 0.2), clip("c", 0.4, 0.2)};
+        check(transitionCuts(t).size() == 2, "quick cuts stay distinct");
+        t.type = TimelineTrackType::Audio;
+        auto& fade = t.transitions.emplace_back();
+        fade.id = "fade";
+        fade.pluginId = "audio_constant_power";
+        fade.leftClipId = "a";
+        fade.rightClipId = "b";
+        fade.cutTime = 0.2;
+        std::vector<TimelineTrack> tracks{t};
+        const auto pasted = pasteClips(tracks, copyClips(tracks, {"a", "b"}), 3.0);
+        const auto& fades = tracks[0].transitions;
+        check(fades.size() == 2 && fades[1].id != "fade" && fades[1].pluginId == fade.pluginId &&
+              pasted.count(fades[1].leftClipId) && pasted.count(fades[1].rightClipId) && std::abs(fades[1].cutTime - 3.2) < 1e-9,
+              "audio crossfade is remapped when both clips are pasted");
+        t.clips[1].timelineStart += 0.01;
+        check(!nearestTransitionCut(t, 0.3), "crossfades do not jump gaps or overlaps");
+    }
+    {
+        auto& project = Project::instance();
+        auto tracks = sample();
+        auto original = copyClips(tracks, {"v1", "a1"});
+        std::string reason;
+        check(!hasTargets(tracks) && routeClipboard(tracks, original, reason), "no explicit targets preserves clipboard lanes");
+        tracks[1].targeted = true;
+        tracks[1].collapsed = true;
+        tracks[1].opacity = 0.375;
+        tracks[1].blend = BlendMode::Difference;
+        tracks[3].syncLocked = false;
+        check(!routeClipboard(tracks, original, reason) && !reason.empty() && original.clips[0].trackId == 1,
+              "a partial target set refuses a linked paste atomically");
+        tracks[3].targeted = true;
+        tracks[3].locked = true;
+        check(!routeClipboard(tracks, original, reason) && reason.find("locked") != std::string::npos,
+              "locked destination does not redirect to another track");
+        tracks[3].locked = false;
+        check(firstTarget(tracks, TimelineTrackType::Video) == 1 && firstTarget(tracks, TimelineTrackType::Audio) == 3 &&
+              routeClipboard(tracks, original, reason), "target each media type independently");
+        const auto pasted = pasteInsertClips(tracks, original, 8.0);
+        check(pasted.size() == 2 && tracks[1].clips.size() == 1 && tracks[3].clips.size() == 2 &&
+              tracks[1].clips[0].linkId == tracks[3].clips[0].linkId && startOf(tracks, "a2") == 14.0,
+              "destination receives the insert even with Sync Lock off and both streams stay linked");
+        project.getTracks() = tracks;
+        project.fromJson(project.toJson());
+        const auto& loaded = project.getTracks();
+        check(loaded[1].targeted && loaded[1].collapsed && loaded[1].opacity == 0.375 &&
+              loaded[1].blend == BlendMode::Difference && !loaded[0].targeted && loaded[0].opacity == 1.0 &&
+              loaded[3].targeted && !loaded[3].syncLocked, "track view, targeting, compositing and sync round trip separately");
+        project.clear();
+    }
+    {
+        auto& project = Project::instance();
+        auto tracks = sample();
+        std::swap(tracks[1], tracks[2]);
+        tracks[1].name = "Mix";
+        tracks[2].name = "Foreground";
+        tracks[3].id = tracks[2].id;
+        project.getTracks() = tracks;
+        project.fromJson(project.toJson());
+        auto& restored = project.getTracks();
+        check(restored[0].id == 1 && restored[1].name == "Foreground" && restored[2].name == "Mix" &&
+              restored[3].id != restored[1].id, "old interleaved files retain video stacking and audio order, repairing duplicate IDs");
+        const auto copy = copyClips(restored, {"v1", "a1"});
+        const auto newVideo = TrackLayout::add(restored, TimelineTrackType::Video);
+        check(newVideo == 2 && restored[2].name == "Video 3" && restored[3].name == "Mix", "add video before audio");
+        const auto pasted = pasteClips(restored, copy, 8.0);
+        check(pasted.size() == 2 && restored[0].clips.size() == 3 && restored[3].clips.size() == 2 &&
+              restored[4].clips.size() == 1, "clipboard follows the audio track ID across row insertions");
+        project.clear();
+    }
+    {
+        auto tracks = sample();
+        tracks.erase(tracks.begin() + 3);
+        std::vector<MoveTarget> preview;
+        const auto plan = planMove(tracks, {"v1", "a1"}, 1.0, 2, preview);
+        check(plan.ok && plan.newVideoTracks == 1 && plan.newAudioTracks == 1 && preview.size() == 2 &&
+              preview[0].toTrack == 2 && preview[1].toTrack == 4 && tracks.size() == 3,
+              "preview computes final V3/A2 rows without appending or leaving empty audio lanes");
+        const auto moved = moveClips(tracks, {"v1", "a1"}, 1.0, 2);
+        check(moved.ok && tracks.size() == 5 && trackOf(tracks, "v1") == 2 && trackOf(tracks, "a1") == 4 &&
+              startOf(tracks, "v1") == startOf(tracks, "a1") && tracks[3].id == 3,
+              "move to a new pair on an asymmetric stack matches the preview");
+        check(moveClips(tracks, {"v1", "a1"}, 0.0, -2).ok && trackOf(tracks, "v1") == 0 && trackOf(tracks, "a1") == 3,
+              "a shorter linked band stops at its first lane on the way back up");
+        check(!moveClips(tracks, {"v1", "a1"}, 0.0, 10000).ok && tracks.size() == 5, "reject arbitrary track jumps");
+        tracks[3].locked = true;
+        check(!moveClips(tracks, {"v1", "a1"}, 3.0, 3).ok && tracks.size() == 5, "locked partner blocks new tracks");
+    }
+    {
+        auto tracks = sample();
+        tracks[0].clips[1].timelineStart = 4;
+        ProjectTransition transition;
+        transition.id = "join";
+        transition.leftClipId = "v1";
+        transition.rightClipId = "v2";
+        transition.cutTime = 4.0;
+        tracks[0].transitions.push_back(transition);
+        tracks[1].clips.push_back(clip("overlay", 0.5, 2));
+        const auto result = moveClips(tracks, {"v1", "v2", "overlay"}, 1.0, 2);
+        check(result.ok && tracks.size() == 6 && trackOf(tracks, "v1") == 2 && trackOf(tracks, "overlay") == 3 &&
+              tracks[4].type == TimelineTrackType::Audio && tracks[0].transitions.empty() && tracks[2].transitions.size() == 1 &&
+              tracks[2].transitions[0].cutTime == 5.0, "multi-lane movement grows the video band and carries the shared cut");
+        ClipMask mask;
+        mask.id = "region";
+        AppliedEffect fx;
+        fx.instanceId = "color";
+        fx.maskRefs = {{mask.id, true}};
+        tracks[2].clips[0].masks = {mask};
+        tracks[2].clips[0].effects = {fx};
+        tracks[2].clips[0].useClipEffects = true;
+        std::string primary = "v1";
+        const auto copies = duplicateAtDrop(tracks, {"v1", "v2", "a1"}, 2.0, 2, primary);
+        check(copies.size() == 3 && copies.count(primary) && primary != "v1" && trackOf(tracks, primary) == 4 &&
+              trackOf(tracks, "v1") == 2 && tracks[4].transitions.size() == 1 && tracks[4].transitions[0].leftClipId == primary &&
+              tracks[4].transitions[0].id != "join" && expandLinked(tracks, {primary}).size() == 2 &&
+              !expandLinked(tracks, {primary}).count("a1"), "drag-copy remaps IDs, links and transitions independently");
+        const auto* copy = clipById(tracks, primary);
+        check(copy && copy->masks.size() == 1 && copy->masks[0].id != mask.id && copy->effects.size() == 1 &&
+              copy->effects[0].instanceId != fx.instanceId && copy->effects[0].maskRefs.size() == 1 &&
+              copy->effects[0].maskRefs[0].maskId == copy->masks[0].id && copy->effects[0].maskRefs[0].outside,
+              "drag-copy creates independent effects with private mask references");
+    }
     {
         // Duplicate frame markers: footage shown by more than one video clip.
         std::vector<TimelineTrack> tracks;
@@ -256,6 +428,16 @@ int main(int argc, char** argv) {
     }
     {
         auto tracks = sample();
+        tracks[2].locked = true;
+        check(!canUnlink(tracks, {"v1"}) && !canLink(tracks, {"v1", "a2"}),
+              "locked audio prevents changing its link through an unlocked video");
+        unlinkClips(tracks, {"v1"});
+        const auto updated = linkClips(tracks, {"v1", "a2"});
+        check(updated.empty() && clipById(tracks, "v1")->linkId == "L1" && clipById(tracks, "a1")->linkId == "L1" &&
+              clipById(tracks, "a2")->linkId.empty(), "neither link operation mutates a protected group");
+    }
+    {
+        auto tracks = sample();
         check(!canLink(tracks, {"v1", "a1"}), "an existing pair can't be linked again");
         check(canUnlink(tracks, {"v1"}), "linked clip can be unlinked");
         unlinkClips(tracks, {"v1"});
@@ -322,8 +504,7 @@ int main(int argc, char** argv) {
         const auto alone = pasteClips(tracks, copyClips(tracks, {"v1"}), 40.0);
         check(tracks[0].transitions.size() == 2, "a transition is only copied with both of its clips");
     }
-    // ------------------------------------------------------------------
-    // Premiere-style ripple and range edits.
+    // Ripple and range edits.
     const auto near = [](double a, double b) { return std::abs(a - b) < 1e-6; };
     {
         // Ripple Delete closes the gap on the clips' tracks and every
@@ -335,9 +516,7 @@ int main(int argc, char** argv) {
               "later clips on the same and sync-locked tracks move up together");
     }
     {
-        // A sync-locked track with a clip inside the removed time blocks the
-        // ripple (it would be overlapped); turning its Sync Lock off or locking
-        // it leaves it in place instead.
+        // Reject a ripple that would overlap a clip on a sync-locked track.
         auto tracks = sample();
         tracks[3].clips.push_back(clip("music", 0.0, 20.0));
         const auto before = tracks[3].clips.size();
@@ -357,6 +536,45 @@ int main(int argc, char** argv) {
         check(!r.ok, "a clip on a locked track can't be ripple deleted");
     }
     {
+        auto tracks = sample();
+        auto& video = tracks[0].clips[0];
+        auto& sound = tracks[2].clips[0];
+        video.sourceStart = 2.0;
+        sound.sourceStart = 2.25;
+        video.speed.points = {{1.0, 0.5}, {2.0, 1.0}, {5.0, 1.5}};
+        video.speed.reverse = true;
+        video.premultipliedAlpha = true;
+        video.masks.emplace_back().id = "mask";
+        video.effects.emplace_back().instanceId = "fx";
+        sound.gainKeys = {{2.5, -4.0}, {5.0, 0.0}};
+        const auto oldMap = video.timeMap();
+        MediaItem item;
+        item.id = "new";
+        item.filePath = "new.mov";
+        item.duration = 18.0;
+        check(!replaceSource(tracks, {"v1"}, item, 1.0, 10.0).ok && video.mediaId == "media",
+              "refuse missing linked audio without replacing video");
+        item.hasAudio = true;
+        tracks[2].locked = true;
+        check(!replaceSource(tracks, {"v1"}, item, 1.0, 10.0).ok && video.mediaId == "media", "locked replacement partner");
+        tracks[2].locked = false;
+        check(!replaceSource(tracks, {"v1", "v2"}, item, 1.0, 10.0).ok, "multiple unrelated sources refused");
+        check(!replaceSource(tracks, {"v1"}, item, 1.0, 3.5).ok && sound.filePath == "media.mp4", "short marked handles refused");
+        video.detectionScan.insert("source", "old");
+        check(!replaceSource(tracks, {"a1"}, item, 1.0, 10.0).ok, "subject scans cannot silently apply to different footage");
+        video.detectionScan = {};
+        tracks[0].transitions.emplace_back().leftClipId = "v1";
+        check(!replaceSource(tracks, {"a1"}, item, 1.0, 10.0).ok, "transition handles require review");
+        tracks[0].transitions.clear();
+        check(replaceSource(tracks, {"a1"}, item, 1.0, 10.0).ok && video.mediaId == "new" && sound.mediaId == "new" &&
+              video.timelineStart == 0.0 && video.sourceDuration == 4.0 && sound.linkId == video.linkId && sound.linkId == "L1" &&
+              video.premultipliedAlpha && video.effects.front().instanceId == "fx" && video.masks.front().id == "mask" &&
+              video.speed.reverse && sound.sourceStart == 1.25 && sound.gainKeys[0].sourceTime == 1.5 &&
+              std::abs(video.timeMap().sourceAt(1.0) - oldMap.sourceAt(1.0) + 1.0) < 1e-9,
+              "replace preserves relative in-points, retime, source automation, identity, masks and FX");
+        check(!replaceSource(tracks, {"a1"}, item, 1.0, 10.0).ok, "identical replacement is a no-op");
+    }
+    {
         // Gaps.
         auto tracks = sample();
         double g0 = 0.0;
@@ -364,6 +582,12 @@ int main(int argc, char** argv) {
         check(gapAt(tracks, 0, 4.5, g0, g1) && near(g0, 4.0) && near(g1, 5.0), "the gap between two clips is found");
         check(!gapAt(tracks, 0, 2.0, g0, g1) && !gapAt(tracks, 0, 9.0, g0, g1), "no gap on a clip or after the last clip");
         check(gapAt(tracks, 3, 3.0, g0, g1) && near(g0, 0.0) && near(g1, 10.0), "the gap before a track's first clip starts at 0");
+        auto overlap = tracks[0];
+        overlap.clips.push_back(clip("overlap", 3.0, 1.5));
+        overlap.clips.push_back(clip("last", 8.0, 2.0));
+        check(near(adjacentGap(overlap, 0.0, 1), 4.5) && near(adjacentGap(overlap, 4.5, 1), 7.0) &&
+              near(adjacentGap(overlap, 7.0, -1), 4.5) && std::isnan(adjacentGap(overlap, 7.0, 1)) &&
+              near(adjacentGap(tracks[3], 2.0, -1), 0.0), "gap navigation merges overlaps and ignores unbounded trailing space");
         const auto r = rippleDeleteGap(tracks, 0, 4.0, 5.0);
         check(r.ok && near(startOf(tracks, "v2"), 4.0) && near(startOf(tracks, "a2"), 9.0) && near(startOf(tracks, "a1"), 0.0),
               "ripple deleting a gap pulls later clips (and sync-locked tracks) back");
@@ -418,9 +642,6 @@ int main(int argc, char** argv) {
         check(!rippleTrimToTime(w, {"v2"}, 9.0, true).ok, "Q/W need the playhead over the clip");
     }
     {
-        // Add Edit (Ctrl+Shift+K) and the razor: both halves keep their
-        // effects (new instance ids) and a transition at the clip's end
-        // follows the right half.
         auto tracks = sample();
         tracks[0].clips[0].useClipEffects = true;
         AppliedEffect fx;
@@ -536,7 +757,6 @@ int main(int argc, char** argv) {
         check(!pasteAttributes(tracks, sourceCopy, {"v2"}, what).ok, "paste attributes respects locked tracks");
     }
 
-    // ------------------------------------------------------------------
     // Trim tools.
     const auto media10 = [](const ProjectClip&) { return 10.0; };
     {
@@ -642,6 +862,17 @@ int main(int argc, char** argv) {
         check(near(startOf(insert, "v2"), 7.0) && near(startOf(insert, "a2"), 12.0) && insert[2].clips.size() == 2,
               "later clips (and sync-locked tracks) move later by the hold's length");
         check(!addFrameHold(insert, "a1", 0.5).ok, "audio clips can't hold a frame");
+
+        auto overlap = sample();
+        overlap[0].clips.insert(overlap[0].clips.begin(), clip("over", 0.0, 3.0));
+        auto& chosen = overlap[0].clips[1];
+        chosen.generator = "countdown";
+        chosen.sourceStart = 2.0;
+        const auto frozen = addFrameHold(overlap, chosen.id, 1.25);
+        const auto* still = clipById(overlap, frozen.clip);
+        check(frozen.ok && still && still->generator == "countdown" && near(still->generatorTimeAt(2.0).position, 1.25) &&
+              near(still->generatorTimeAt(3.5).duration, 4.0) && overlap[0].clips.size() == 4 &&
+              near(clipById(overlap, "over")->sourceDuration, 3.0), "freeze just the chosen overlapping clip and keep its generator clock");
     }
     {
         // Groups.
@@ -762,6 +993,17 @@ int main(int argc, char** argv) {
               "with keyframes, gain moves every key (the level is the loudest key)");
     }
     {
+        const auto grid = Timecode::FrameGrid::fromRate(29.97);
+        check(grid.numerator == 30000 && grid.denominator == 1001, "NTSC sequence rational");
+        double position = 0.0;
+        for (int frame = 0; frame < 600000; ++frame) position = grid.seconds(grid.nearest(position) + 1);
+        check(position == grid.seconds(600000) && grid.containing(position) == 600000, "frame stepping has no accumulated drift");
+        double readBack = 0.0;
+        check(Timecode::parse(Timecode::format(position, grid.fps()), grid.fps(), 0.0, readBack) &&
+              readBack == position, "NTSC non-drop timecode round trips by frame index");
+        check(Timecode::parse("01:00:00;00", grid.fps(), 0.0, readBack) && grid.nearest(readBack) == 107892 &&
+              !Timecode::parse("00:01:00;00", grid.fps(), 0.0, readBack), "drop frame input and skipped labels");
+        check(!Timecode::parse("12:00:59:99", 24, 0.0, readBack), "invalid frame field is refused");
         // Typed timecodes.
         double t = -1.0;
         check(Timecode::parse("00:00:05:12", 30.0, 0.0, t) && near(t, 5.4), "HH:MM:SS:FF");

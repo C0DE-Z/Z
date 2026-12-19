@@ -1,9 +1,6 @@
-// Premiere-style editing commands of the main window: timeline tools,
-// ripple and range edits (Ripple Delete, Lift, Extract, Q/W trims, Add Edit),
-// clip enable, Paste/Remove Attributes, edit-point navigation, marks and
-// Export Frame. The editing rules themselves live in core/timelineedit.
-
 #include "mainwindow.h"
+#include "ui/editorcontrols.h"
+#include "ui/dialoglayout.h"
 #include "core/appstate.h"
 #include "core/shortcutmanager.h"
 #include "core/timecode.h"
@@ -63,8 +60,7 @@
 
 namespace {
 
-// Runs an edit on a copy of the tracks: the project and the undo history only
-// change when it succeeds, so a rejected edit leaves nothing behind.
+// Edit a copy so failed commands leave the project and undo history unchanged.
 template <typename Edit>
 TimelineEdit::RippleResult tryTrackEdit(Edit&& edit) {
     std::vector<TimelineTrack> work = Project::instance().getTracks();
@@ -76,10 +72,6 @@ TimelineEdit::RippleResult tryTrackEdit(Edit&& edit) {
     return result;
 }
 
-bool underTime(const ProjectClip& clip, double time) {
-    return time > clip.timelineStart + 1e-3 && time < clip.timelineStart + clip.sourceDuration - 1e-3;
-}
-
 QString seconds(double value) {
     return QString::number(value, 'f', 2) + " s";
 }
@@ -88,10 +80,7 @@ QString clipCount(int count) {
     return count == 1 ? QStringLiteral("1 clip") : QString("%1 clips").arg(count);
 }
 
-// Window shortcuts on plain navigation keys (arrows, Home/End, Page Up/Down:
-// frame steps, edit points, nudges) would steal them from lists, trees,
-// sliders, spin boxes and combo boxes. While one of those has the focus it
-// keeps its navigation keys; elsewhere (timeline, preview) they edit.
+// Leave navigation keys to focused editors and lists.
 class NavigationKeyGuard : public QObject {
 public:
     using QObject::QObject;
@@ -186,27 +175,13 @@ void MainWindow::installNavigationKeyGuard() {
 }
 
 double MainWindow::frameDuration() const {
-    const auto& tracks = Project::instance().getTracks();
-    for (auto track = tracks.rbegin(); track != tracks.rend(); ++track) {
-        if (track->type == TimelineTrackType::Audio || track->hidden) continue;
-        for (const auto& clip : track->clips) {
-            if (!clip.enabled || currentPlayhead < clip.timelineStart ||
-                currentPlayhead >= clip.timelineStart + clip.sourceDuration) {
-                continue;
-            }
-            const double fps = VideoEngine::instance().getFps(clip.mediaId.empty() ? clip.id : clip.mediaId);
-            if (fps > 1.0 && fps < 1000.0) return 1.0 / fps;
-        }
-    }
-    return 1.0 / 30.0;
+    return Timecode::FrameGrid::fromRate(sequenceFrameRate()).seconds(1);
 }
 
 void MainWindow::stepFrames(int frames) {
-    const double frame = frameDuration();
-    // Step on the frame grid, so repeated steps never drift between frames.
-    const double index = std::round(currentPlayhead / frame);
+    const auto grid = Timecode::FrameGrid::fromRate(sequenceFrameRate());
     const double end = std::max(0.0, Project::instance().getDuration());
-    onTimelineScrubbed(std::clamp((index + frames) * frame, 0.0, end));
+    onTimelineScrubbed(std::clamp(grid.seconds(grid.nearest(currentPlayhead) + frames), 0.0, end));
 }
 
 void MainWindow::setMarks(double in, double out) {
@@ -226,11 +201,13 @@ bool MainWindow::finishRippleEdit(const TimelineEdit::RippleResult& result, cons
 }
 
 void MainWindow::rippleDeleteSelection() {
+    if (timelinePanel && timelinePanel->closeSelectedGap()) return;
     const std::set<std::string> selection = currentSelection();
     if (selection.empty()) {
         statusBar()->showMessage("Select the clips to ripple delete, or right-click a gap to close it.", 3500);
         return;
     }
+    if (!confirmLargeRemoval(selection.size())) return;
     const auto result = tryTrackEdit([&](std::vector<TimelineTrack>& tracks) {
         return TimelineEdit::rippleDeleteClips(tracks, selection);
     });
@@ -245,10 +222,50 @@ void MainWindow::rippleDeleteSelection() {
     finishRippleEdit(result, QString("Ripple deleted %1 and closed %2.").arg(clipCount(result.clipsRemoved), seconds(result.closed)));
 }
 
+void MainWindow::goToGap(int direction) {
+    if (!timelinePanel) return;
+    const auto& tracks = Project::instance().getTracks();
+    const bool targeted = TimelineEdit::hasTargets(tracks);
+    const int selected = std::max(0, trackControl ? trackControl->getSelectedTrack() : 0);
+    int row = -1;
+    double best = 0.0;
+    double start = 0.0, end = 0.0;
+    for (int t = 0; t < static_cast<int>(tracks.size()); ++t) {
+        if (targeted ? !tracks[t].targeted : t != selected) continue;
+        if (direction == 0) {
+            if (!TimelineEdit::gapAt(tracks, t, currentPlayhead, start, end)) continue;
+            if (row < 0 || t == selected) row = t;
+            continue;
+        }
+        const double time = TimelineEdit::adjacentGap(tracks[t], currentPlayhead, direction);
+        if (!std::isfinite(time)) continue;
+        if (row < 0 || (time == best && t == selected) || (direction > 0 ? time < best : time > best)) {
+            best = time;
+            row = t;
+        }
+    }
+    if (row < 0) {
+        statusBar()->showMessage(targeted ? "No matching gap on the targeted tracks." : "No matching gap on the current track.", 3000);
+        return;
+    }
+    if (direction == 0) {
+        if (TimelineEdit::gapAt(tracks, row, currentPlayhead, start, end)) rippleDeleteGap(row, start, end);
+        return;
+    }
+    if (timelinePanel->selectGapAt(row, best)) {
+        onTimelineScrubbed(best);
+        statusBar()->showMessage("Gap selected. Delete closes it on this track and unlocked Sync Lock tracks.", 3500);
+    }
+}
+
 void MainWindow::rippleDeleteGap(int trackIndex, double gapStart, double gapEnd) {
     const auto result = tryTrackEdit([&](std::vector<TimelineTrack>& tracks) {
         return TimelineEdit::rippleDeleteGap(tracks, trackIndex, gapStart, gapEnd);
     });
+    if (result.ok && currentPlayhead >= gapStart && currentPlayhead < gapEnd) {
+        if (isPlaying) togglePlayback();
+        currentPlayhead = gapStart;
+    }
     finishRippleEdit(result, QString("Closed a %1 gap.").arg(seconds(result.closed)));
 }
 
@@ -265,7 +282,7 @@ void MainWindow::liftOrExtract(bool extract) {
         return extract ? TimelineEdit::extractRange(tracks, in, out) : TimelineEdit::liftRange(tracks, in, out);
     });
     if (result.ok) {
-        // As in Premiere: the range is gone, so are its marks; the playhead
+        // The range is gone, so are its marks; the playhead
         // waits at the edit.
         markIn = -1.0;
         markOut = -1.0;
@@ -285,19 +302,19 @@ void MainWindow::rippleTrimToPlayhead(bool trimStart) {
     std::set<std::string> targets;
     for (const std::string& id : currentSelection()) {
         const ProjectClip* clip = TimelineEdit::clipById(tracks, id);
-        if (clip && underTime(*clip, time)) targets.insert(id);
+        if (clip && clip->canSplitAt(time)) targets.insert(id);
     }
     const int trackIndex = trackControl ? trackControl->getSelectedTrack() : -1;
     if (targets.empty() && trackIndex >= 0 && trackIndex < static_cast<int>(tracks.size())) {
         for (const auto& clip : tracks[static_cast<size_t>(trackIndex)].clips) {
-            if (underTime(clip, time)) targets.insert(clip.id);
+            if (clip.canSplitAt(time)) targets.insert(clip.id);
         }
     }
     if (targets.empty()) {
         for (const auto& track : tracks) {
             if (track.locked) continue;
             for (const auto& clip : track.clips) {
-                if (underTime(clip, time)) targets.insert(clip.id);
+                if (clip.canSplitAt(time)) targets.insert(clip.id);
             }
         }
     }
@@ -309,20 +326,22 @@ void MainWindow::rippleTrimToPlayhead(bool trimStart) {
     const auto result = tryTrackEdit([&](std::vector<TimelineTrack>& work) {
         return TimelineEdit::rippleTrimToTime(work, targets, time, trimStart);
     });
-    if (result.ok && trimStart) currentPlayhead = std::max(0.0, time - result.closed); // to the edit, as Premiere
+    if (result.ok && trimStart) currentPlayhead = std::max(0.0, time - result.closed);
     finishRippleEdit(result, QString("Ripple trimmed %1 %2 the playhead.").arg(seconds(result.closed), trimStart ? "before" : "after"));
 }
 
 void MainWindow::addEditToAllTracks() {
-    const double frame = frameDuration();
-    const double time = std::floor((currentPlayhead + 1e-5) / frame) * frame;
+    const auto grid = Timecode::FrameGrid::fromRate(sequenceFrameRate());
+    const double time = grid.seconds(grid.containing(currentPlayhead));
+    SplitIds rightIds;
     const auto result = tryTrackEdit([&](std::vector<TimelineTrack>& tracks) {
         TimelineEdit::RippleResult r;
-        r.clipsRemoved = TimelineEdit::addEdit(tracks, time);
+        r.clipsRemoved = TimelineEdit::addEdit(tracks, time, {}, &rightIds);
         r.ok = r.clipsRemoved > 0;
         if (!r.ok) r.error = "There is no clip under the playhead on an unlocked track.";
         return r;
     });
+    if (result.ok) selectCutResult(rightIds, selectedClipId.toStdString());
     finishRippleEdit(result, QString("Added an edit to %1 at the playhead.").arg(clipCount(result.clipsRemoved)));
 }
 
@@ -339,25 +358,33 @@ void MainWindow::razorCut(int trackIndex, double time, bool allTracks, bool alon
         rejectIfTrackLocked(trackIndex);
         return;
     }
-    // Cut on a frame boundary of the clip's footage.
-    const double fps = VideoEngine::instance().getFps(clip->mediaId.empty() ? clip->id : clip->mediaId);
-    const double frame = fps > 1.0 && fps < 1000.0 ? 1.0 / fps : 1.0 / 30.0;
-    const double cutTime = clip->timelineStart + std::round((time - clip->timelineStart) / frame) * frame;
-    if (!underTime(*clip, cutTime)) return;
+    const auto grid = Timecode::FrameGrid::fromRate(sequenceFrameRate());
+    const double cutTime = grid.seconds(grid.nearest(time));
+    if (!clip->canSplitAt(cutTime)) return;
 
-    std::set<int> cutTracks;
+    const auto cutId = clip->id;
+    SplitIds rightIds;
+    std::set<std::string> targets;
     if (!allTracks) {
-        const std::set<std::string> group = alone ? std::set<std::string>{clip->id}
-                                                  : TimelineEdit::expandLinked(tracks, {clip->id});
-        for (const std::string& id : group) cutTracks.insert(TimelineEdit::findClip(tracks, id).track);
+        targets = alone ? std::set<std::string>{cutId} : TimelineEdit::expandLinked(tracks, {cutId});
+        if (TimelineEdit::anyOnLockedTrack(tracks, targets)) {
+            statusBar()->showMessage("Unlock linked tracks before splitting.", 2500);
+            return;
+        }
     }
     const auto result = tryTrackEdit([&](std::vector<TimelineTrack>& work) {
         TimelineEdit::RippleResult r;
-        r.clipsRemoved = TimelineEdit::addEdit(work, cutTime, [&](int t) { return allTracks || cutTracks.count(t) > 0; });
+        if (allTracks) {
+            r.clipsRemoved = TimelineEdit::addEdit(work, cutTime, {}, &rightIds);
+        } else {
+            splitClipsAt(work, cutTime, {}, &rightIds, [&](const ProjectClip& c) { return targets.contains(c.id); });
+            r.clipsRemoved = static_cast<int>(rightIds.size());
+        }
         r.ok = r.clipsRemoved > 0;
         if (!r.ok) r.error = "Nothing to cut there.";
         return r;
     });
+    if (result.ok) selectCutResult(rightIds, cutId);
     finishRippleEdit(result, QString("Cut %1 at %2.").arg(clipCount(result.clipsRemoved), seconds(cutTime)));
 }
 
@@ -372,7 +399,7 @@ void MainWindow::toggleSelectionEnabled() {
         statusBar()->showMessage("A selected clip is on a locked track. Unlock the track to edit it.", 3500);
         return;
     }
-    // All enabled: disable them; otherwise enable them all (as Premiere).
+    // All enabled: disable them; otherwise enable them all.
     bool allEnabled = true;
     for (const std::string& id : selection) {
         if (const ProjectClip* clip = TimelineEdit::clipById(tracks, id)) allEnabled = allEnabled && clip->enabled;
@@ -425,7 +452,7 @@ bool MainWindow::chooseAttributes(const QString& title, const ProjectClip* sourc
         auto* note = new QLabel("Effects and masks are added after the clips' own. Keyframes keep their place "
                                 "relative to the clip start. A speed change moves later clips.", &dialog);
         note->setWordWrap(true);
-        note->setStyleSheet("color: #918B92;");
+        note->setProperty("zRole", "hint");
         layout->addWidget(note);
     }
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
@@ -479,7 +506,7 @@ void MainWindow::pasteAttributesToSelection() {
     const auto result = tryTrackEdit([&](std::vector<TimelineTrack>& work) {
         TimelineEdit::RippleResult total;
         for (const auto& [type, ids] : byType) {
-            const auto part = TimelineEdit::pasteAttributes(work, sourceFor(type), ids, what);
+            const auto part = TimelineEdit::pasteAttributes(work, sourceFor(type), ids, what, frameDuration());
             if (!part.ok) return part;
         }
         total.ok = true;
@@ -488,7 +515,6 @@ void MainWindow::pasteAttributesToSelection() {
     finishRippleEdit(result, QString("Pasted attributes to %1.").arg(clipCount(static_cast<int>(selection.size()))));
     if (result.ok) {
         refreshActiveEffectsList();
-        syncEffectStackToRenderer();
     }
 }
 
@@ -501,17 +527,18 @@ void MainWindow::removeAttributesFromSelection() {
     TimelineEdit::ClipAttributes what;
     if (!chooseAttributes("Remove Attributes", nullptr, what)) return;
     const auto result = tryTrackEdit([&](std::vector<TimelineTrack>& tracks) {
-        return TimelineEdit::removeAttributes(tracks, selection, what);
+        return TimelineEdit::removeAttributes(tracks, selection, what, frameDuration());
     });
     finishRippleEdit(result, QString("Removed attributes from %1.").arg(clipCount(static_cast<int>(selection.size()))));
     if (result.ok) {
         refreshActiveEffectsList();
-        syncEffectStackToRenderer();
     }
 }
 
 void MainWindow::goToEditPoint(int direction) {
-    const auto points = TimelineEdit::editPoints(Project::instance().getTracks());
+    const auto& tracks = Project::instance().getTracks();
+    const bool targeted = TimelineEdit::hasTargets(tracks);
+    const auto points = TimelineEdit::editPoints(tracks, [&](int i) { return !targeted || tracks[i].targeted; });
     double target = direction > 0 ? TimelineEdit::nextEditPoint(points, currentPlayhead)
                                   : TimelineEdit::previousEditPoint(points, currentPlayhead);
     if (direction < 0 && std::isnan(target) && currentPlayhead > 1e-3) target = 0.0;
@@ -609,7 +636,7 @@ void MainWindow::extendSelectedEdit() {
         return VideoEngine::instance().getDuration(clip.mediaId.empty() ? clip.id : clip.mediaId);
     };
     const auto result = TimelineEdit::trimClips(trimmed, selection, left ? TimelineEdit::TrimEdge::Left : TimelineEdit::TrimEdge::Right,
-                                                delta, media);
+                                                delta, media, frameDuration());
     if (!result.ok || std::abs(result.appliedDelta) < 1e-9) {
         statusBar()->showMessage(result.error.empty() ? QString("The clip has no more media in that direction.")
                                                       : QString::fromStdString(result.error), 2500);
@@ -624,21 +651,49 @@ void MainWindow::extendSelectedEdit() {
 }
 
 void MainWindow::moveSelectionToTrack(int steps) {
+    if (!steps) return;
+    const auto& tracks = Project::instance().getTracks();
+    const auto primary = timelinePanel->primaryClip();
+    const auto at = TimelineEdit::findClip(tracks, primary.empty() ? selectedClipId.toStdString() : primary);
+    if (!at) return;
+    const int distance = tracks[at.track].type == TimelineTrackType::Video ? -steps : steps;
+    commitSelectionMove(0.0, distance, false);
+}
+
+void MainWindow::commitSelectionMove(double delta, int steps, bool copy) {
     auto& tracks = Project::instance().getTracks();
-    const std::set<std::string> selection = currentSelection();
-    if (selection.empty() || steps == 0) return;
-    std::vector<TimelineTrack> moved = tracks;
-    const auto result = TimelineEdit::moveClips(moved, selection, 0.0, steps);
-    if (!result.ok) {
-        statusBar()->showMessage(result.error.empty() ? QString("The clips can't move to that track.")
-                                                      : QString::fromStdString(result.error), 2500);
+    const auto selection = currentSelection();
+    if (selection.empty()) return;
+    auto primary = timelinePanel->primaryClip();
+    if (!selection.count(primary)) primary = *selection.begin();
+    std::vector<TimelineEdit::MoveTarget> targets;
+    const auto plan = TimelineEdit::planMove(tracks, selection, delta, steps, targets);
+    if (!plan.ok) {
+        statusBar()->showMessage(QString::fromStdString(plan.error), 2500);
         return;
     }
-    AppState::instance().pushUndoState(steps < 0 ? "Move up a track" : "Move down a track");
-    const bool trackCountChanged = moved.size() != tracks.size();
-    tracks = std::move(moved);
-    if (trackCountChanged) refreshTrackList();
-    afterTimelineEdit();
+    if (std::abs(plan.appliedDelta) < 1e-9 && steps == 0) return;
+    const auto before = visibleEditView();
+    const QString action = copy ? "Duplicate" : "Move";
+    AppState::instance().pushUndoState(selection.size() == 1 ? action + " clip" : action + QString(" %1 clips").arg(selection.size()));
+    if (copy) {
+        const auto copies = TimelineEdit::duplicateAtDrop(tracks, selection, plan.appliedDelta, steps, primary);
+        timelinePanel->setSelection(copies, primary);
+    } else {
+        TimelineEdit::moveClips(tracks, selection, plan.appliedDelta, steps);
+    }
+    selectedClipId = QString::fromStdString(primary);
+    const auto at = TimelineEdit::findClip(tracks, primary);
+    const bool addedTracks = plan.newVideoTracks || plan.newAudioTracks;
+    if (at) {
+        if (!addedTracks) trackControl->selectTrack(at.track);
+        timelinePanel->setSelectedTrack(at.track);
+        const auto& clip = tracks[at.track].clips[at.clip];
+        if (mediaPool) mediaPool->selectMedia(QString::fromStdString(clip.mediaId.empty() ? clip.id : clip.mediaId));
+    }
+    afterTimelineEdit(&before, addedTracks ? ClipEdit::TrackLayout : ClipEdit::Move);
+    refreshInspectorForSelectedEffect();
+    if (at && (steps != 0 || copy)) timelinePanel->revealTrack(at.track);
 }
 
 void MainWindow::setTimelineTool(Timeline::Tool tool) {
@@ -656,23 +711,26 @@ void MainWindow::setTimelineTool(Timeline::Tool tool) {
     for (const auto& [action, actionTool] : actions) {
         if (action) action->setChecked(actionTool == tool);
     }
-    QString help;
-    switch (tool) {
-    case Timeline::Tool::Selection: help = "Selection tool."; break;
-    case Timeline::Tool::Razor: help = "Razor tool: click a clip to cut it (Shift: every track, Alt: not its linked clips)."; break;
-    case Timeline::Tool::Ripple: help = "Ripple Edit tool: drag a clip edge; later clips follow, so no gap opens or closes."; break;
-    case Timeline::Tool::Rolling: help = "Rolling Edit tool: drag a cut between two clips to move it."; break;
-    case Timeline::Tool::Slip: help = "Slip tool: drag a clip to show earlier or later footage in the same place."; break;
-    case Timeline::Tool::Slide: help = "Slide tool: drag a clip; the clips beside it get longer and shorter to fit."; break;
-    case Timeline::Tool::RateStretch: help = "Rate Stretch tool: drag a clip edge to change its speed; the footage fills the new length."; break;
-    case Timeline::Tool::TrackSelectForward: help = "Track Select Forward tool: click to select every clip from there on (Shift: one track); drag to move them."; break;
-    case Timeline::Tool::TrackSelectBackward: help = "Track Select Backward tool: click to select every clip before that point (Shift: one track)."; break;
-    case Timeline::Tool::Hand: help = "Hand tool: drag to move the view."; break;
-    case Timeline::Tool::Zoom: help = "Zoom tool: click to zoom in there; Alt-click to zoom out."; break;
+    updateToolHint();
+}
+
+void MainWindow::updateToolHint() {
+    if (!toolHint) return;
+    for (QAction* tool : {selectionToolAct, razorToolAct, rippleToolAct, rollingToolAct, slipToolAct,
+                          slideToolAct, rateStretchToolAct, trackSelectForwardToolAct, trackSelectBackwardToolAct,
+                          handToolAct, zoomToolAct}) {
+        if (!tool || !tool->isChecked()) continue;
+        const QString key = tool->shortcut().toString(QKeySequence::NativeText);
+        const QString name = tool->text() + (key.isEmpty() ? QString() : " (" + key + ")");
+        const QString tip = tool->property("toolHelp").toString().section(": ", 1);
+        QString help = name + "   ·   " + tip;
+        const QString back = ShortcutManager::instance().displayText("tool.selection");
+        if (tool != selectionToolAct && !back.isEmpty()) help += "   ·   " + back + " to select";
+        const QString shortTip = tool == selectionToolAct ? "Drag to move  ·  Edge to trim  ·  Alt-drag to copy" : tip.section(';', 0, 0);
+        toolHint->setText(name + "   ·   " + shortTip);
+        toolHint->setToolTip(help);
+        return;
     }
-    const QString back = ShortcutManager::instance().displayText("tool.selection");
-    if (tool != Timeline::Tool::Selection && !back.isEmpty()) help += QString(" Press %1 for the Selection tool.").arg(back);
-    statusBar()->showMessage(help, tool == Timeline::Tool::Selection ? 1500 : 5000);
 }
 
 const ProjectClip* MainWindow::videoClipAtPlayhead() const {
@@ -727,7 +785,7 @@ void MainWindow::frameHold(bool insertSegment) {
     // Hold the frame that is on screen: snap to the frame grid.
     const double frame = frameDuration();
     const double time = std::max(clip->timelineStart, std::floor((currentPlayhead + 1e-5) / frame) * frame);
-    constexpr double kHoldSeconds = 2.0; // Premiere's default segment
+    constexpr double kHoldSeconds = 2.0;
     const auto result = tryTrackEdit([&](std::vector<TimelineTrack>& tracks) {
         return insertSegment ? TimelineEdit::insertFrameHold(tracks, clipId, time, kHoldSeconds)
                              : TimelineEdit::addFrameHold(tracks, clipId, time);
@@ -885,7 +943,7 @@ void MainWindow::audioGainDialog() {
         auto* radio = new QRadioButton(text, &dialog);
         radio->setObjectName(name);
         radio->setToolTip(tip);
-        auto* spin = new QDoubleSpinBox(&dialog);
+        auto* spin = new FocusWheel<QDoubleSpinBox>(&dialog);
         spin->setObjectName(QString(name) + "Value");
         spin->setRange(low, high);
         spin->setDecimals(1);
@@ -923,25 +981,23 @@ void MainWindow::audioGainDialog() {
     adjustRadio->setChecked(true);
     auto* peakLabel = new QLabel(&dialog);
     peakLabel->setObjectName("gainPeakLabel");
-    peakLabel->setStyleSheet("color: #918B92;");
+    peakLabel->setProperty("zRole", "hint");
     layout->addWidget(peakLabel, 5, 0, 1, 2);
     auto* loudnessLabel = new QLabel(&dialog);
     loudnessLabel->setObjectName("gainLoudnessLabel");
-    loudnessLabel->setStyleSheet("color: #918B92;");
+    loudnessLabel->setProperty("zRole", "hint");
     layout->addWidget(loudnessLabel, 6, 0, 1, 2);
     auto* note = new QLabel("Peaks are sample amplitudes (dBFS); loudness is perceived level (LUFS). "
                             "Gain is limited to +12 dB.", &dialog);
     note->setWordWrap(true);
-    note->setStyleSheet("color: #918B92;");
+    note->setProperty("zRole", "hint");
     layout->addWidget(note, 7, 0, 1, 2);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons, 8, 0, 1, 2);
 
-    // Loudness of each clip as it plays (its gain, keyframes and fades; not
-    // the track or master settings), measured in the background by the
-    // shared mixer while the dialog is open.
+    // Measure clip automation and fades without track or master gain.
     std::vector<std::vector<AudioTimelineSegment>> clipSegments;
     std::vector<std::pair<double, double>> clipRanges;
     for (const std::string& id : targets) {
@@ -1082,7 +1138,6 @@ void MainWindow::audioGainDialog() {
                              silent > 0 ? QString(" %1 silent clip(s) left as they were.").arg(silent) : QString()), 5000);
 }
 
-// ---------------------------------------------------------------------------
 // History panel, J/K/L shuttle, thumbnails
 
 void MainWindow::watchHistoryNames() {
@@ -1117,12 +1172,15 @@ void MainWindow::createHistoryPanel(QDockWidget* tabWith) {
     historyList = new QListWidget(dock);
     historyList->setObjectName("historyList");
     historyList->setToolTip("Every edit since the project was opened (the last 50). Click a step to go back to it; "
-                            "the steps after it stay here, dimmed, until you make a new edit.");
+                            "later steps stay in italics until you make a new edit. Press Enter to go to the selected step.");
     historyList->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(historyList, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+    const auto goToStep = [this](QListWidgetItem* item) {
         if (!item) return;
-        stepHistory(item->data(Qt::UserRole).toInt() - AppState::instance().undoStackSize());
-    });
+        const int delta = item->data(Qt::UserRole).toInt() - AppState::instance().undoStackSize();
+        if (delta) stepHistory(delta);
+    };
+    connect(historyList, &QListWidget::itemClicked, this, goToStep);
+    connect(historyList, &QListWidget::itemActivated, this, goToStep);
     connect(historyList, &QListWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         QMenu menu(historyList);
         QAction* clear = menu.addAction("Clear History");
@@ -1146,7 +1204,20 @@ void MainWindow::createHistoryPanel(QDockWidget* tabWith) {
     refreshHistoryPanel();
 }
 
+void MainWindow::updateHistoryActions() {
+    auto& state = AppState::instance();
+    const auto updateAction = [](QAction* action, const QString& step, const QString& binding) {
+        action->setEnabled(!step.isEmpty());
+        const QString label = step.isEmpty() ? "Nothing to " + action->text().toLower() : action->text() + ": " + step;
+        action->setToolTip(ShortcutManager::instance().withShortcut(label, binding));
+    };
+    const QStringList done = state.undoStepNames();
+    updateAction(undoAct, done.isEmpty() ? QString() : done.last(), "edit.undo");
+    updateAction(redoAct, state.redoStepNames().value(0), "edit.redo");
+}
+
 void MainWindow::refreshHistoryPanel() {
+    updateHistoryActions();
     if (!historyList) return;
     const auto& state = AppState::instance();
     const QStringList done = state.undoStepNames();
@@ -1164,7 +1235,6 @@ void MainWindow::refreshHistoryPanel() {
     for (const QString& name : undone) {
         auto* item = new QListWidgetItem(name, historyList);
         item->setData(Qt::UserRole, index++);
-        item->setForeground(QColor(120, 115, 125));
         QFont font = item->font();
         font.setItalic(true);
         item->setFont(font);
@@ -1178,9 +1248,6 @@ void MainWindow::refreshHistoryPanel() {
         historyList->scrollToItem(current);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Markers panel (Premiere's Window > Markers)
 
 namespace {
 
@@ -1232,9 +1299,10 @@ void MainWindow::createMarkersPanel(QDockWidget* tabWith) {
     filters->setSpacing(4);
     markersSearch = new QLineEdit(panel);
     markersSearch->setObjectName("markersSearch");
+    markersSearch->setAccessibleName("Search marker names and comments");
     markersSearch->setPlaceholderText("Search names and comments");
-    markersSearch->setClearButtonEnabled(true);
-    markersColorFilter = new QComboBox(panel);
+    enableClearButton(markersSearch, "Clear marker search");
+    markersColorFilter = new FocusWheel<QComboBox>(panel);
     markersColorFilter->setObjectName("markersColorFilter");
     markersColorFilter->setToolTip("Show only markers of one color.");
     markersColorFilter->addItem("All colors", QStringLiteral("*"));
@@ -1259,7 +1327,7 @@ void MainWindow::createMarkersPanel(QDockWidget* tabWith) {
     markersList->setToolTip("Sequence markers. Click one to move the playhead there, double-click to edit it, "
                             "Delete removes the selected markers.");
     layout->addWidget(markersList, 1);
-    dock->setWidget(panel);
+    dock->setWidget(DialogLayout::scrollPage(panel, "markersScroll"));
     addDockWidget(Qt::RightDockWidgetArea, dock);
     if (tabWith) {
         tabifyDockWidget(tabWith, dock);
@@ -1390,6 +1458,7 @@ void MainWindow::refreshMarkersPanel() {
         auto* item = new QTreeWidgetItem(markersList);
         item->setIcon(0, LabelUi::swatch(LabelUi::color(marker.color, Labels::kDefaultMarker)));
         item->setText(0, name.isEmpty() ? QStringLiteral("(unnamed)") : name);
+        item->setToolTip(0, name);
         item->setText(1, Timecode::format(marker.time, fps, timecodeFormat));
         if (marker.duration > 0.0) {
             item->setText(2, Timecode::format(marker.time + marker.duration, fps, timecodeFormat));
@@ -1405,12 +1474,15 @@ void MainWindow::refreshMarkersPanel() {
         // Empty state: what to do (or why nothing matches).
         auto* hint = new QTreeWidgetItem(markersList);
         const QString key = ShortcutManager::instance().displayText("marker.add");
-        hint->setText(0, markers.empty() ? QString("No markers yet. Press %1 to add one at the playhead.").arg(key.isEmpty() ? "Add Marker" : key)
-                                         : QString("No markers match the search or color."));
+        const QString emptyHint = key.isEmpty() ? tr("No markers yet. Choose Markers > Add Marker.")
+                                                : tr("No markers yet. Press %1 at the playhead.").arg(key);
+        hint->setText(0, markers.empty() ? emptyHint : tr("No markers match. Clear the filters."));
+        hint->setToolTip(0, hint->text(0));
         hint->setFlags(Qt::NoItemFlags);
         hint->setFirstColumnSpanned(true);
     }
     for (int column = 0; column < 4; ++column) markersList->resizeColumnToContents(column);
+    markersList->setColumnWidth(0, std::min(240, markersList->columnWidth(0)));
 }
 
 void MainWindow::deleteMarkers(const QStringList& markerIds) {
@@ -1451,8 +1523,12 @@ void MainWindow::stepHistory(int steps) {
     updateTransitionStatusLabels();
     refreshTrackList();
     refreshActiveEffectsList();
+    refreshInspectorForSelectedEffect();
     refreshProjectPanel();
-    if (timelinePanel) timelinePanel->update();
+    if (timelinePanel) {
+        timelinePanel->setDuration(std::max(10.0, Project::instance().getDuration() + 5.0));
+        timelinePanel->update();
+    }
     onTimelineScrubbed(currentPlayhead);
     statusBar()->showMessage(done == 1 ? QString("%1: %2").arg(steps < 0 ? "Undo" : "Redo", last)
                                        : QString("%1 %2 steps.").arg(steps < 0 ? "Undid" : "Redid").arg(done), 2500);

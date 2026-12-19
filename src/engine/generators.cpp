@@ -84,7 +84,7 @@ void drawShape(QPainter& painter, QSize size, const QJsonObject& settings) {
     }
     const double strokeWidth = numberSetting(settings, "strokeWidth", 0.0, 0.0, 400.0) * scale;
     if (settings.value("stroke").toBool(false) && strokeWidth > 0.0) {
-        // Centred on the outline, as Premiere draws a shape's stroke.
+        // Centred on the outline.
         QPen pen(colorSetting(settings, "strokeColor", Qt::white), strokeWidth);
         pen.setJoinStyle(Qt::MiterJoin);
         painter.strokePath(path, pen);

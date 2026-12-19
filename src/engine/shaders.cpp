@@ -1,5 +1,4 @@
 #include "shaders.h"
-// Erm we dont talk about this
 const char* vertexShaderSource = R"(#version 330 core
 layout (location = 0) in vec2 position;
 out vec2 TexCoord;
@@ -228,8 +227,7 @@ void main() {
 }
 )";
 
-// Used only for the editor preview. The exported frame is read from
-// renderedTexture before this background is drawn, so it stays transparent.
+// Read exports before drawing the preview background to preserve alpha.
 const char* transparencyGridShaderSource = R"(#version 330 core
 out vec4 FragColor;
 void main() {
@@ -242,8 +240,6 @@ void main() {
 }
 )";
 
-// Composites an effect result over the input using the current detection mask.
-// This makes any effect maskable without requiring every plugin to implement it.
 const char* maskCompositeShaderSource = R"(#version 330 core
 in vec2 TexCoord;
 out vec4 FragColor;
@@ -261,9 +257,7 @@ void main() {
 }
 )";
 
-// Keeps effects inside the source alpha coverage. This is deliberately
-// applied outside plugin shaders so custom effects cannot turn transparent
-// pixels opaque or create RGB artifacts in fully transparent areas.
+// Preserve source alpha even for shaders that ignore transparency.
 const char* alphaGuardShaderSource = R"(#version 330 core
 in vec2 TexCoord;
 out vec4 FragColor;
@@ -290,12 +284,7 @@ void main() {
 }
 )";
 
-// Export: converts the rendered RGBA frame to planar YUV 4:2:0 (I420) on the
-// GPU, flattened onto black and flipped to top-down rows, so the CPU reads back
-// 1.5 bytes per pixel instead of 4 and FFmpeg needs no conversion. Uses BT.601
-// limited-range coefficients and 2x2 chroma averaging, matching what FFmpeg's
-// rgba -> yuv420p conversion produced before. Output is a linear byte buffer
-// laid out in rows of `frameSize.x` bytes (Y plane, then U, then V).
+// Pack top-down I420 as consecutive Y, U and V planes.
 const char* yuvExportShaderSource = R"(#version 330 core
 out vec4 FragColor;
 uniform sampler2D sourceTexture;
@@ -392,13 +381,7 @@ void main() {
 }
 )";
 
-// Composites one layer over the layers below it (Premiere's Motion, Opacity
-// and blend modes). Both inputs are straight (non-premultiplied) RGBA with the
-// image top at t = 1. The layer is fitted into the frame keeping its aspect
-// (fitSize), scaled about its anchor, rotated clockwise and placed with the
-// anchor at `position` (frame pixels, y down). Edges are antialiased over one
-// pixel. Blend modes follow the W3C compositing formulas:
-//   Cs' = (1 - ab) Cs + ab B(Cb, Cs),  co = as Cs' + ab Cb (1 - as).
+// Both inputs use straight alpha with the image top at t = 1.
 const char* layerCompositeShaderSource = R"(#version 330 core
 in vec2 TexCoord;
 out vec4 FragColor;

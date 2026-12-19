@@ -2,6 +2,7 @@
 #define PROJECT_H
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include <map>
@@ -15,9 +16,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 
-// An effect limited by one of the masks of the same clip (or layer), like
-// After Effects' mask reference: the effect shows only inside the mask, or
-// everywhere except inside it when `outside` is set.
+// An effect uses the area inside a clip or layer mask, or its complement when `outside` is set.
 struct EffectMaskRef {
     std::string maskId;
     bool outside = false;
@@ -27,21 +26,20 @@ struct EffectMaskRef {
 struct AppliedEffect {
     std::string instanceId;
     std::string pluginId;
-    // Seconds from the start of the owning clip. Effects added at the
-    // playhead affect the rest of that clip only.
+    // Content seconds on a clip; timeline seconds on a layer.
     double startOffset = 0.0;
     std::vector<ShaderParameter> parameters;
-    // Name shown in Active Effects (renamed like an After Effects effect);
+    // Name displayed in Active Effects;
     // empty: the effect's own name.
     std::string name;
-    // Where the effect applies. Empty: the whole clip (or, for a layer
-    // effect, every clip on the track). Otherwise only these masks of the
-    // same owner limit it: "inside" references combine in mask-list order
-    // with each mask's mode, and "outside" references are removed from that
-    // area (see EffectMasks and MaskGenerator::effectUses).
+    // Combine inside masks in list order, then subtract outside masks. No refs means unrestricted.
     std::vector<EffectMaskRef> maskRefs;
     // A file the effect reads (the .cube of Apply LUT); empty: none.
     std::string resource;
+    bool enabled = true;
+    // A delayed effect trimmed to or past its start is not a whole-clip effect.
+    std::optional<double> startBeforeIn;
+    void rebaseStart(double shift);
 };
 
 enum class MaskShapeType {
@@ -92,11 +90,7 @@ struct ClipMask {
     std::vector<MaskPoint> points;
     std::vector<MaskPathKeyframe> pathKeyframes;
 
-    // A clip mask cuts the clip itself: it keeps only the area inside (cut
-    // out) or, with excludeRegion, removes that area. Any other mask is an
-    // effect mask that effects reference (AppliedEffect::maskRefs); for those,
-    // excludeRegion is the default for effects that start using the mask
-    // ("effects off inside").
+    // For effect masks, excludeRegion sets the default polarity of new references.
     bool maskSourceClip = false;
     bool excludeRegion = false;
 
@@ -119,32 +113,43 @@ struct ClipMask {
     }
 };
 
-void retimeMask(ClipMask& mask, double newStart);
+struct EffectPreset {
+    bool layer = false;
+    double origin = 0.0;
+    std::vector<AppliedEffect> effects;
+    std::vector<ClipMask> masks;
+
+    QJsonObject toJson() const;
+    static QString read(const QJsonObject& object, EffectPreset& preset);
+};
 
 struct ProjectClip {
     std::string id;
     std::string mediaId;
     std::string linkId;
-    // Premiere-style group (Clip > Group): selected, moved and deleted together.
+    // A group is selected, moved and deleted together.
     std::string groupId;
     std::string name;
-    // Label colour ("#RRGGBB", as Premiere's clip labels). Empty: the
+    // Label colour ("#RRGGBB"). Empty: the
     // track's colour.
     std::string label;
-    // Premiere's Clip > Enable: a disabled clip stays on the timeline but is
+    // A disabled clip stays on the timeline but is
     // neither shown nor heard (preview and export); lower tracks show through.
     bool enabled = true;
-    // Synthetic clips (text, color matte, bars, counting leader, adjustment
-    // layer; see engine/generators.h): the generator id and its settings.
-    // Empty for media clips.
+    bool premultipliedAlpha = false;
+    // Media clips have no generator ID.
     std::string generator;
     QJsonObject generatorSettings;
+    // A cut or hold changes the visible range, not the animation's source clock.
+    double generatorOrigin = 0.0;
+    double generatorSpan = 0.0;
+    void pinGeneratorTiming();
+    struct GeneratorTime { double position, duration; };
+    GeneratorTime generatorTimeAt(double timelineTime) const;
     std::string filePath;
-    // Cached H.264 P-frame proxy used by the native Datamosh effect. It is
-    // intentionally separate from filePath so normal/alpha editing remains lossless.
+    // Use the H.264 proxy only for packet datamosh, not normal playback.
     std::string datamoshProxyPath;
-    // In-point in the media. The clip plays source [sourceStart, sourceStart + span]
-    // where span follows from the duration and `speed` (see ClipTimeMap).
+    // Source span depends on speed and timeline duration.
     double sourceStart = 0.0;
     // Length of the clip ON THE TIMELINE (equal to the source span at 1x).
     double sourceDuration = 0.0;
@@ -165,8 +170,7 @@ struct ProjectClip {
     // (pitch kept) instead of varispeed (pitch follows speed).
     ClipSpeed speed;
     bool preservePitch = false;
-    // Audio channels (Premiere's Fill Left with Right / Fill Right with Left /
-    // Swap Channels, or a mono sum) and the clip's own pan (balance, -1..1),
+    // Channel routing and clip pan (stereo balance, -1..1),
     // applied before the track's volume and pan.
     AudioChannelMode audioChannels = AudioChannelMode::Stereo;
     double pan = 0.0;
@@ -181,12 +185,12 @@ struct ProjectClip {
     ClipTimeMap timeMap() const { return ClipTimeMap(sourceStart, sourceDuration, speed); }
     // Source time at timeline time `t` (seconds on the timeline).
     double sourceAtTimeline(double t) const { return timeMap().sourceAt(t - timelineStart); }
-    // "Content time": seconds of footage from the in-point, the clock of masks,
-    // effect start offsets and scan-derived keys. Equals t - timelineStart at 1x.
+    // Masks and effect offsets use footage seconds from the in-point.
     double contentAtTimeline(double t) const { return sourceAtTimeline(t) - sourceStart; }
     // Timeline time at which content time `c` plays.
     double timelineAtContent(double c) const { return timelineStart + timeMap().localAt(sourceStart + c); }
     double sourceSpan() const { return timeMap().sourceSpan(); }
+    bool canSplitAt(double time) const;
     ClipEnvelope envelope() const {
         ClipEnvelope env;
         env.map = timeMap();
@@ -198,10 +202,10 @@ struct ProjectClip {
     }
 };
 
-// Content-time keys (masks, Motion/Opacity) follow a moved in-point: a key at
-// content time c moves to c - newStart (see retimeMask).
-void retimeTransform(ClipTransform& transform, double newStart);
-void retimeClipContent(ProjectClip& clip, double newStart);
+// Move content-time animation with the footage. Trims and slips are reversible;
+// splits retain only the preceding keys needed for interpolation.
+enum class InPointEdit { TrimOrSlip, Split };
+void retimeClipContent(ProjectClip& clip, double shift, InPointEdit edit = InPointEdit::TrimOrSlip);
 
 enum class TimelineTrackType {
     Video,
@@ -220,7 +224,7 @@ struct ProjectTransition {
 };
 
 struct TimelineTrack {
-    int id;
+    int id = 0;
     std::string name;
     // Track colour ("#RRGGBB"): the header strip and the colour of its clips
     // that have no label of their own. Empty: the default for the type.
@@ -230,10 +234,12 @@ struct TimelineTrack {
     // tracks reject clip moves, trims, cuts, deletes and drops.
     bool hidden = false;
     bool locked = false;
-    // Sync Lock (Premiere): ripple edits made on other tracks (Ripple Delete,
-    // Extract, ripple trims) shift this track too, so its media stays in
-    // sync. Off: the track only changes when an edit is made on it.
+    // Follow ripple edits on other tracks.
     bool syncLocked = true;
+    bool targeted = false;
+    bool collapsed = false;
+    double opacity = 1.0;
+    BlendMode blend = BlendMode::Normal;
     // Muted tracks contribute no audio to preview playback or export.
     bool muted = false;
     // When any audio track is soloed, only soloed tracks are heard (mute still wins).
@@ -253,7 +259,18 @@ struct TimelineTrack {
     std::vector<ClipMask> layerMasks;
 };
 
-// A named, coloured marker on the timeline ruler (Premiere's sequence markers).
+namespace TrackLayout {
+int indexOf(const std::vector<TimelineTrack>& tracks, int id);
+int nextId(const std::vector<TimelineTrack>& tracks);
+int videoCount(const std::vector<TimelineTrack>& tracks);
+// Storage is V1..Vn, A1..An. This maps both from and to top-down display rows.
+constexpr int flipVideoBand(int row, int videos) {
+    return row >= 0 && row < videos ? videos - 1 - row : row;
+}
+void group(std::vector<TimelineTrack>& tracks);
+int add(std::vector<TimelineTrack>& tracks, TimelineTrackType type, std::string name = {});
+}
+
 struct TimelineMarker {
     std::string id;
     double time = 0.0; // timeline seconds
@@ -284,23 +301,16 @@ struct ModulationBinding {
     double scale = 1.0;
 };
 
-// Splits the clip `clipId` and every clip sharing its linkId at `cutTime`
-// (timeline seconds). Each component keeps its own source-relative offset.
-// Left halves keep the original ids/linkId; right halves get new ids and one
-// shared new linkId. Returns false if the clip is not found or the cut is not
-// strictly inside it. Linked partners that don't span cutTime are untouched.
-bool splitLinkedClips(std::vector<TimelineTrack>& tracks, const std::string& clipId, double cutTime);
-// Splits every clip that spans `cutTime` on the tracks `include` accepts (all
-// tracks when empty), like Premiere's Add Edit. Linked clips cut at the same
-// time stay linked: left halves keep their group, right halves share a new
-// one. Both halves keep the clip's effects and masks. Returns the right
-// halves' ids.
+// Only split partners spanning the cut. Their right halves share a new link ID.
+using SplitIds = std::map<std::string, std::string>;
+bool splitLinkedClips(std::vector<TimelineTrack>& tracks, const std::string& clipId, double cutTime,
+                      SplitIds* rightIds = nullptr);
+// An empty filter includes all tracks. Returns the IDs of the right halves.
 std::vector<std::string> splitClipsAt(std::vector<TimelineTrack>& tracks, double cutTime,
-                                      const std::function<bool(int trackIndex)>& include = {});
+                                      const std::function<bool(int trackIndex)>& include = {}, SplitIds* rightIds = nullptr,
+                                      const std::function<bool(const ProjectClip&)>& includeClip = {});
 
-// A media file in the project (Premiere's Project panel). Clips refer to it
-// through their mediaId; it stays in the project when no clip uses it, and it
-// keeps the Source Monitor's In and Out points.
+// Source marks belong to the media even when no timeline clips reference it.
 struct MediaItem {
     std::string id;          // the clips' mediaId (and the decoder key)
     std::string name;        // shown in the Project panel
@@ -317,7 +327,7 @@ struct MediaItem {
     std::string label;       // "#RRGGBB"; empty = the default
 };
 
-// Sequence settings (Premiere's frame size and frame rate). 0 = automatic:
+// Sequence size and frame rate. 0 = automatic:
 // the first video clip on the timeline sets them.
 struct SequenceSettings {
     int width = 0;
@@ -337,7 +347,8 @@ public:
     bool load(const std::string& filePath);
     // Atomic (temporary file + rename). On failure the previous file is
     // untouched and `error` (if given) says why.
-    bool save(const std::string& filePath, QString* error = nullptr);
+    // Interactive saves also require a complete backup before replacing an existing project.
+    bool save(const std::string& filePath, QString* error = nullptr, bool keepBackup = false);
     QJsonObject toJson() const;
     void fromJson(const QJsonObject& root);
     void clear();

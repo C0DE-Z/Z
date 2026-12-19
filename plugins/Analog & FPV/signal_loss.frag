@@ -1,7 +1,7 @@
 #version 330 core
 // @name Progressive Signal Loss
 // @desc Progressive analog signal degradation from subtle grain to total static loss
-// @param distance Signal Loss / Distance 0.0 1.0 0.0
+// @param distance Signal Loss / Distance 0.0 1.0 0.36
 // @param instability Signal Instability 0.0 1.0 0.3
 // @param colorFade Color Loss Speed 0.5 3.0 1.5
 // @param active Enable Signal Loss 0.0 1.0 1.0 bool

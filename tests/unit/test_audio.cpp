@@ -1,17 +1,4 @@
-// Audio tests, measured on the rendered signal:
-//  * segment building shared by playback and export (tracks, mute, solo,
-//    track volume, clip automation), save/load;
-//  * streaming decode with resampling and channel conversion, sample-accurate
-//    seeking;
-//  * the mixer: overlaps, gaps, clip gain in dB, fades (linear and equal
-//    power, endpoints), gain keyframes, split/trim invariance, track and
-//    master gain, mute/solo, meters;
-//  * speed: varispeed pitch and duration, ramps (exact time map), reverse,
-//    pitch-preserving time-stretch (pitch, level, anchoring, CPU cost);
-//  * preview and export render identical samples;
-//  * when an output device exists: the real-time path (start gate, de-click,
-//    seek, master gain, meters, clock drift) checked through a capture tap of
-//    exactly what is handed to the device.
+#include "test_checks.h"
 #include "core/audiotimeline.h"
 #include "core/project.h"
 #include "core/timelineedit.h"
@@ -42,17 +29,9 @@
 
 namespace {
 
-int failures = 0;
+using ZTest::check;
+using ZTest::failures;
 constexpr double kPi = 3.14159265358979323846;
-
-void check(bool condition, const char* what) {
-    if (!condition) {
-        std::printf("FAIL: %s\n", what);
-        ++failures;
-    } else {
-        std::printf("ok:   %s\n", what);
-    }
-}
 
 template <typename T>
 void put(std::ofstream& out, T value) {
@@ -311,8 +290,7 @@ void testMixer(const std::string& dir) {
     check(std::abs(seeked[0] - through[static_cast<size_t>(1.3 * rate) * 2]) < 1e-6f, "seeking matches continuous playback");
 }
 
-// Gain, fades and keyframes on a constant (DC) source: every output sample
-// must equal 0.5 x the envelope the timeline draws (ClipEnvelope::gain).
+// A constant source isolates envelope gain.
 void testGainAndFades(const std::string& dir) {
     const int rate = 48000;
     const std::string dc = dir + "/dc.wav";
@@ -485,9 +463,6 @@ void testSoloMuteMasterMeters(const std::string& dir) {
     check(meters.clipped && meters.master[0] > 1.0f, "master clipping is flagged at full scale");
 }
 
-// Track pan (Premiere's balance): the far side is turned down linearly, the
-// near side stays at unity, centre is unchanged. Applied by the shared mixer,
-// so playback and export pan identically; saved with the project.
 void testTrackPan(const std::string& dir) {
     const int rate = 48000;
     const std::string file = dir + "/pan.wav";
@@ -527,8 +502,7 @@ void testTrackPan(const std::string& dir) {
     Project::instance().clear();
 }
 
-// Loudness after ITU-R BS.1770-4 / EBU R128, checked against the reference
-// cases of EBU Tech 3341 (loudness, gating) and Tech 3342 (loudness range).
+// Reference cases: EBU Tech 3341 (gating) and 3342 (loudness range).
 void testLoudness(const std::string& dir) {
     const auto sine = [](Loudness::Meter& meter, double seconds, double dbfs, bool left = true, bool right = true,
                          double frequency = 1000.0) {
@@ -628,10 +602,7 @@ void testLoudness(const std::string& dir) {
     check(result.cancelled && !result.ok && calls == 3, "measuring can be cancelled");
 }
 
-// Audio transitions (crossfades): the outgoing clip plays into its tail
-// handle while it fades out, the incoming one starts early from its head
-// handle; exact gains on constant signals. Without a handle the fade on that
-// side is shortened to end at the media, so nothing stops abruptly.
+// A short media handle must shorten the fade, not truncate it.
 void testCrossfades(const std::string& dir) {
     const int rate = 48000;
     const std::string fileA = dir + "/xfade_a.wav";
@@ -675,9 +646,7 @@ void testCrossfades(const std::string& dir) {
               near(level(tracks, 1.25, durations), 0.2),
           "Exponential Fade: 60 dB curves, full level at both ends of the window");
 
-    // The incoming clip starts at its media start: no head handle. It fades
-    // in after the cut over the window's second half; the outgoing clip
-    // still crossfades through its tail.
+    // No incoming head handle: the fade must start at the cut.
     tracks = {makeTrack(0.0, "audio_constant_gain")};
     check(near(level(tracks, 0.875, durations), 0.4 * 0.75) && near(level(tracks, 1.125, durations), 0.4 * 0.25 + 0.2 * 0.5),
           "no head handle: the incoming fade is shortened to start at its media");
@@ -706,9 +675,6 @@ void testCrossfades(const std::string& dir) {
     Project::instance().clear();
 }
 
-// Track and master audio effects: frequency responses of the filters, the
-// compressor's static curve, the limiter's ceiling, delay echoes and tails,
-// bypass, block-size independence and save/load.
 void testAudioEffects(const std::string& dir) {
     const int rate = 48000;
     const auto toneFile = [&](const std::string& name, double frequency, double amplitude, double seconds) {
@@ -732,7 +698,7 @@ void testAudioEffects(const std::string& dir) {
         const auto wet = renderWith(file, 2.0, fx);
         return 20.0 * std::log10(rms(wet, rate, 0.5, 1.5) / rms(dry, rate, 0.5, 1.5));
     };
-    const auto effect = [](const std::string& type, std::map<std::string, double> params) {
+    const auto effect = [](const std::string& type, const std::map<std::string, double>& params) {
         AudioEffect e = AudioEffects::make(type);
         for (const auto& [key, value] : params) e.params[key] = value;
         return e;
@@ -956,10 +922,6 @@ void testReverb(const std::string& dir) {
     check(dry == reference, "mix 0 is exactly the dry signal");
 }
 
-// DeNoise on a voice-like signal (27 harmonics of 140 Hz in bursts) with
-// steady white noise at -40 dBFS: noise in the pauses goes down by about
-// the set amount, the voice stays; the result lines up with the dry signal,
-// is transparent at 0 dB, block-size independent, consistent after a seek.
 void testDeNoise(const std::string& dir) {
     const int rate = 48000;
     const double seconds = 8.0;
@@ -1148,9 +1110,6 @@ void testDeNoise(const std::string& dir) {
     Project::instance().clear();
 }
 
-// Latency compensation: effects that delay their output (limiter look-ahead,
-// DeNoise window) on a track or the master keep every track in sync, also
-// after a jump, and lose nothing at the end of a clip.
 void testLatencyCompensation(const std::string& dir) {
     const int rate = 48000;
     const int frames = rate * 3 / 10;
@@ -1469,9 +1428,6 @@ void testPreviewEqualsExport(const std::string& dir) {
     const double worst = maxAbsDiff(preview, exported);
     std::printf("info: preview vs export (fades, keys, ramp, time-stretch, reverse, 3 tracks): max difference %.3e\n", worst);
     check(exported.size() == preview.size() && worst == 0.0, "export renders bit-identical samples to preview");
-    // A seek mid-timeline renders the same samples as playing through. The
-    // time-stretched clip restarts its grain chain at a seek: same pitch and
-    // level, but not the same sample values, so it is compared separately.
     const auto seekDifference = [&](const std::vector<AudioTimelineSegment>& set) {
         const auto through = render(set, 0.0, seconds, 0.8f);
         const auto seeked = render(set, 2.5, 1.0, 0.8f);
@@ -1497,8 +1453,7 @@ void testPreviewEqualsExport(const std::string& dir) {
     }
 }
 
-// Waveform peaks: decoded in the background at the file's own rate; every
-// level of the pyramid must give the exact extremes of the source samples.
+// Each pyramid level must preserve the source extrema.
 void testWaveforms(const std::string& dir) {
     const int rate = 44100;
     const int frames = rate * 5;
@@ -1670,9 +1625,7 @@ void testDevice(const std::string& dir, double seconds) {
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     const std::vector<float> captured = engine.takeOutputCapture();
 
-    // What the device received equals the offline (export) render. The tone
-    // starts at a zero crossing, so align on the best of a few offsets around
-    // the first non-zero captured sample.
+    // The tone starts at a zero crossing, so align near the first nonzero sample.
     {
         size_t nonZero = 0;
         while (nonZero < captured.size() / 2 && captured[nonZero * 2] == 0.0f && captured[nonZero * 2 + 1] == 0.0f) ++nonZero;

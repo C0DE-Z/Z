@@ -1,14 +1,7 @@
 #ifndef AUDIOTRANSITIONS_H
 #define AUDIOTRANSITIONS_H
 
-// Premiere's audio transitions (Crossfade): placed at a cut between two
-// clips on an audio track, stored as ProjectTransition with one of these ids.
-// The outgoing clip keeps playing into its tail handle while it fades out and
-// the incoming clip starts early from its head handle while it fades in
-// (centred on the cut). Where a clip has no media beyond the cut, its fade is
-// shortened to end at its media, so nothing stops abruptly.
-//
-// Ids are stored in project files: never change an existing id.
+// Project files store these IDs. Crossfades use media handles on both sides of a cut.
 
 #include <algorithm>
 #include <cmath>
@@ -56,7 +49,7 @@ inline bool isAudio(const std::string& id) {
 }
 
 inline constexpr const char* kDefaultId = "audio_constant_power";
-inline constexpr double kDefaultDuration = 1.0; // seconds, as in Premiere
+inline constexpr double kDefaultDuration = 1.0; // seconds
 
 // Gain of the outgoing clip at progress p (0 = start of the transition, 1 = end).
 inline double outgoing(Curve curve, double p) {

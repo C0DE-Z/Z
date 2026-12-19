@@ -14,6 +14,7 @@
 void PluginManager::scanPluginsDir(const std::string& path) {
     plugins.clear();
     QDir dir(QString::fromStdString(path));
+    libraryDirectory = dir.absolutePath().toStdString();
     if (!dir.exists()) {
         dir.mkpath(dir.absolutePath());
     }
@@ -26,10 +27,7 @@ void PluginManager::scanPluginsDir(const std::string& path) {
         return dir.relativeFilePath(a).compare(dir.relativeFilePath(b), Qt::CaseInsensitive) < 0;
     });
 
-    // A plugin's id is its file name, so two files with the same name in
-    // different folders collide (e.g. copies left in an old folder after the
-    // bundled plugins were reorganised). The most recently modified file
-    // wins; the others are reported.
+    // Filenames are plugin IDs. The newest file wins collisions across folders.
     std::map<std::string, QDateTime> chosenModified;
 
     for (const QString& candidatePath : fragPaths) {
@@ -140,6 +138,18 @@ void PluginManager::scanPluginsDir(const std::string& path) {
     }
 }
 
+bool PluginManager::reload() {
+    const QFileInfo directory(QString::fromStdString(libraryDirectory));
+    if (!directory.isDir() || !directory.isReadable()) {
+        qWarning().noquote() << "[Plugins] Library unavailable:" << directory.filePath();
+        return false;
+    }
+    PluginManager refreshed;
+    refreshed.scanPluginsDir(libraryDirectory);
+    plugins.swap(refreshed.plugins);
+    return true;
+}
+
 ShaderPlugin* PluginManager::findPlugin(const std::string& id) {
     for (auto& plugin : plugins) {
         if (plugin.id == id) {
@@ -170,11 +180,9 @@ void PluginManager::createDefaultPlugins(const std::string& path) {
         }
     };
 
-    // Transitions are bundled in plugins/Transitions/<Category>/ (and the
-    // codec-level datamosh transitions are built in, see builtintransitions.h);
-    // no fallback copies are generated here, so old versions never shadow them.
+    // Generated fallback transitions would shadow bundled versions.
 
-    // --- Retro Gaming / Xbox 360 ---
+    // Retro Gaming / Xbox 360
     writeFrag("Retro Gaming/Xbox 360/xbox360_blades", R"(#version 330 core
 // @name Xbox 360 Blades Dashboard
 // @desc Authentic 2005 Xbox 360 Xenon curved blades dashboard UI
@@ -276,7 +284,7 @@ void main() {
 }
 )");
 
-    // --- Retro Gaming / Rock Band ---
+    // Retro Gaming / Rock Band
     writeFrag("Retro Gaming/Rock Band/rockband_highway", R"(#version 330 core
 // @name Rock Band Note Highway
 // @desc 3D perspective scrolling note track with 5 colorful lanes
@@ -714,7 +722,7 @@ void main() {
 }
 )");
 
-    // --- CRT & VHS ---
+    // CRT & VHS
     writeFrag("CRT & VHS/crt", R"(#version 330 core
 // @name CRT Simulation
 // @desc Phosphor grid, bloom, and barrel curvature
@@ -797,7 +805,7 @@ void main() {
 }
 )");
 
-    // --- Glitch ---
+    // Glitch
     writeFrag("Glitch/pixel_sorter", R"(#version 330 core
 // @name Pixel Sorter
 // @desc Luma-based directional pixel sorting glitch
@@ -883,7 +891,13 @@ uniform float chromaShift;
 void main() {
     vec2 uv = TexCoord;
     vec4 color = texture(videoTexture, uv);
-    uvec3 iColor = uvec3(color.rgb * 255.0);
+    vec2 pos = uv + vec2(spatial, 0.0);
+    vec2 offset = vec2(chromaShift, 0.0);
+    vec3 channels = vec3(texture(videoTexture, pos + offset).r,
+                         texture(videoTexture, pos).g,
+                         texture(videoTexture, pos - offset).b);
+    color.rgb = mix(channels, texture(feedbackTexture, pos).rgb, clamp(temporal, 0.0, 1.0));
+    uvec3 iColor = uvec3(round(clamp(color.rgb, 0.0, 1.0) * 255.0));
     uvec3 mask = uvec3(uint(xorR), uint(xorG), uint(xorB));
     iColor = iColor ^ mask;
     FragColor = vec4(vec3(iColor) / 255.0, color.a);
@@ -920,7 +934,7 @@ void main() {
 }
 )");
 
-    // --- Color & FX, Motion & Audio, Stylize & Render ---
+    // Color & FX, Motion & Audio, Stylize & Render
     writeFrag("Motion & Audio/temporal_echo", R"(#version 330 core
 // @name Temporal Echo
 // @desc Blends previous frames to create a ghosting trail
@@ -1316,7 +1330,7 @@ void main() {
 }
 )");
 
-    // --- Bitwise Logic (modern GPU versions; the legacy CPU ones are built in) ---
+    // Bitwise Logic (modern GPU versions; the legacy CPU ones are built in)
     writeFrag("Bitwise Logic/gpu_and", R"(#version 330 core
 // @name AND (Modern GPU)
 // @desc Modern GPU logic: ANDs every pixel with a fixed RGB bitmask (no frame history)
@@ -1338,7 +1352,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 andMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 resultInt = intColor & andMask;
     vec3 resultRGB = vec3(resultInt) / 255.0;
@@ -1368,7 +1382,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 orMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 resultInt = intColor | orMask;
     vec3 resultRGB = vec3(resultInt) / 255.0;
@@ -1398,7 +1412,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 andMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 nandInt = (~(intColor & andMask)) & 255u;
     vec3 resultRGB = vec3(nandInt) / 255.0;
@@ -1428,7 +1442,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 xorMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 xnorInt = (~(intColor ^ xorMask)) & 255u;
     vec3 resultRGB = vec3(xnorInt) / 255.0;
@@ -1458,7 +1472,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 xorMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 xorInt = intColor ^ xorMask;
     vec3 resultRGB = vec3(xorInt) / 255.0;
@@ -1467,7 +1481,7 @@ void main() {
 }
 )");
 
-    // --- Analog & FPV ---
+    // Analog & FPV
     writeFrag("Analog & FPV/fpv_analog_feed", R"(#version 330 core
 // @name FPV Analog Video Feed
 // @desc 5.8GHz analog drone video feed simulation with RF multipath and motion smear
@@ -1549,7 +1563,7 @@ void main() {
 
     // 6. Rolling horizontal static bars (adjacent channel bleed)
     float barPhase = fract(lensUV.y * 2.5 - time * 0.9);
-    float barMask = smoothstep(0.0, 0.12, barPhase) * smoothstep(0.4, 0.18, barPhase);
+    float barMask = smoothstep(0.0, 0.12, barPhase) * (1.0 - smoothstep(0.18, 0.4, barPhase));
     float barNoise = hash12(lensUV * 260.0 + fract(time * 43.0));
     float barStatic = barMask * channelNoise;
 
@@ -1572,7 +1586,7 @@ void main() {
     videoCol = mix(videoCol, vec3(barNoise), barStatic * 0.85);
 
     // Stage d: failsafe territory (mostly snow, brief glimpses of video)
-    float failsafeGlimpse = step(0.92, hash11(floor(time * 9.0))) * smoothstep(0.98, 0.8, loss);
+    float failsafeGlimpse = step(0.92, hash11(floor(time * 9.0))) * (1.0 - smoothstep(0.8, 0.98, loss));
     float nearTotalLoss = smoothstep(0.8, 1.0, loss);
     videoCol = mix(videoCol, vec3(snowFine), nearTotalLoss * (1.0 - failsafeGlimpse * 0.35));
 
@@ -1716,7 +1730,7 @@ void main() {
     writeFrag("Analog & FPV/signal_loss", R"(#version 330 core
 // @name Progressive Signal Loss
 // @desc Progressive analog signal degradation from subtle grain to total static loss
-// @param distance Signal Loss / Distance 0.0 1.0 0.0
+// @param distance Signal Loss / Distance 0.0 1.0 0.36
 // @param instability Signal Instability 0.0 1.0 0.3
 // @param colorFade Color Loss Speed 0.5 3.0 1.5
 // @param active Enable Signal Loss 0.0 1.0 1.0 bool
@@ -2068,8 +2082,8 @@ void main() {
     writeFrag("Analog & FPV/rf_interference", R"(#version 330 core
 // @name RF Interference
 // @desc Realistic radio frequency interference including herringbone patterns, power line hum bars, motor whine, and ignition noise
-// @param herringbone Herringbone Pattern 0.0 1.0 0.0
-// @param humbars Power Line Hum Bars 0.0 1.0 0.0
+// @param herringbone Herringbone Pattern 0.0 1.0 0.35
+// @param humbars Power Line Hum Bars 0.0 1.0 0.18
 // @param motorWhine Motor Whine Lines 0.0 1.0 0.0
 // @param ignitionNoise Ignition Noise 0.0 1.0 0.0
 // @param digitalBleed Digital Clock Bleed 0.0 1.0 0.0
@@ -2161,7 +2175,7 @@ void main() {
     // 6. Digital Clock Bleed
     if (digitalBleed > 0.001) {
         float colPos = fract(uv.x * 45.0);
-        float clockLine = smoothstep(0.0, 0.08, colPos) * smoothstep(0.16, 0.08, colPos);
+        float clockLine = smoothstep(0.0, 0.08, colPos) * (1.0 - smoothstep(0.08, 0.16, colPos));
         float busNoise = hash1(vec2(floor(uv.x * 45.0), floor(time * 35.0) + floor(uv.y * 28.0)));
         float clockStripe = clockLine * (0.6 + 0.4 * busNoise);
         signal += vec3(clockStripe * digitalBleed * 0.35 * beatEnv);

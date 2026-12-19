@@ -1,6 +1,3 @@
-// GPU render checks for clip masks: drives the real GLWidget pipeline that
-// preview and export share. Requires an OpenGL 3.3 desktop context; the test
-// reports SKIP (exit 0) when none is available, e.g. on a headless CI runner.
 #include "engine/glwidget.h"
 #include "engine/compositing.h"
 #include "engine/pluginmanager.h"
@@ -12,7 +9,7 @@
 #include <QTemporaryDir>
 #include <QKeyEvent>
 #include <QMouseEvent>
-#include <cassert>
+#include "test_checks.h"
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -35,12 +32,11 @@ DecodedVideoFrame greyFrame() {
 std::vector<uint8_t> render(GLWidget& widget, int w, int h) {
     std::vector<uint8_t> rgba;
     const bool ok = widget.renderExportFrame(w, h, rgba);
-    assert(ok);
+    Z_REQUIRE(ok);
     return rgba;
 }
 
-// Binary map (on a 64x36 grid, nearest sample) of pixels matching `predicate`,
-// so renders of different sizes and aspect ratios can be compared.
+// Normalize to a common sample grid before comparing renders.
 template <typename Predicate>
 std::vector<uint8_t> sampleGrid(const std::vector<uint8_t>& rgba, int w, int h, Predicate predicate) {
     constexpr int gw = 64;
@@ -124,36 +120,36 @@ void testPreviewEditing(GLWidget& widget) {
     sendMouse(widget, QEvent::MouseButtonPress, {100, 100});
     sendMouse(widget, QEvent::MouseMove, {120, 110});
     sendMouse(widget, QEvent::MouseButtonRelease, {120, 110});
-    assert(started == 1 && lastPath.size() == 4);
-    assert(std::abs(lastPath[0].x - 0.30f) < 0.005f && std::abs(lastPath[0].y - 0.275f) < 0.005f);
-    assert(widget.selectedMaskVertex() == 0);
+    Z_REQUIRE(started == 1 && lastPath.size() == 4);
+    Z_REQUIRE(std::abs(lastPath[0].x - 0.30f) < 0.005f && std::abs(lastPath[0].y - 0.275f) < 0.005f);
+    Z_REQUIRE(widget.selectedMaskVertex() == 0);
 
     // Ctrl-click the middle of the top edge inserts a vertex on segment 0.
     sendMouse(widget, QEvent::MouseButtonPress, {200, 100}, Qt::ControlModifier);
     sendMouse(widget, QEvent::MouseButtonRelease, {200, 100}, Qt::ControlModifier);
-    assert(insertedSegment == 0 && std::abs(insertedT - 0.5f) < 0.05f);
+    Z_REQUIRE(insertedSegment == 0 && std::abs(insertedT - 0.5f) < 0.05f);
 
     // Select vertex 2 and press Delete: the preview claims the key (so the
     // window's "delete clip" shortcut does not fire) and removes the point.
     widget.setActiveEditMask(&mask);
     sendMouse(widget, QEvent::MouseButtonPress, {300, 300});
     sendMouse(widget, QEvent::MouseButtonRelease, {300, 300});
-    assert(widget.selectedMaskVertex() == 2);
-    assert(sendKey(widget, Qt::Key_Delete));
-    assert(removedIndex == 2);
+    Z_REQUIRE(widget.selectedMaskVertex() == 2);
+    Z_REQUIRE(sendKey(widget, Qt::Key_Delete));
+    Z_REQUIRE(removedIndex == 2);
 
     // Alt-click toggles a corner into a smooth point and asks for a curved path.
     sendMouse(widget, QEvent::MouseButtonPress, {100, 300}, Qt::AltModifier);
     sendMouse(widget, QEvent::MouseButtonRelease, {100, 300}, Qt::AltModifier);
-    assert(lastCurved && MaskPath::isSmooth(lastPath[3]));
+    Z_REQUIRE(lastCurved && MaskPath::isSmooth(lastPath[3]));
 
     // Clicking empty space edits nothing and creates nothing.
     const int before = started;
     sendMouse(widget, QEvent::MouseButtonPress, {395, 20});
     sendMouse(widget, QEvent::MouseButtonRelease, {395, 20});
-    assert(started == before && drawn.empty() && widget.selectedMaskVertex() == -1);
+    Z_REQUIRE(started == before && drawn.empty() && widget.selectedMaskVertex() == -1);
     // Without a selected vertex the preview leaves Delete to the window.
-    assert(!sendKey(widget, Qt::Key_Delete));
+    Z_REQUIRE(!sendKey(widget, Qt::Key_Delete));
 
     // Polygon tool: click three corners, Enter closes.
     widget.beginMaskDrawing(MaskShapeType::Polygon);
@@ -161,10 +157,10 @@ void testPreviewEditing(GLWidget& widget) {
         sendMouse(widget, QEvent::MouseButtonPress, point);
         sendMouse(widget, QEvent::MouseButtonRelease, point);
     }
-    assert(drawn.empty());
-    assert(sendKey(widget, Qt::Key_Return));
-    assert(drawn.size() == 3 && drawnShape == MaskShapeType::Polygon && !widget.isDrawingMask());
-    assert(std::abs(drawn[1].x - 0.375f) < 0.003f);
+    Z_REQUIRE(drawn.empty());
+    Z_REQUIRE(sendKey(widget, Qt::Key_Return));
+    Z_REQUIRE(drawn.size() == 3 && drawnShape == MaskShapeType::Polygon && !widget.isDrawingMask());
+    Z_REQUIRE(std::abs(drawn[1].x - 0.375f) < 0.003f);
 
     // Pen tool: dragging while placing a point makes it smooth; clicking the
     // first point closes the path.
@@ -178,8 +174,8 @@ void testPreviewEditing(GLWidget& widget) {
     sendMouse(widget, QEvent::MouseButtonPress, {120, 200});
     sendMouse(widget, QEvent::MouseButtonRelease, {120, 200});
     sendMouse(widget, QEvent::MouseButtonPress, {52, 52});
-    assert(drawn.size() == 3 && drawnShape == MaskShapeType::Bezier);
-    assert(!MaskPath::isSmooth(drawn[0]) && MaskPath::isSmooth(drawn[1]));
+    Z_REQUIRE(drawn.size() == 3 && drawnShape == MaskShapeType::Bezier);
+    Z_REQUIRE(!MaskPath::isSmooth(drawn[0]) && MaskPath::isSmooth(drawn[1]));
     sendMouse(widget, QEvent::MouseButtonRelease, {52, 52});
 
     // Freehand: a dragged circle becomes a simplified closed polygon.
@@ -191,15 +187,15 @@ void testPreviewEditing(GLWidget& widget) {
         sendMouse(widget, QEvent::MouseMove, {200 + 100 * std::cos(angle), 200 + 100 * std::sin(angle)});
     }
     sendMouse(widget, QEvent::MouseButtonRelease, {300, 200});
-    assert(drawn.size() >= 8 && drawn.size() <= 96 && drawnShape == MaskShapeType::Polygon);
+    Z_REQUIRE(drawn.size() >= 8 && drawn.size() <= 96 && drawnShape == MaskShapeType::Polygon);
 
     // Escape cancels drawing without creating a mask.
     drawn.clear();
     widget.beginMaskDrawing(MaskShapeType::Bezier);
     sendMouse(widget, QEvent::MouseButtonPress, {50, 50});
     sendMouse(widget, QEvent::MouseButtonRelease, {50, 50});
-    assert(sendKey(widget, Qt::Key_Escape));
-    assert(drawn.empty() && !widget.isDrawingMask());
+    Z_REQUIRE(sendKey(widget, Qt::Key_Escape));
+    Z_REQUIRE(drawn.empty() && !widget.isDrawingMask());
 
     // The edit copy is owned by the widget: destroying the source mask is safe.
     {
@@ -210,12 +206,9 @@ void testPreviewEditing(GLWidget& widget) {
     widget.setActiveEditMask(nullptr);
     std::cout << "[PASS] Preview mask editing\n";
 }
-// Regression: sequential export/playback requests at exact frame times must
-// return each source frame once. A 45 ms cache tolerance used to hand back
-// the previous frame (duplicate) and then skip one (drop).
 void testSequentialFrameSelection() {
     QTemporaryDir dir;
-    assert(dir.isValid());
+    Z_REQUIRE(dir.isValid());
     for (const int rate : {30, 60}) {
         const QString path = dir.filePath(QString("seq_%1.mp4").arg(rate));
         QProcess ffmpeg;
@@ -228,18 +221,18 @@ void testSequentialFrameSelection() {
         }
         auto& engine = VideoEngine::instance();
         const std::string clipId = "seq-test-" + std::to_string(rate);
-        assert(engine.loadVideo(clipId, path.toStdString()));
+        Z_REQUIRE(engine.loadVideo(clipId, path.toStdString()));
         for (int pass = 0; pass < 2; ++pass) {
             for (int i = 0; i < 90; ++i) {
                 const double requested = static_cast<double>(i) / rate;
                 // Pass 1 also samples mid-frame times, as preview playback does.
                 const double t = pass == 0 ? requested : requested + 0.45 / rate;
                 DecodedVideoFrame frame;
-                assert(engine.getFrame(clipId, t, frame));
+                Z_REQUIRE(engine.getFrame(clipId, t, frame));
                 if (std::abs(frame.timestamp - requested) > 1e-3) {
                     std::cerr << "rate " << rate << " frame " << i << " pass " << pass
                               << ": got pts " << frame.timestamp << " expected " << requested << "\n";
-                    assert(false);
+                    Z_REQUIRE(false);
                 }
             }
         }
@@ -248,13 +241,90 @@ void testSequentialFrameSelection() {
 }
 } // namespace
 
+static void testMaskedLogic(GLWidget& widget) {
+    const auto logic = [](const std::string& id) {
+        AppliedEffect e;
+        e.instanceId = id;
+        e.pluginId = id;
+        e.parameters = {{"bits", "Mask", 0, 1, 1, 1, false, AnimationCurve(1)}};
+        return e;
+    };
+    const auto draw = [&](int i, uint8_t intensity) {
+        auto f = greyFrame();
+        f.timestamp = i / 30.0;
+        std::fill(f.rgbData.begin(), f.rgbData.end(), intensity);
+        widget.setPlaybackTime(f.timestamp);
+        widget.updateFrame(std::move(f));
+        return render(widget, kSourceW, kSourceH);
+    };
+    constexpr int centre = (kSourceW * (kSourceH / 2) + kSourceW / 2) * 4;
+    constexpr int left = (kSourceW * (kSourceH / 2) + 10) * 4;
+    constexpr int right = (kSourceW * (kSourceH / 2) + kSourceW - 10) * 4;
+    ClipMask shape = MaskGenerator::createRectangleMask("matte");
+    shape.feather = 0;
+    widget.setClipMasks({shape}, 0);
+    auto inside = logic("cpu_xor");
+    inside.maskRefs = {{"matte", false}};
+    auto outside = logic("cpu_nand");
+    outside.maskRefs = {{"matte", true}};
+    widget.setActiveEffects({inside, outside}, SIZE_MAX, "shared-matte");
+    for (int i = 0; i < 8; ++i) {
+        const auto still = draw(i, 170);
+        Z_REQUIRE(still[centre] == 0 && still[left] == 85);
+        Z_REQUIRE(render(widget, kSourceW, kSourceH) == still);
+    }
+    widget.setClipMasks({}, 0);
+    widget.setMaskEnabled(true);
+    widget.setMaskInverted(false);
+    widget.setMaskData(2, 1, {255, 0});
+    auto masked = logic("cpu_or");
+    masked.maskRefs = {{"@tracked", false}};
+    widget.setActiveEffects({masked}, SIZE_MAX, "person");
+    draw(0, 170);
+    const auto next = draw(1, 17);
+    Z_REQUIRE(next[left] == 187 && next[right] == 17);
+    Z_REQUIRE(next == draw(1, 17));
+    widget.setMaskInverted(true);
+    const auto inverted = draw(1, 17);
+    Z_REQUIRE(inverted[left] == 17 && inverted[right] == 187);
+    widget.setMaskInverted(false);
+    widget.setMaskData(0, 0, {});
+    const auto missing = draw(1, 17);
+    Z_REQUIRE(missing[left] == 17 && missing[right] == 17);
+    widget.setMaskData(2, 1, {255, 0});
+    widget.setActiveEffects({masked}, SIZE_MAX, "another-clip");
+    const auto fresh = draw(2, 32);
+    Z_REQUIRE(fresh[left] == 32 && fresh[right] == 32);
+    masked.pluginId = "gpu_or";
+    masked.parameters = PluginManager::instance().findPlugin(masked.pluginId)->parameters;
+    widget.setActiveEffects({masked});
+    const auto gpu = draw(3, 17);
+    Z_REQUIRE(gpu[left] == 81 && gpu[right] == 17);
+    widget.setMaskData(0, 0, {});
+    const auto noSubject = draw(4, 17);
+    Z_REQUIRE(noSubject[left] == 17 && noSubject[right] == 17);
+    widget.setMaskEnabled(false);
+    for (const auto& plugin : PluginManager::instance().getPlugins()) {
+        if (plugin.category != "Bitwise Logic") continue;
+        AppliedEffect e;
+        e.pluginId = plugin.id;
+        e.parameters = plugin.parameters;
+        widget.setActiveEffects({e}, SIZE_MAX, plugin.id);
+        const auto still = draw(0, 170);
+        for (int i = 1; i <= 6; ++i) Z_REQUIRE(still == draw(i, 170));
+    }
+    widget.setActiveEffects({});
+    widget.releaseExportTargets();
+    std::cout << "[PASS] Masked CPU/GPU logic, missing subjects, stable stills and repeated PTS\n";
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QTemporaryDir pluginDir;
-    assert(pluginDir.isValid());
+    Z_REQUIRE(pluginDir.isValid());
     {
         QFile frag(pluginDir.filePath("test_invert.frag"));
-        assert(frag.open(QIODevice::WriteOnly));
+        Z_REQUIRE(frag.open(QIODevice::WriteOnly));
         frag.write("#version 330 core\n// @name Test Invert\nin vec2 TexCoord;\nout vec4 FragColor;\n"
                    "uniform sampler2D videoTexture;\n"
                    "void main() { vec4 c = texture(videoTexture, TexCoord); FragColor = vec4(1.0 - c.rgb, c.a); }\n");
@@ -263,7 +333,7 @@ int main(int argc, char** argv) {
         // Half the current frame, half the previous output: the result
         // depends on the feedback history.
         QFile frag(pluginDir.filePath("test_feedback.frag"));
-        assert(frag.open(QIODevice::WriteOnly));
+        Z_REQUIRE(frag.open(QIODevice::WriteOnly));
         frag.write("#version 330 core\n// @name Test Feedback\nin vec2 TexCoord;\nout vec4 FragColor;\n"
                    "uniform sampler2D videoTexture;\nuniform sampler2D feedbackTexture;\n"
                    "void main() { vec4 c = texture(videoTexture, TexCoord); vec4 p = texture(feedbackTexture, TexCoord);"
@@ -271,13 +341,13 @@ int main(int argc, char** argv) {
     }
     {
         QFile frag(pluginDir.filePath("test_blue.frag"));
-        assert(frag.open(QIODevice::WriteOnly));
+        Z_REQUIRE(frag.open(QIODevice::WriteOnly));
         frag.write("#version 330 core\n// @name Test Blue\nin vec2 TexCoord;\nout vec4 FragColor;\n"
                    "uniform sampler2D videoTexture;\n"
                    "void main() { vec4 c = texture(videoTexture, TexCoord); FragColor = vec4(c.rg, 1.0, c.a); }\n");
     }
     PluginManager::instance().scanPluginsDir(pluginDir.path().toStdString());
-    assert(PluginManager::instance().findPlugin("test_invert"));
+    Z_REQUIRE(PluginManager::instance().findPlugin("test_invert"));
 
     GLWidget widget;
     widget.resize(400, 400); // deliberately not the source's 16:9 shape
@@ -297,7 +367,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // 1. Effect-limited mask: rotated, expanded rectangle the effect references.
+    // Referenced mask
     AppliedEffect invert;
     invert.instanceId = "fx-invert";
     invert.pluginId = "test_invert";
@@ -317,15 +387,15 @@ int main(int argc, char** argv) {
     const auto squareOut = sampleGrid(render(widget, 480, 480), 480, 480, inverted);
     std::printf("effect mask coverage %.3f / %.3f / %.3f, mismatch %.3f %.3f\n",
         fraction(small), fraction(large), fraction(squareOut), mismatch(small, large), mismatch(small, squareOut));
-    assert(fraction(small) > 0.2 && fraction(small) < 0.6);
-    assert(mismatch(small, large) < 0.02);      // export size does not change the mask
-    assert(mismatch(small, squareOut) < 0.02);  // nor does a different output aspect
+    Z_REQUIRE(fraction(small) > 0.2 && fraction(small) < 0.6);
+    Z_REQUIRE(mismatch(small, large) < 0.02);      // export size does not change the mask
+    Z_REQUIRE(mismatch(small, squareOut) < 0.02);  // nor does a different output aspect
 
     // The preview (widget-sized, square) matches the export too.
     widget.updateFrame(greyFrame());
     widget.renderFrameNow();
     const QImage preview = widget.grabRenderedFrame().convertToFormat(QImage::Format_RGBA8888);
-    assert(!preview.isNull());
+    Z_REQUIRE(!preview.isNull());
     std::vector<uint8_t> previewPixels(preview.constBits(), preview.constBits() + preview.sizeInBytes());
     const auto previewGrid = sampleGrid(previewPixels, preview.width(), preview.height(), inverted);
     const auto previewGridFlipped = [&] {
@@ -336,18 +406,17 @@ int main(int argc, char** argv) {
     }();
     const double previewMismatch = std::min(mismatch(small, previewGrid), mismatch(small, previewGridFlipped));
     std::printf("preview vs export mismatch %.3f\n", previewMismatch);
-    assert(previewMismatch < 0.02);
+    Z_REQUIRE(previewMismatch < 0.02);
 
-    // 2. A mask the effect does not reference leaves it unrestricted.
+    // Unreferenced mask
     AppliedEffect unmasked = invert;
     unmasked.maskRefs.clear();
     widget.setActiveEffects({unmasked});
     widget.setClipMasks({rect}, 0.0);
     widget.updateFrame(greyFrame());
-    assert(fraction(sampleGrid(render(widget, 320, 180), 320, 180, inverted)) > 0.99);
+    Z_REQUIRE(fraction(sampleGrid(render(widget, 320, 180), 320, 180, inverted)) > 0.99);
 
-    // 3. Clip cut-out: an ellipse limits the layer's alpha; opaque exports
-    // are flattened onto black.
+    // Opaque exports must flatten cutouts over black.
     widget.setActiveEffects({});
     ClipMask ellipse = MaskGenerator::createEllipseMask("cut");
     ellipse.feather = 0.0;
@@ -357,23 +426,22 @@ int main(int argc, char** argv) {
     auto cut = render(widget, 640, 360);
     const double alphaCoverage = fraction(sampleGrid(cut, 640, 360, opaque));
     std::printf("clip cut-out alpha coverage %.3f (ellipse area %.3f)\n", alphaCoverage, 3.14159265 * 0.0625);
-    assert(std::abs(alphaCoverage - 3.14159265 * 0.0625) < 0.03);
+    Z_REQUIRE(std::abs(alphaCoverage - 3.14159265 * 0.0625) < 0.03);
     flattenRgbaOntoBlack(cut.data(), cut.size() / 4);
-    assert(cut[0] == 0 && cut[3] == 255);                              // corner: masked out -> black
+    Z_REQUIRE(cut[0] == 0 && cut[3] == 255);                              // corner: masked out -> black
     const size_t centre = (static_cast<size_t>(180) * 640 + 320) * 4;
-    assert(cut[centre] == kGrey && cut[centre + 3] == 255);            // centre: untouched footage
+    Z_REQUIRE(cut[centre] == kGrey && cut[centre + 3] == 255);            // centre: untouched footage
 
-    // 3b. Clip "remove inside" is the inverse: the ellipse becomes a hole.
+    // Remove inside
     ellipse.excludeRegion = true;
     widget.setClipMasks({ellipse}, 0.0);
     widget.updateFrame(greyFrame());
     const double holeCoverage = fraction(sampleGrid(render(widget, 640, 360), 640, 360, opaque));
     std::printf("clip remove-inside alpha coverage %.3f\n", holeCoverage);
-    assert(std::abs(holeCoverage - (1.0 - 3.14159265 * 0.0625)) < 0.03);
+    Z_REQUIRE(std::abs(holeCoverage - (1.0 - 3.14159265 * 0.0625)) < 0.03);
     ellipse.excludeRegion = false;
 
-    // 3c. "Effects off" inside a mask (an outside reference): the effect
-    // runs everywhere else.
+    // Outside reference
     AppliedEffect outsideBlock = invert;
     outsideBlock.maskRefs = {{"block", true}};
     widget.setActiveEffects({outsideBlock});
@@ -383,12 +451,9 @@ int main(int argc, char** argv) {
     widget.updateFrame(greyFrame());
     const double effectCoverage = fraction(sampleGrid(render(widget, 640, 360), 640, 360, inverted));
     std::printf("effects-off coverage %.3f\n", effectCoverage);
-    assert(std::abs(effectCoverage - (1.0 - 3.14159265 * 0.0625)) < 0.03);
+    Z_REQUIRE(std::abs(effectCoverage - (1.0 - 3.14159265 * 0.0625)) < 0.03);
     widget.setActiveEffects({});
 
-    // 3d. Layer (track) effects and masks. The clip effect (invert) is limited
-    // by a clip ellipse; the layer effect (blue) by a layer rectangle on the
-    // left. Clip masks must not limit layer effects and vice versa.
     {
         AppliedEffect blue;
         blue.instanceId = "layer-blue";
@@ -412,17 +477,17 @@ int main(int argc, char** argv) {
         const auto invertGrid = sampleGrid(layered, 640, 360, inverted);
         std::printf("layer effect coverage %.3f (rect 0.250), clip effect coverage %.3f (ellipse 0.196)\n",
             fraction(blueGrid), fraction(invertGrid));
-        assert(std::abs(fraction(blueGrid) - 0.25) < 0.03);
-        assert(std::abs(fraction(invertGrid) - 3.14159265 * 0.0625) < 0.03);
+        Z_REQUIRE(std::abs(fraction(blueGrid) - 0.25) < 0.03);
+        Z_REQUIRE(std::abs(fraction(invertGrid) - 3.14159265 * 0.0625) < 0.03);
         // Left-centre is blue (layer mask), frame centre is inverted (clip mask).
-        assert(blueGrid[18 * 64 + 16] == 1 && blueGrid[18 * 64 + 48] == 0);
-        assert(invertGrid[18 * 64 + 32] == 1);
+        Z_REQUIRE(blueGrid[18 * 64 + 16] == 1 && blueGrid[18 * 64 + 48] == 0);
+        Z_REQUIRE(invertGrid[18 * 64 + 32] == 1);
 
         // Layer masks follow the layer time: at 110 s the rectangle is on the right.
         widget.setLayerMasks({layerRect}, 110.0);
         widget.updateFrame(greyFrame());
         const auto blueLater = sampleGrid(render(widget, 640, 360), 640, 360, [](const uint8_t* px) { return px[2] == 255; });
-        assert(blueLater[18 * 64 + 48] == 1 && blueLater[18 * 64 + 16] == 0);
+        Z_REQUIRE(blueLater[18 * 64 + 48] == 1 && blueLater[18 * 64 + 16] == 0);
 
         // Layer cut-out stacks on the clip cut-out: clip keeps the ellipse,
         // the layer removes a small rectangle from its centre.
@@ -441,9 +506,9 @@ int main(int argc, char** argv) {
         const auto alphaGrid = sampleGrid(render(widget, 640, 360), 640, 360, opaque);
         const double expected = 3.14159265 * 0.0625 - 0.1 * 0.1;
         std::printf("clip cut-out minus layer hole: %.3f (expected %.3f)\n", fraction(alphaGrid), expected);
-        assert(std::abs(fraction(alphaGrid) - expected) < 0.03);
-        assert(alphaGrid[18 * 64 + 32] == 0);   // centre removed by the layer
-        assert(alphaGrid[18 * 64 + 24] == 1);   // rest of the clip ellipse kept
+        Z_REQUIRE(std::abs(fraction(alphaGrid) - expected) < 0.03);
+        Z_REQUIRE(alphaGrid[18 * 64 + 32] == 0);   // centre removed by the layer
+        Z_REQUIRE(alphaGrid[18 * 64 + 24] == 1);   // rest of the clip ellipse kept
         widget.setLayerMasks({}, 0.0);
         widget.setClipMasks({}, 0.0);
     }
@@ -468,10 +533,10 @@ int main(int argc, char** argv) {
         const auto invertGrid = sampleGrid(pixels, 640, 360, inverted);
         std::printf("shared mask: inside effect %.3f, outside effect %.3f (ellipse %.3f)\n",
             fraction(invertGrid), fraction(blueGrid), 3.14159265 * 0.0625);
-        assert(std::abs(fraction(invertGrid) - 3.14159265 * 0.0625) < 0.03);
-        assert(std::abs(fraction(blueGrid) - (1.0 - 3.14159265 * 0.0625)) < 0.03);
-        assert(invertGrid[18 * 64 + 32] == 1 && blueGrid[18 * 64 + 32] == 0);   // centre
-        assert(invertGrid[1 * 64 + 1] == 0 && blueGrid[1 * 64 + 1] == 1);       // corner
+        Z_REQUIRE(std::abs(fraction(invertGrid) - 3.14159265 * 0.0625) < 0.03);
+        Z_REQUIRE(std::abs(fraction(blueGrid) - (1.0 - 3.14159265 * 0.0625)) < 0.03);
+        Z_REQUIRE(invertGrid[18 * 64 + 32] == 1 && blueGrid[18 * 64 + 32] == 0);   // centre
+        Z_REQUIRE(invertGrid[1 * 64 + 1] == 0 && blueGrid[1 * 64 + 1] == 1);       // corner
         widget.setActiveEffects({});
         widget.setClipMasks({}, 0.0);
     }
@@ -500,16 +565,16 @@ int main(int argc, char** argv) {
         const double unreferenced = fraction(sampleGrid(render(widget, 640, 360), 640, 360, inverted));
         std::printf("tracked subjects: inside %.3f, outside %.3f, unreferenced %.3f\n",
             insideShare, fraction(outsideGrid), unreferenced);
-        assert(std::abs(insideShare - 0.5) < 0.04);
-        assert(std::abs(fraction(outsideGrid) - 0.5) < 0.04);
-        assert(outsideGrid[18 * 64 + 48] != outsideGrid[18 * 64 + 16]); // one side only
-        assert(unreferenced > 0.99);
+        Z_REQUIRE(std::abs(insideShare - 0.5) < 0.04);
+        Z_REQUIRE(std::abs(fraction(outsideGrid) - 0.5) < 0.04);
+        Z_REQUIRE(outsideGrid[18 * 64 + 48] != outsideGrid[18 * 64 + 16]); // one side only
+        Z_REQUIRE(unreferenced > 0.99);
         widget.setMaskEnabled(false);
         widget.setMaskData(0, 0, {});
         widget.setActiveEffects({});
     }
 
-    // 3e. GPU YUV export conversion matches the CPU reference (rgbaToI420).
+    // Compare GPU conversion with the CPU reference.
     {
         widget.setActiveEffects({});
         widget.setClipMasks({}, 0.0);
@@ -524,21 +589,21 @@ int main(int argc, char** argv) {
         }
         widget.updateFrame(gradient);
         std::vector<uint8_t> rgbaOut;
-        assert(widget.renderExportFrame(kSourceW, kSourceH, rgbaOut));
+        Z_REQUIRE(widget.renderExportFrame(kSourceW, kSourceH, rgbaOut));
         std::vector<uint8_t> cpu(static_cast<size_t>(kSourceW) * kSourceH * 3 / 2);
         rgbaToI420(rgbaOut.data(), kSourceW, kSourceH, cpu.data());
         widget.updateFrame(gradient);
         std::vector<uint8_t> gpu;
-        assert(widget.renderExportFrameYuv420(kSourceW, kSourceH, gpu));
-        assert(gpu.size() == cpu.size());
+        Z_REQUIRE(widget.renderExportFrameYuv420(kSourceW, kSourceH, gpu));
+        Z_REQUIRE(gpu.size() == cpu.size());
         int maxDiff = 0;
         for (size_t i = 0; i < gpu.size(); ++i) maxDiff = std::max(maxDiff, std::abs(int(gpu[i]) - int(cpu[i])));
         std::printf("GPU vs CPU I420 max difference: %d\n", maxDiff);
-        assert(maxDiff <= 1);
+        Z_REQUIRE(maxDiff <= 1);
         // Orientation matches the RGBA export path (top-down rows) because the
         // reference above was computed from renderExportFrame's output.
 
-        // 3f. Pipelined readback returns the same bytes, one frame late, in order.
+        // Pipelined readback must preserve byte order with one frame of delay.
         std::vector<DecodedVideoFrame> sequence;
         for (int k = 0; k < 4; ++k) {
             DecodedVideoFrame f = gradient;
@@ -549,7 +614,7 @@ int main(int argc, char** argv) {
         for (const auto& f : sequence) {
             widget.updateFrame(f);
             std::vector<uint8_t> ref;
-            assert(widget.renderExportFrameYuv420(kSourceW, kSourceH, ref));
+            Z_REQUIRE(widget.renderExportFrameYuv420(kSourceW, kSourceH, ref));
             expected.push_back(std::move(ref));
         }
         std::vector<std::vector<uint8_t>> received;
@@ -558,27 +623,27 @@ int main(int argc, char** argv) {
             widget.updateFrame(f);
             std::vector<uint8_t> out;
             bool hasOutput = false;
-            assert(widget.renderExportFrameYuv420Pipelined(kSourceW, kSourceH, out, hasOutput));
+            Z_REQUIRE(widget.renderExportFrameYuv420Pipelined(kSourceW, kSourceH, out, hasOutput));
             if (hasOutput) received.push_back(out);
         }
         std::vector<uint8_t> last;
         bool hasLast = false;
-        assert(widget.finishExportYuv420Pipeline(last, hasLast));
-        assert(hasLast);
+        Z_REQUIRE(widget.finishExportYuv420Pipeline(last, hasLast));
+        Z_REQUIRE(hasLast);
         received.push_back(last);
-        assert(received.size() == expected.size());
-        for (size_t k = 0; k < expected.size(); ++k) assert(received[k] == expected[k]);
+        Z_REQUIRE(received.size() == expected.size());
+        for (size_t k = 0; k < expected.size(); ++k) Z_REQUIRE(received[k] == expected[k]);
         bool hasExtra = true;
         std::vector<uint8_t> extra;
-        assert(widget.finishExportYuv420Pipeline(extra, hasExtra) && !hasExtra);
+        Z_REQUIRE(widget.finishExportYuv420Pipeline(extra, hasExtra) && !hasExtra);
         std::cout << "[PASS] Pipelined YUV readback matches synchronous readback\n";
     }
 
-    // 4. Disabled masks do nothing.
+    // Disabled masks
     ellipse.enabled = false;
     widget.setClipMasks({ellipse}, 0.0);
     widget.updateFrame(greyFrame());
-    assert(fraction(sampleGrid(render(widget, 320, 180), 320, 180, opaque)) > 0.99);
+    Z_REQUIRE(fraction(sampleGrid(render(widget, 320, 180), 320, 180, opaque)) > 0.99);
 
     // Optional visual check of the editing overlay (not asserted).
     const QString snapshotDir = qEnvironmentVariable("Z_TEST_SNAPSHOT_DIR");
@@ -623,9 +688,7 @@ int main(int argc, char** argv) {
         widget.setActiveEffects({});
     }
 
-    // 5. Exported frames don't depend on preview repaints. Preview and export
-    //    render at different sizes; with shared targets every preview paint
-    //    reallocated them and cleared the feedback history of the export.
+    // Preview repaints must not alter export feedback history.
     {
         widget.setClipMasks({}, 0.0);
         AppliedEffect feedback;
@@ -644,7 +707,7 @@ int main(int argc, char** argv) {
             for (const auto& f : frames) {
                 widget.updateFrame(f);
                 std::vector<uint8_t> rgba;
-                assert(widget.renderExportFrame(320, 180, rgba));
+                Z_REQUIRE(widget.renderExportFrame(320, 180, rgba));
                 out.push_back(std::move(rgba));
                 if (previewRepaints) {
                     widget.updateFrame(f);
@@ -655,10 +718,10 @@ int main(int argc, char** argv) {
         };
         const auto undisturbed = exportSequence(false);
         const auto withPreview = exportSequence(true);
-        assert(undisturbed.size() == withPreview.size());
-        for (size_t k = 0; k < undisturbed.size(); ++k) assert(undisturbed[k] == withPreview[k]);
+        Z_REQUIRE(undisturbed.size() == withPreview.size());
+        for (size_t k = 0; k < undisturbed.size(); ++k) Z_REQUIRE(undisturbed[k] == withPreview[k]);
         // The feedback really is in play: frame 2 mixes in earlier frames.
-        assert(undisturbed[1] != undisturbed[3] || undisturbed[0] != undisturbed[2]);
+        Z_REQUIRE(undisturbed[1] != undisturbed[3] || undisturbed[0] != undisturbed[2]);
         widget.setActiveEffects({});
         widget.releaseExportTargets();
         std::cout << "[PASS] Export frames are independent of preview repaints (feedback effects)\n";
@@ -668,9 +731,6 @@ int main(int argc, char** argv) {
     testPreviewEditing(widget);
     testSequentialFrameSelection();
 
-    // 6. Every bundled effect shader compiles and renders. The app compiles a
-    //    shader the first time it is applied, so a broken one would only fail
-    //    (silently) when someone uses it.
     {
         widget.setClipMasks({}, 0.0);
         PluginManager::instance().scanPluginsDir(Z_SOURCE_PLUGINS_DIR);
@@ -687,7 +747,7 @@ int main(int argc, char** argv) {
             widget.setActiveEffects({effect});
             widget.updateFrame(greyFrame());
             std::vector<uint8_t> out;
-            assert(widget.renderExportFrame(160, 90, out));
+            Z_REQUIRE(widget.renderExportFrame(160, 90, out));
             const ShaderPlugin* compiledPlugin = PluginManager::instance().findPlugin(bundled.id);
             if (compiledPlugin && compiledPlugin->isCompiled) {
                 ++compiled;
@@ -696,15 +756,14 @@ int main(int argc, char** argv) {
             }
         }
         for (const auto& id : failed) std::printf("bundled shader failed to compile: %s\n", id.c_str());
-        assert(failed.empty() && compiled > 50);
+        Z_REQUIRE(failed.empty() && compiled > 50);
         widget.setActiveEffects({});
         std::printf("[PASS] All %d bundled effect shaders compile and render\n", compiled);
     }
 
-    // 6b. Effects marked @strict in their shader: every parameter visibly
-    //     changes the picture (at its range ends or middle, from the
-    //     defaults), and @identity effects leave the picture unchanged at
-    //     their defaults. Compared premultiplied, so keys (alpha) count.
+    testMaskedLogic(widget);
+
+    // Compare premultiplied pixels so changes in alpha count.
     {
         widget.setClipMasks({}, 0.0);
         // Not a whole second: time-driven effects (wave speed) must not land
@@ -752,16 +811,32 @@ int main(int argc, char** argv) {
             widget.setActiveEffects({effect});
             widget.updateFrame(textured);
             std::vector<uint8_t> out;
-            assert(widget.renderExportFrame(kStrictW, kStrictH, out));
+            Z_REQUIRE(widget.renderExportFrame(kStrictW, kStrictH, out));
             return premultiplied(out);
         };
         widget.setActiveEffects({});
         widget.updateFrame(textured);
         std::vector<uint8_t> plainOut;
-        assert(widget.renderExportFrame(kStrictW, kStrictH, plainOut));
+        Z_REQUIRE(widget.renderExportFrame(kStrictW, kStrictH, plainOut));
         const auto plain = premultiplied(plainOut);
         int strictCount = 0;
         std::vector<std::string> problems;
+        int analogCount = 0;
+        for (const auto& plugin : PluginManager::instance().getPlugins()) {
+            if (plugin.category != "Analog & FPV") continue;
+            const auto enabled = renderEffect(plugin, plugin.parameters);
+            auto params = plugin.parameters;
+            for (auto& param : params) {
+                if (param.name == "active") param.currentVal = 0;
+            }
+            const auto bypassed = renderEffect(plugin, params);
+            const double onDelta = difference(enabled, plain);
+            const double offDelta = difference(bypassed, plain);
+            std::printf("[ANALOG] %s on %.4f off %.4f\n", plugin.id.c_str(), onDelta, offDelta);
+            if (onDelta < 0.25 || offDelta > 0.01) problems.push_back(plugin.id + ": no visible default or broken bypass");
+            ++analogCount;
+        }
+        Z_REQUIRE(analogCount == 7);
         for (const auto& plugin : PluginManager::instance().getPlugins()) {
             QFile file(QString::fromStdString(plugin.fragmentShaderPath));
             if (!file.open(QIODevice::ReadOnly)) continue;
@@ -802,14 +877,13 @@ int main(int argc, char** argv) {
             ++strictCount;
         }
         for (const auto& problem : problems) std::printf("effect problem: %s\n", problem.c_str());
-        assert(problems.empty() && strictCount >= 40);
+        Z_REQUIRE(problems.empty() && strictCount >= 40);
         widget.setActiveEffects({});
         widget.setPlaybackTime(0.0);
         std::printf("[PASS] %d standard effects: every parameter visible, identities exact\n", strictCount);
     }
 
-    // 7. Every bundled transition compiles, starts on the outgoing clip,
-    //    ends on the incoming clip, and every parameter changes the result.
+    // Check transition endpoints and parameter sensitivity.
     {
         widget.setActiveEffects({});
         widget.setClipMasks({}, 0.0);
@@ -838,13 +912,13 @@ int main(int argc, char** argv) {
             }
             widget.updateTransitionFrames(progress <= 0.0 ? frameA : movingA, frameB, progress, id, params);
             std::vector<uint8_t> out;
-            assert(widget.renderExportFrame(160, 90, out));
+            Z_REQUIRE(widget.renderExportFrame(160, 90, out));
             return out;
         };
         const auto renderPlain = [&](const DecodedVideoFrame& frame) {
             widget.updateFrame(frame);
             std::vector<uint8_t> out;
-            assert(widget.renderExportFrame(160, 90, out));
+            Z_REQUIRE(widget.renderExportFrame(160, 90, out));
             return out;
         };
         const auto meanDiff = [](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y) {
@@ -917,7 +991,7 @@ int main(int argc, char** argv) {
             ++checked;
         }
         for (const auto& problem : problems) std::printf("transition problem: %s\n", problem.c_str());
-        assert(problems.empty() && checked >= 20);
+        Z_REQUIRE(problems.empty() && checked >= 20);
         std::printf("[PASS] All %d bundled transitions: endpoints, motion and every parameter verified\n", checked);
     }
     std::cout << "[PASS] Render mask tests\n";

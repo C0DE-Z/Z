@@ -4,11 +4,7 @@
 #include <string>
 #include <vector>
 
-// Facts about a YOLO ONNX model file read without loading the network:
-// the class list stored in the model itself (Ultralytics exports write a
-// `names` entry into the ONNX ModelProto.metadata_props), or a Darknet-style
-// `<model>.names` file next to it. Nothing is guessed: when neither exists,
-// `classNames` stays empty and the detector reports numbered classes.
+// Leave classNames empty if the model does not provide labels.
 struct YoloTensor {
     std::string name, precision;
     std::vector<std::string> dimensions;
@@ -42,10 +38,7 @@ namespace YoloModel {
 // the bodies of graph nodes and weights by length.
 YoloModelInfo inspect(const std::string& path);
 
-// Parses Ultralytics' names value: a Python dict literal such as
-// "{0: 'person', 1: 'bicycle'}" (ids may be sparse or unordered) or a list
-// "['a', 'b']". Returns names indexed by class id; missing ids become
-// "class <id>". Empty when the text is not a recognised form.
+// Preserve sparse class IDs by filling gaps with numbered labels.
 std::vector<std::string> parseNames(const std::string& text);
 
 // Display names for a model without class metadata: "class 0" ... .

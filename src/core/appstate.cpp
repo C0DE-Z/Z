@@ -1,5 +1,7 @@
 #include "appstate.h"
 
+#include <utility>
+
 namespace {
 constexpr int MAX_UNDO_STATES = 50;
 
@@ -9,10 +11,10 @@ QString displayName(const QString& name) {
 }
 
 void AppState::pushUndoState(const QString& label) {
-    undoStack.push_back(Project::instance().toJson());
+    undoStack.push_back(Project::instance());
     undoNames.push_back(label);
     while (undoStack.size() > MAX_UNDO_STATES) {
-        undoStack.removeFirst();
+        undoStack.pop_front();
         undoNames.removeFirst();
         trimmed = true;
     }
@@ -30,14 +32,15 @@ void AppState::nameLastStep(const QString& label) {
 }
 
 bool AppState::undo() {
-    if (undoStack.isEmpty()) return false;
-    redoStack.push_back(Project::instance().toJson());
+    if (undoStack.empty()) return false;
+    redoStack.push_back(std::move(Project::instance()));
     redoNames.push_back(undoNames.takeLast());
     while (redoStack.size() > MAX_UNDO_STATES) {
-        redoStack.removeFirst();
+        redoStack.pop_front();
         redoNames.removeFirst();
     }
-    Project::instance().fromJson(undoStack.takeLast());
+    Project::instance() = std::move(undoStack.back());
+    undoStack.pop_back();
     emit stateRestored();
     emit stateChanged();
     emit historyChanged();
@@ -45,15 +48,16 @@ bool AppState::undo() {
 }
 
 bool AppState::redo() {
-    if (redoStack.isEmpty()) return false;
-    undoStack.push_back(Project::instance().toJson());
+    if (redoStack.empty()) return false;
+    undoStack.push_back(std::move(Project::instance()));
     undoNames.push_back(redoNames.takeLast());
     while (undoStack.size() > MAX_UNDO_STATES) {
-        undoStack.removeFirst();
+        undoStack.pop_front();
         undoNames.removeFirst();
         trimmed = true;
     }
-    Project::instance().fromJson(redoStack.takeLast());
+    Project::instance() = std::move(redoStack.back());
+    redoStack.pop_back();
     emit stateRestored();
     emit stateChanged();
     emit historyChanged();

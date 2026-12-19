@@ -7,11 +7,7 @@
 
 class GLWidget;
 
-// The Program monitor: shows the preview at the footage's own aspect ratio,
-// letterboxed in the panel ("Fit") or at a fixed zoom of the source's own
-// size, scrollable when it is larger than the panel. The preview widget is
-// always exactly the picture, so everything drawn over it (masks, guides,
-// detections) keeps mapping to the footage.
+// Keep the footage aspect ratio so overlay coordinates stay aligned.
 class ProgramMonitor : public QScrollArea {
     Q_OBJECT
 public:

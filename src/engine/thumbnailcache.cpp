@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <tuple>
 
 namespace {
 constexpr size_t kMaxImages = 900;   // ~30 KB each at timeline sizes
@@ -15,13 +16,7 @@ constexpr size_t kMaxDecoders = 3;
 }
 
 bool ThumbnailCache::Key::operator<(const Key& other) const {
-    if (path != other.path) return path < other.path;
-    if (tenths != other.tenths) return tenths < other.tenths;
-    return height < other.height;
-}
-
-bool ThumbnailCache::Key::operator==(const Key& other) const {
-    return path == other.path && tenths == other.tenths && height == other.height;
+    return std::tie(path, sourceTime, height, before) < std::tie(other.path, other.sourceTime, other.height, other.before);
 }
 
 ThumbnailCache& ThumbnailCache::instance() {
@@ -50,19 +45,41 @@ void ThumbnailCache::shutdown() {
     idle_.notify_all();
 }
 
-void ThumbnailCache::cancelPending() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    queue_.clear();
-    queued_.clear();
-    idle_.notify_all();
+void ThumbnailCache::invalidate(const QString& path) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) return;
+        if (path.isEmpty()) {
+            queue_.clear();
+            queued_.clear();
+            recent_.clear();
+            images_.clear();
+            failed_.clear();
+            expired_.clear();
+        } else {
+            const auto matches = [&](const Key& key) { return key.path == path; };
+            std::erase_if(queue_, matches);
+            std::erase_if(queued_, matches);
+            std::erase_if(recent_, matches);
+            std::erase_if(images_, [&](const auto& item) { return matches(item.first); });
+            failed_.erase(path);
+        }
+        expired_.insert(path);
+    }
+    wake_.notify_one();
 }
 
-QImage ThumbnailCache::thumbnail(const QString& path, double sourceTime, int height) {
+QImage ThumbnailCache::thumbnail(const QString& path, double sourceTime, int height, bool queueMissing, Sample sample) {
     if (path.isEmpty() || height < 8 || !std::isfinite(sourceTime)) return {};
-    const Key key{path, static_cast<int>(std::lround(std::max(0.0, sourceTime) * 10.0)), height};
+    // Reuse nearby samples inside long strips. At a cut, either rounding
+    // or dropping the side of the boundary can show the adjacent shot.
+    sourceTime = std::max(0.0, sourceTime);
+    if (sample == Sample::Nearby) sourceTime = std::round(sourceTime * 10.0) / 10.0;
+    const Key key{path, sourceTime, height, sample == Sample::Before};
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_ || failed_.count(path)) return {};
     const auto found = images_.find(key);
+    if (!queueMissing) return found == images_.end() ? QImage{} : found->second;
     if (found != images_.end()) {
         const auto used = std::find(recent_.begin(), recent_.end(), key);
         if (used != recent_.end() && used != recent_.begin()) recent_.splice(recent_.begin(), recent_, used);
@@ -93,7 +110,7 @@ size_t ThumbnailCache::cachedCount() const {
 bool ThumbnailCache::waitIdle(int timeoutMs) {
     std::unique_lock<std::mutex> lock(mutex_);
     return idle_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this] {
-        return (queue_.empty() && !busy_) || stopping_;
+        return (queue_.empty() && expired_.empty() && !busy_) || stopping_;
     });
 }
 
@@ -117,8 +134,26 @@ void ThumbnailCache::workerLoop() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             idle_.notify_all();
-            wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+            wake_.wait(lock, [this] { return stopping_ || !expired_.empty() || !queue_.empty(); });
             if (stopping_) break;
+            if (!expired_.empty()) {
+                std::set<QString> closing;
+                closing.swap(expired_);
+                busy_ = true;
+                lock.unlock();
+                if (closing.contains(QString{})) {
+                    decoders_.clear();
+                    decoderOrder_.clear();
+                } else {
+                    for (const auto& path : closing) {
+                        decoders_.erase(path);
+                        decoderOrder_.remove(path);
+                    }
+                }
+                lock.lock();
+                busy_ = false;
+                continue;
+            }
             // Newest first: what is on screen now.
             key = queue_.back();
             queue_.pop_back();
@@ -132,6 +167,7 @@ void ThumbnailCache::workerLoop() {
             std::lock_guard<std::mutex> lock(mutex_);
             busy_ = false;
             if (stopping_) break;
+            if (expired_.contains(QString{}) || expired_.contains(key.path)) continue;
             if (openFailed) {
                 failed_.insert(key.path);
             } else {
@@ -185,10 +221,10 @@ QImage ThumbnailCache::decode(const Key& key, bool& openFailed) {
     int scale = 1;
     while (scale < 8 && decoder->getHeight() / (scale * 2) >= key.height * 2) scale *= 2;
     decoder->setPlaybackQuality(scale);
-    double time = key.tenths / 10.0;
     const double duration = decoder->getDuration();
-    const double frame = decoder->getFps() > 1.0 ? 1.0 / decoder->getFps() : 1.0 / 30.0;
-    if (duration > 0.0) time = std::clamp(time, 0.0, std::max(0.0, duration - frame));
+    double time = key.sourceTime;
+    if (duration > 0.0 && time >= duration) time = decoder->frameBefore(duration);
+    else if (key.before) time = decoder->frameBefore(time);
     DecodedVideoFrame decoded;
     if (!decoder->decodeFrameAt(time, decoded) || decoded.rgbData.empty() || decoded.width <= 0 || decoded.height <= 0 ||
         decoded.rgbData.size() < static_cast<size_t>(decoded.width) * decoded.height * 3) {

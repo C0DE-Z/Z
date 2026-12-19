@@ -1,11 +1,3 @@
-// Functional tests on the real MainWindow: recovery after a crash, autosave,
-// saving and backups, damaged projects, missing media, undo/redo, the real
-// export dialog (encoders, cancel, failure, A/V sync), invalid data and
-// shutdown during background work.
-//
-// Test media is generated with the FFmpeg CLI into a temporary folder; the
-// test skips (exit 0 with [SKIP]) when FFmpeg is not available.
-
 #include "editor_harness.h"
 
 #include "core/appstate.h"
@@ -18,9 +10,9 @@
 #include <QDoubleSpinBox>
 #include <QRadioButton>
 #include "core/audiotimeline.h"
+#include "engine/audiovoice.h"
 #include "engine/waveformcache.h"
 #include "engine/thumbnailcache.h"
-#include "core/appstate.h"
 #include <QPushButton>
 #include "engine/glwidget.h"
 #include "engine/pluginmanager.h"
@@ -52,6 +44,9 @@
 #include <QPainter>
 #include <QTextStream>
 #include "media/exportencoder.h"
+#include "media/ffmpegprocess.h"
+#include "media/mediaexporter.h"
+#include "media/mediaimporter.h"
 #include "ui/components/timeline.h"
 #include "ui/thememanager.h"
 
@@ -83,11 +78,11 @@
 #include <QMouseEvent>
 #include <QProcess>
 #include <QProgressDialog>
+#include <QStatusBar>
 #include <QSettings>
 #include <QScrollBar>
 #include <QLayout>
 #include <QScrollArea>
-#include <QSlider>
 #include <QStandardPaths>
 #include <QTabWidget>
 #include <QTemporaryDir>
@@ -108,6 +103,12 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
+
+int testInteractionFlows(EditorHarness& h, const QString& dir, const QString& first, const QString& second, const QString& bad);
+int testCutShortcuts(EditorHarness& h, const QString& dir);
+int testCutContinuity(EditorHarness& h, const QString& dir, const QString& source, const QString& flash);
+QString editDemoByKeyboard(EditorHarness& h, const QString& source, const QString& saveAs);
+int testProductPolish(EditorHarness& h, const QString& dir, const QString& first, const QString& second);
 
 namespace {
 
@@ -146,7 +147,7 @@ bool ffmpeg(const QStringList& args, QByteArray* output = nullptr, int timeoutMs
 QJsonObject ffprobe(const QString& file) {
     QProcess process;
     process.start("ffprobe", {"-v", "error", "-count_frames", "-show_entries",
-        "stream=codec_type,codec_name,nb_read_frames,duration,width,height,color_space,color_primaries,color_transfer,color_range,r_frame_rate:format=duration",
+        "stream=codec_type,codec_name,pix_fmt,nb_read_frames,duration,width,height,color_space,color_primaries,color_transfer,color_range,r_frame_rate:format=duration",
         "-of", "json", file});
     if (!process.waitForFinished(120000)) return {};
     return QJsonDocument::fromJson(process.readAllStandardOutput()).object();
@@ -220,11 +221,12 @@ TimelineTrack track(int id, TimelineTrackType type = TimelineTrackType::Video) {
 }
 
 QString writeProjectFile(const QString& path, std::vector<TimelineTrack> tracks) {
-    Project::instance().clear();
-    Project::instance().getTracks() = std::move(tracks);
-    Project::instance().save(path.toStdString());
-    Project::instance().clear();
-    return path;
+    auto fixture = Project::instance();
+    fixture.clear();
+    fixture.getTracks() = std::move(tracks);
+    const bool saved = fixture.save(path.toStdString());
+    CHECK(saved, "write editor fixture without changing the open project");
+    return saved ? path : QString();
 }
 
 QString standardProject(const QString& dir, const Media& media) {
@@ -233,8 +235,6 @@ QString standardProject(const QString& dir, const Media& media) {
     v.clips.push_back(clip(media.flash, "b", 0.0, 6.0, 3.0));
     return writeProjectFile(dir + "/standard.json", {v});
 }
-
-// ------------------------------------------------------------ crash child
 
 int runCrashChild(const QString& workDir) {
     MainWindow window;
@@ -277,8 +277,6 @@ bool spawnCrashChild(const QString& self, const QString& workDir, const QString&
     std::printf("crash child exit code %d\n", child.exitCode());
     return child.exitCode() == 3 && QFileInfo::exists(workDir + "/expected.json");
 }
-
-// ------------------------------------------------------------ tests
 
 void testRecoveryAfterCrash(EditorHarness& h, const QString& self, const QString& workDir, const QString& project,
                             const QString& originalHash) {
@@ -332,8 +330,8 @@ void testAutosave(EditorHarness& h, const QString& dir, const Media& media) {
         CHECK(recovered == projectJson(), "snapshot equals the current project");
     }
     CHECK(h.saveStatusText().contains("recoverable"), "status shows the work is recoverable");
-    std::printf("autosave: serialize %.2f ms on UI thread, write %.2f ms in background\n",
-        h.lastAutosaveSerializeMs(), h.lastAutosaveWriteMs());
+    std::printf("autosave: capture %.2f ms on UI thread, serialize/write %.2f ms in background\n",
+        h.lastAutosaveCaptureMs(), h.lastAutosaveWriteMs());
     CHECK(h.saveProjectTo(project), "manual save");
     h.waitUntil([&] { return recoveryDir.entryList({QString("autosave-%1-*.json").arg(h.recovery()->sessionId())}, QDir::Files).isEmpty(); }, 5000);
     CHECK(recoveryDir.entryList({QString("autosave-%1-*.json").arg(h.recovery()->sessionId())}, QDir::Files).isEmpty(),
@@ -355,8 +353,11 @@ void testSaveFailureAndBackup(EditorHarness& h, const QString& dir, const Media&
     // Saving to an impossible location fails without touching anything.
     h.clearDialogLog();
     h.selectClip(0, 0);
+    CHECK(h.timeline()->primaryClip() == "a", "reselecting the left half replaces the previous right-half selection");
     h.scrub(0.5);
     h.cutAtPlayhead();
+    CHECK(Project::instance().getTracks().front().clips.size() == 4 && h.projectModified(),
+          "a second split on the reselected segment produces a new unsaved edit");
     const QByteArray before = fileHash(project);
     const bool ok = h.saveProjectTo(dir + "/no/such/folder/project.json");
     CHECK(!ok, "save to a missing folder fails");
@@ -373,6 +374,7 @@ void testSaveFailureAndBackup(EditorHarness& h, const QString& dir, const Media&
     h.scrub(0.25);
     h.cutAtPlayhead();
     CHECK(!h.saveProjectTo(readOnly), "save over a read-only file fails");
+    CHECK(h.projectModified(), "failed write to read-only file keeps cut unsaved");
     CHECK(fileHash(readOnly) == readOnlyBefore, "read-only file untouched");
     QFile::setPermissions(readOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     pass("Saves are atomic; failures explain themselves and keep the old file");
@@ -401,15 +403,69 @@ void testMissingAndCorruptMedia(EditorHarness& h, const QString& dir, const Medi
     h.clearDialogLog();
     CHECK(h.openProject(project), "project with missing media still opens");
     const QString log = h.dialogLog().join(" ");
+    auto* bin = h.window().findChild<QListWidget*>("mediaList");
+    int offline = 0;
+    if (bin) {
+        for (int i = 0; i < bin->count(); ++i) {
+            if (bin->item(i)->text().contains("Offline")) ++offline;
+        }
+    }
+    CHECK(offline == 2, "offline clips remain identifiable in the project after dismissing the warning");
     CHECK(log.contains("Missing"), "missing file reported");
     CHECK(log.contains("unreadable"), "corrupt file reported");
-    for (double t : {0.5, 2.5, 4.5, 1.0, 3.0, 5.0}) {
-        h.scrub(t);
+    if (bin && h.sourceMonitor()) {
+        const auto count = bin->count();
+        const QString restored = dir + "/does_not_exist.mp4";
+        auto& thumbs = ThumbnailCache::instance();
+        auto& waves = WaveformCache::instance();
+        const auto audioPath = restored.toStdString();
+        thumbs.thumbnail(restored, 0, 36);
+        waves.peaks(audioPath);
+        CHECK(thumbs.waitIdle(5000) && waves.waitIdle(5000) && thumbs.failed(restored) && waves.progress(audioPath) < 0,
+              "missing media is not decoded on every repaint");
+        CHECK(QFile::copy(media.tone, restored), "restore the missing source");
+        QString id;
+        for (int row = 0; row < count; ++row) {
+            if (bin->item(row)->toolTip().contains("does_not_exist.mp4")) {
+                id = bin->item(row)->data(Qt::UserRole).toString();
+                bin->setCurrentRow(row);
+                break;
+            }
+        }
+        if (!id.isEmpty()) h.keyPress(bin, Qt::Key_Return);
+        h.pump(85);
+        CHECK(!id.isEmpty() && h.sourceMonitor()->mediaId() == id.toStdString() && bin->count() == count &&
+              bin->currentItem() && !bin->currentItem()->text().contains("Offline"),
+              "Enter retries restored media without re-importing a duplicate");
+        thumbs.thumbnail(restored, 0, 36);
+        waves.peaks(audioPath);
+        CHECK(thumbs.waitIdle(5000) && !thumbs.thumbnail(restored, 0, 36, false).isNull(),
+              "restored media gets a new thumbnail");
+        CHECK(waves.waitIdle(5000) && waves.progress(audioPath) == 1.0,
+              "restored media gets a new waveform");
+        if (auto* inspector = h.window().findChild<QDockWidget*>("panelInspector")) inspector->raise();
+    }
+    for (double time : {0.5, 2.5, 4.5, 1.0, 3.0}) {
+        h.scrub(time);
         h.pump(50);
     }
+    auto* status = h.window().statusBar();
+    QStringList warnings;
+    const auto connection = QObject::connect(status, &QStatusBar::messageChanged, [&](const QString& message) {
+        if (message.contains("corrupt")) warnings.append(message);
+    });
+    h.scrub(5.0);
+    h.pump(80);
     h.togglePlayback();
     h.pump(1500);
     h.togglePlayback();
+    QObject::disconnect(connection);
+    CHECK(warnings.size() == 1 && warnings.first().contains("corrupt.mp4") &&
+          warnings.first().contains("Project") && !warnings.first().contains("m_corrupt"),
+          "one actionable warning identifies the actual offline file, not a decoder key");
+    h.scrub(0.5);
+    CHECK(h.waitUntil([&] { return !h.pendingPreview() && !status->currentMessage().contains("corrupt"); }, 3000),
+          "the offline warning clears on a good picture");
     pass("Missing and corrupt media are reported; the project stays usable");
 
     h.clearDialogLog();
@@ -418,6 +474,24 @@ void testMissingAndCorruptMedia(EditorHarness& h, const QString& dir, const Medi
     h.pump(300);
     CHECK(h.dialogLog().join(" ").contains("Import Failed"), "corrupt import reported");
     pass("Importing a corrupt file fails with a message");
+
+    auto* blank = h.action("&New Project");
+    CHECK(blank, "New Project action");
+    if (!blank) return;
+    h.markSaved();
+    blank->trigger();
+    h.pump(100);
+    auto& thumbs = ThumbnailCache::instance();
+    auto& waves = WaveformCache::instance();
+    CHECK(Project::instance().getTracks().empty(), "new sequence is empty");
+    CHECK(thumbs.waitIdle(5000) && thumbs.cachedCount() == 0, "new project drops prior thumbnails");
+    CHECK(waves.waitIdle(5000) && waves.progress((dir + "/does_not_exist.mp4").toStdString()) == 0.0,
+          "new project drops prior waveforms");
+    const auto oldSource = dir + "/does_not_exist.mp4";
+    const auto moved = dir + "/old-source.mp4";
+    CHECK(h.waitUntil([&] { return QFile::rename(oldSource, moved); }, 1500),
+          "source can be moved after closing the project");
+    pass("Starting a new project releases the previous sources and caches");
 }
 
 void testUndoRedo(EditorHarness& h, const QString& dir, const Media& media) {
@@ -508,18 +582,25 @@ struct ExportRequest {
     int cancelAfterMs = -1;      // cancel the progress dialog after this long
     int cancelAfterFrames = -1;  // or once this many frames are rendered (independent of machine speed)
     double loudnessTarget = std::numeric_limits<double>::quiet_NaN(); // NaN: no loudness normalization
-    QString* completeText = nullptr; // receives the Export Complete message
+    QString* completeText = nullptr;
+    bool alpha = false;
+    bool inspectControls = false;
+    bool compactSetup = false;
     QString preset;                  // export preset id (empty: leave the settings)
-    bool chapters = false;           // write markers as chapters
+    bool chapters = false;
+    MediaExporter::SpaceProbe availableBytes;
+    QSize resolution;
+    double fps = 0.0;
 };
 
-// Drives the real export dialog chain: settings dialog, (non-native) file
-// dialog, overwrite confirmation, progress, completion message.
 QStringList runExport(EditorHarness& h, const ExportRequest& request) {
+    const auto returnTime = h.playhead();
     QElapsedTimer progressClock;
+    int configs = 0;
+    int destinations = 0;
     h.setDialogHandler([&](QWidget* modal) {
         if (auto* fileDialog = qobject_cast<QFileDialog*>(modal)) {
-            // Type the path into the dialog's file name field, as a user would.
+            ++destinations;
             fileDialog->setDirectory(QFileInfo(request.output).absolutePath());
             if (auto* nameEdit = fileDialog->findChild<QLineEdit*>("fileNameEdit")) {
                 nameEdit->setText(QFileInfo(request.output).fileName());
@@ -540,55 +621,158 @@ QStringList runExport(EditorHarness& h, const ExportRequest& request) {
             }
             return true;
         }
-        if (auto* box = qobject_cast<QMessageBox*>(modal)) {
-            if (box->windowTitle() == "Export Complete") {
-                if (request.completeText) *request.completeText = box->text();
-                for (QAbstractButton* button : box->buttons()) {
-                    if (box->buttonRole(button) == QMessageBox::RejectRole) {
-                        button->click();
-                        return true;
-                    }
-                }
-            }
-            return false; // default policy (accept overwrite, record text)
-        }
+        if (qobject_cast<QMessageBox*>(modal)) return false;
         if (auto* dialog = qobject_cast<QDialog*>(modal)) {
             if (dialog->windowTitle() != "Export Video") return false;
-            for (QComboBox* combo : dialog->findChildren<QComboBox*>()) {
-                const int encoderIndex = combo->findData(static_cast<int>(request.encoder));
-                if (combo->itemText(0).startsWith("Auto") && encoderIndex >= 0) combo->setCurrentIndex(encoderIndex);
-                if (combo->itemText(0).startsWith("Source Resolution")) combo->setCurrentIndex(0);
-                if (combo->itemText(0).startsWith("Source Framerate")) combo->setCurrentIndex(0);
+            ++configs;
+            auto* expand = dialog->findChild<QPushButton*>("exportAdvanced");
+            auto* advanced = dialog->findChild<QWidget*>("advancedExportOptions");
+            auto* summary = dialog->findChild<QLabel*>("exportSummary");
+            CHECK(expand && advanced && summary && !advanced->isVisible() && summary->text().contains("fps"),
+                  "compact export summarizes advanced settings");
+            if (request.compactSetup) {
+                auto* preset = dialog->findChild<QComboBox*>("exportPreset");
+                auto* choose = dialog->findChild<QPushButton*>("chooseExportDestination");
+                if (preset) preset->setCurrentIndex(preset->findData("match"));
+                CHECK(preset && choose && advanced && !advanced->isVisible() && summary && summary->text().contains("640"),
+                      "sequence export needs no advanced controls");
+                if (choose) choose->click();
+                else dialog->reject();
+                return true;
             }
-            for (QCheckBox* box : dialog->findChildren<QCheckBox*>()) {
-                if (box->text().contains("Audio")) box->setChecked(request.audio);
-                if (box->text().contains("transparency")) box->setChecked(false);
+            if (expand && advanced) {
+                expand->click();
+                CHECK(advanced->isVisible(), "advanced settings available");
             }
+            auto* resolution = dialog->findChild<QComboBox*>("exportResolution");
+            auto* rate = dialog->findChild<QComboBox*>("exportFrameRate");
+            auto* encoder = dialog->findChild<QComboBox*>("exportEncoder");
+            auto* audio = dialog->findChild<QCheckBox*>("exportAudio");
+            auto* alpha = dialog->findChild<QCheckBox*>("exportAlpha");
+            CHECK(resolution && rate && encoder && audio && alpha, "all export controls available");
+            if (resolution) resolution->setCurrentIndex(request.resolution.isValid() ? resolution->findData(request.resolution) : 0);
+            if (rate) rate->setCurrentIndex(request.fps > 0.0 ? rate->findData(request.fps) : 0);
+            if (encoder) encoder->setCurrentIndex(encoder->findData(static_cast<int>(request.encoder)));
+            if (audio) audio->setChecked(request.audio);
+            if (alpha) alpha->setChecked(request.alpha);
             if (!request.preset.isEmpty()) {
                 if (auto* preset = dialog->findChild<QComboBox*>("exportPreset")) preset->setCurrentIndex(preset->findData(request.preset));
             }
             if (auto* chapters = dialog->findChild<QCheckBox*>("exportChapters")) chapters->setChecked(request.chapters);
-            if (!request.preset.isEmpty()) {
-                dialog->accept();
-                return true;
-            }
-            if (auto* normalize = dialog->findChild<QCheckBox*>("exportNormalizeLoudness")) {
+            auto* normalize = dialog->findChild<QCheckBox*>("exportNormalizeLoudness");
+            if (normalize && request.preset.isEmpty()) {
                 normalize->setChecked(!std::isnan(request.loudnessTarget));
                 if (auto* target = dialog->findChild<QDoubleSpinBox*>("exportLoudnessTarget")) {
                     if (!std::isnan(request.loudnessTarget)) target->setValue(request.loudnessTarget);
                 }
             }
-            dialog->accept();
+            if (expand && advanced) {
+                expand->click();
+                CHECK(!advanced->isVisible(), "collapse advanced without altering values");
+            }
+            if (summary) {
+                if (request.alpha) CHECK(summary->text().contains("ProRes 4444"), "transparency visible in summary");
+                if (request.chapters) CHECK(summary->text().contains("chapters"), "marker chapters visible in summary");
+                if (request.preset == "youtube1080") {
+                    CHECK(summary->text().contains("1920") && summary->text().contains("-14.0"), "updated resolution and loudness target");
+                }
+            }
+            auto* choose = dialog->findChild<QPushButton*>("chooseExportDestination");
+            if (choose) choose->click();
+            else dialog->reject();
             return true;
         }
         return false;
     });
     h.setDialogPolicy(EditorHarness::DialogPolicy::Accept);
     h.clearDialogLog();
-    h.exportVideo();
+    if (request.availableBytes) {
+        MediaExporter::exportVideo(&h.window(), "m_tone", h.currentProjectPath(), h.gl(),
+            [&](double) { h.scrub(returnTime); }, [&] { h.togglePlayback(); }, false, -1.0, -1.0,
+            QSize(640, 360), 30.0, [&](double time, QSize size, const auto&) { return h.prepareExport(time, size); },
+            {}, {}, request.availableBytes);
+    } else {
+        h.exportVideo();
+    }
+    CHECK(configs == 1 && destinations >= 1, "one setup and destination step");
+    CHECK(std::abs(h.playhead() - returnTime) < 1e-5, "export restores playhead");
+    auto* receipt = h.window().findChild<QToolButton*>("lastExport");
+    if (receipt && receipt->property("path").toString() == QFileInfo(request.output).absoluteFilePath()) {
+        if (request.completeText) *request.completeText = receipt->toolTip();
+        CHECK(receipt->isVisible() && receipt->menu() && receipt->toolTip().contains("Encoder:"), "nonmodal receipt with encoder and file actions");
+    } else if (request.inspectControls) {
+        CHECK(false, "completion receipt names published file");
+    }
+    if (request.inspectControls) {
+        std::printf("[UX] export: %d configuration, %d destination request(s), %lld other modal(s)\n", configs, destinations,
+                    static_cast<long long>(h.dialogLog().size()));
+    }
     h.setDialogHandler({});
     h.setDialogPolicy(EditorHarness::DialogPolicy::Discard);
     return h.dialogLog();
+}
+
+void testDemoRoundTrip(EditorHarness& h, const QString& dir, const QString& demo) {
+    const QString footage = dir + QStringLiteral("/Café & rehearsal #1.mp4");
+    const auto digest = fileHash(demo);
+    if (digest.isEmpty() || !QFile::copy(demo, footage) || !h.openProject(writeProjectFile(dir + "/blank-demo.json", {}))) {
+        CHECK(false, "prepare a private copy of the demo and an empty edit");
+        return;
+    }
+    const auto issue = editDemoByKeyboard(h, footage, dir + QStringLiteral("/Rough cut — café.json"));
+    if (!issue.isEmpty()) {
+        CHECK(false, qPrintable(issue));
+        return;
+    }
+    const auto saved = projectJson();
+    ExportRequest request;
+    request.output = dir + QStringLiteral("/Edited — café #1.mp4");
+    request.encoder = ExportEncoder::X264;
+    request.inspectControls = true;
+    request.fps = 30.0;
+    request.resolution = QSize(1280, 720);
+    CHECK(runExport(h, request).isEmpty(), "export the marked demo range without errors");
+    CHECK(saved == projectJson() && fileHash(footage) == digest, "export preserves the edit and source");
+    const auto streams = ffprobe(request.output)["streams"].toArray();
+    int frames = 0;
+    double audioSeconds = 0;
+    for (const auto& item : streams) {
+        const auto stream = item.toObject();
+        if (stream["codec_type"] == "audio") audioSeconds = stream["duration"].toString().toDouble();
+        if (stream["codec_type"] == "video") {
+            frames = stream["nb_read_frames"].toString().toInt();
+            CHECK(stream["width"].toInt() == 1280 && stream["height"].toInt() == 720, "demo resolution");
+        }
+    }
+    std::printf("[DEMO] %d frames, %.3f seconds of audio\n", frames, audioSeconds);
+    CHECK(frames == 120 && std::abs(audioSeconds - 4.0) < 0.04, "marked demo duration and audio length");
+    if (!frames) return;
+    const auto sample = [](const QString& path, int time) {
+        QByteArray rgb;
+        if (!ffmpeg({"-i", path, "-ss", QString::number(time), "-an", "-frames:v", "1", "-vf", "scale=80:45:flags=area",
+                     "-pix_fmt", "rgb24", "-f", "rawvideo", "-"}, &rgb)) return QByteArray();
+        return rgb;
+    };
+    // Before the cut the image must match; afterwards it must come from
+    // four seconds later in the source, with Invert applied exactly once.
+    for (int second : {1, 3}) {
+        const auto reference = sample(footage, second == 1 ? 1 : 7);
+        const auto encoded = sample(request.output, second);
+        if (encoded.size() != 80 * 45 * 3 || encoded.size() != reference.size()) {
+            CHECK(false, "sample the re-decoded demo frames");
+            continue;
+        }
+        double error = 0;
+        for (qsizetype i = 0; i < encoded.size(); ++i) {
+            const int original = static_cast<unsigned char>(reference[i]);
+            const int expected = second == 1 ? original : 255 - original;
+            error += std::abs(static_cast<unsigned char>(encoded[i]) - expected);
+        }
+        error /= encoded.size();
+        std::printf("[DEMO] Frame at %ds: mean RGB error %.2f / 255\n", second, error);
+        CHECK(error < 18.0, "encoded content matches the selected take and its effect");
+    }
+    h.setMarks(-1.0, -1.0);
 }
 
 // First bright frame (video) and first loud sample (audio) of an export.
@@ -620,6 +804,139 @@ bool flashAndBeep(const QString& file, double& flashTime, double& beepTime) {
     return flashTime >= 0.0 && beepTime >= 0.0;
 }
 
+void testReverseMovie(EditorHarness& h, const QString& dir, const Media& media) {
+    auto video = track(1);
+    auto sound = track(2, TimelineTrackType::Audio);
+    video.clips.push_back(clip(media.flash, "picture", 0, 6, 0));
+    sound.clips.push_back(clip(media.flash, "beep", 0, 6, 0));
+    video.clips[0].linkId = sound.clips[0].linkId = "flash-sync";
+    const auto original = fileHash(media.flash);
+    if (!h.openProject(writeProjectFile(dir + "/reverse-source.json", {video, sound}))) {
+        CHECK(false, "open linked flash and beep source");
+        return;
+    }
+    h.setMarks(-1.0, -1.0);
+    h.timeline()->setSelection({"picture", "beep"}, "picture");
+    h.setDialogHandler([](QWidget* widget) {
+        auto* dialog = qobject_cast<QDialog*>(widget);
+        if (!dialog || !dialog->windowTitle().startsWith("Clip Speed")) return false;
+        for (auto* box : dialog->findChildren<QCheckBox*>()) {
+            if (box->text().startsWith("Reverse") && !box->isChecked()) box->click();
+        }
+        dialog->accept();
+        return true;
+    });
+    h.editCommand("speed");
+    h.setDialogHandler({});
+    h.pump(50);
+    for (const double time : {2.0, 119.0 / 30.0}) {
+        h.scrub(time);
+        h.cutAction()->trigger();
+        h.pump(35);
+    }
+    const auto saved = dir + "/reverse-cuts.json";
+    CHECK(h.saveProjectTo(saved) && h.openProject(saved), "reopen linked reverse cuts");
+    const auto& tracks = Project::instance().getTracks();
+    for (const auto& row : tracks) {
+        CHECK(row.clips.size() == 3 && std::all_of(row.clips.begin(), row.clips.end(), [](const auto& c) {
+            return c.speed.reverse && !c.linkId.empty();
+        }), "both reversed streams kept the two linked edits");
+    }
+    const auto edit = projectJson();
+    ExportRequest request;
+    request.encoder = ExportEncoder::X264;
+    request.output = dir + "/reverse-cuts.mp4";
+    request.fps = 30.0;
+    CHECK(runExport(h, request).isEmpty(), "export reversed edit through the dialog");
+    CHECK(edit == projectJson() && fileHash(media.flash) == original, "reverse export leaves project and original unchanged");
+    const auto brightness = [](const QString& source) {
+        QByteArray result;
+        CHECK(ffmpeg({"-i", source, "-an", "-vf", "scale=1:1:flags=area", "-fps_mode", "passthrough",
+                      "-pix_fmt", "gray", "-f", "rawvideo", "-"}, &result), "decode frame brightness with FFmpeg");
+        return result;
+    };
+    const auto reference = brightness(media.flash);
+    const auto output = brightness(request.output);
+    CHECK(reference.size() == 180 && output.size() == reference.size(), "six seconds of video with no lost or duplicate frames");
+    int mismatches = 0;
+    for (qsizetype i = 0; i < std::min(reference.size(), output.size()); ++i) {
+        const bool white = static_cast<unsigned char>(output[i]) > 128;
+        if (white != (static_cast<unsigned char>(reference[reference.size() - i - 1]) > 128)) ++mismatches;
+    }
+    double flash = -1.0, beep = -1.0;
+    CHECK(flashAndBeep(request.output, flash, beep), "decode the reversed flash and tone");
+    double audioDuration = -1.0;
+    for (const auto& stream : ffprobe(request.output)["streams"].toArray()) {
+        if (stream.toObject()["codec_type"] == "audio") audioDuration = stream.toObject()["duration"].toString().toDouble();
+    }
+    std::printf("[REVERSE MOVIE] %lld frames, %d brightness mismatches, audio %.4f s, flash %.4f s, beep %.4f s\n",
+                static_cast<long long>(output.size()), mismatches, audioDuration, flash, beep);
+    CHECK(!mismatches && std::abs(audioDuration - 6.0) < 0.04, "reversed video matches the source frame by frame and has full audio");
+    CHECK(std::abs(beep - 3.9) < 0.01 && std::abs(flash - beep) < 0.034, "beep within one video frame of the reversed flash");
+    h.markSaved();
+}
+
+void testExportFaults(EditorHarness& h, const QString& dir, const Media& media) {
+    int checks = 0;
+    const bool probed = ExportEncoding::resolveNvenc(ExportEncoder::Auto, false, FFmpegProcess::executable(), [&] {
+        ++checks;
+        return true;
+    });
+    CHECK(!probed && checks == 1, "hardware check can be cancelled without caching a failed probe");
+    const auto source = dir + "/offline-sound.mp4";
+    auto video = track(1);
+    video.clips.push_back(clip(media.tone, "picture", 0.0, 1.0, 0.0));
+    auto audio = track(2, TimelineTrackType::Audio);
+    audio.clips.push_back(clip(source, "sound", 0.0, 1.0, 0.0));
+    const auto project = writeProjectFile(dir + "/faults.json", {video, audio});
+    CHECK(h.openProject(project), "open with missing audio");
+    h.setMarks(-1.0, -1.0);
+    ExportRequest request;
+    request.encoder = ExportEncoder::X264;
+    request.output = dir + "/protected.mp4";
+    const auto partial = dir + "/protected.partial.mp4";
+    CHECK(QFile::copy(media.flash, request.output), "stage unrelated existing destination");
+    const auto original = fileHash(request.output);
+    const auto intact = [&] {
+        return fileHash(request.output) == original && !QFileInfo::exists(partial);
+    };
+    const auto refused = runExport(h, request).join(' ');
+    CHECK(refused.contains("audio", Qt::CaseInsensitive) && refused.contains("offline-sound") && intact(),
+          "missing audio explained; original destination kept");
+    auto segments = AudioTimeline::build(Project::instance().getTracks(), Project::instance().mediaDurations());
+    int delivered = 0;
+    const bool mixed = renderSoundtrack(segments, 48000, 4096, 1.0f, [&](const float*, int frames) {
+        delivered += frames;
+        return true;
+    });
+    CHECK(!mixed && delivered == 0, "offline mix rejects a source lost after preflight rather than writing silence");
+    request.audio = false;
+    request.output = dir + "/without-sound.mp4";
+    runExport(h, request);
+    CHECK(ffprobe(request.output)["streams"].toArray().size() == 1, "explicit video-only export still works");
+    CHECK(QFile::copy(media.tone, source) && h.openProject(project), "restore audio source and reopen");
+    request.output = dir + "/protected.mp4";
+    request.audio = true;
+    for (int failAt : {1, 2}) {
+        int probes = 0;
+        request.availableBytes = [&](const QString&) -> qint64 {
+            return ++probes < failAt ? std::numeric_limits<qint64>::max() : 0;
+        };
+        const auto messages = runExport(h, request).join(' ');
+        CHECK(probes == failAt && messages.contains("Disk Full") && intact(),
+              "no space before or after audio rendering: no discarded destination or partial video");
+        request.availableBytes = {};
+    }
+    request.resolution = QSize(1280, 720);
+    request.fps = 24.0;
+    runExport(h, request);
+    const auto streams = ffprobe(request.output)["streams"].toArray();
+    const auto picture = streams.isEmpty() ? QJsonObject() : streams.at(0).toObject();
+    CHECK(streams.size() == 2 && fileHash(request.output) != original && picture["width"].toInt() == 1280 &&
+          picture["height"].toInt() == 720 && picture["nb_read_frames"].toString().toInt() == 24,
+          "recovered source renders both streams at the chosen size and frame rate");
+}
+
 void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) {
     // Edited timeline: the flash/beep (source 2.0 s) is placed at timeline 0.5 s.
     TimelineTrack v = track(1);
@@ -634,6 +951,8 @@ void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) 
     for (const Case& c : {Case{"nvenc", ExportEncoder::Nvenc}, Case{"x264", ExportEncoder::X264}}) {
         ExportRequest request;
         request.encoder = c.encoder;
+        request.inspectControls = true;
+        h.scrub(1.0);
         request.output = outDir + QString("/edited_%1.mp4").arg(c.name);
         QElapsedTimer timer;
         timer.start();
@@ -677,6 +996,52 @@ void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) 
     }
     pass("Export dialog: NVENC and x264, frame count, colour tags, A/V sync after an edit");
 
+    auto* previous = h.window().findChild<QToolButton*>("lastExport");
+    const auto previousPath = previous ? previous->property("path").toString() : QString();
+    ExportRequest protectedClip;
+    protectedClip.output = media.flash;
+    const auto sourceHash = fileHash(media.flash);
+    const auto blocked = runExport(h, protectedClip);
+    CHECK(blocked.join(' ').contains("Choose Another Name") && fileHash(media.flash) == sourceHash,
+          "source media cannot be overwritten by an export");
+    ExportRequest wrongContainer;
+    wrongContainer.alpha = true;
+    wrongContainer.output = outDir + "/wrong-alpha.mp4";
+    const auto unsupported = runExport(h, wrongContainer);
+    CHECK(unsupported.join(' ').contains("Check Video Format") && !QFileInfo::exists(wrongContainer.output),
+          "alpha cannot silently fall back to opaque MP4");
+    CHECK(previous && previous->property("path").toString() == previousPath,
+          "rejected export never replaces the last success message");
+    h.setMarks(1.0, 1.34);
+    ExportRequest partial;
+    partial.encoder = ExportEncoder::X264;
+    partial.output = outDir + "/partial-frame.mp4";
+    CHECK(runExport(h, partial).isEmpty(), "export range ending between frames");
+    const auto tail = ffprobe(partial.output).value("streams").toArray().at(0).toObject();
+    CHECK(tail["nb_read_frames"].toString().toInt() == 11, "last frame starting inside the range is included");
+    h.setMarks(0.0, 0.4);
+    ExportRequest alpha;
+    alpha.audio = false;
+    alpha.alpha = true;
+    alpha.output = outDir + "/alpha.mov";
+    auto& transform = Project::instance().getTracks()[0].clips[0].transform;
+    const auto oldTransform = transform;
+    transform.set(ClipTransform::Opacity, 50.0, 0.0);
+    runExport(h, alpha);
+    transform = oldTransform;
+    const auto video = ffprobe(alpha.output).value("streams").toArray().at(0).toObject();
+    CHECK(video["codec_name"].toString() == "prores" && video["pix_fmt"].toString().startsWith("yuva") &&
+          video["nb_read_frames"].toString().toInt() == 12, "alpha exports 12 frames to MOV with a transparent-capable pixel format");
+    QByteArray alphas;
+    const bool readAlpha = ffmpeg({"-i", alpha.output, "-frames:v", "1", "-vf", "alphaextract,scale=4:4",
+                                    "-pix_fmt", "gray", "-f", "rawvideo", "-"}, &alphas);
+    const auto value = alphas.size() == 16 ? static_cast<unsigned char>(alphas[5]) : -1;
+    std::printf("[UX] alpha check: %s %s frames=%s sample=%d\n", qPrintable(video["codec_name"].toString()),
+                qPrintable(video["pix_fmt"].toString()), qPrintable(video["nb_read_frames"].toString()), value);
+    CHECK(readAlpha && std::abs(value - 128) <= 3, "ProRes MOV reads back half opacity");
+    h.setMarks(-1.0, -1.0);
+    pass("Protected source, explicit transparency and nonmodal export receipt");
+
     // Cancel while rendering, with an existing file at the destination.
     const QString existing = outDir + "/existing.mp4";
     QFile::copy(media.tone, existing);
@@ -686,11 +1051,44 @@ void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) 
     cancel.output = existing;
     // Mid-render: once some frames are encoded (a fixed delay raced fast exports).
     cancel.cancelAfterFrames = 10;
+    const auto previewChoice = h.qualityCombo()->currentIndex();
+    auto& engine = VideoEngine::instance();
+    const bool async = engine.isAsyncDecodeEnabled();
+    const bool logging = AppLogging::enabled();
+    h.qualityCombo()->setCurrentIndex(2);
+    h.scrub(0.5);
+    CHECK(h.waitUntil([&] { return h.gl()->getLastFrameWidth() == 160 && !h.pendingPreview(); }, 3000),
+          "quarter-quality preview before exporting");
     const QStringList cancelDialogs = runExport(h, cancel);
-    CHECK(cancelDialogs.join(" ").contains("Export Canceled"), "cancel acknowledged");
+    CHECK(!cancelDialogs.join(" ").contains("Export Canceled") &&
+          h.window().statusBar()->currentMessage().contains("Export canceled"), "cancel acknowledged without an extra prompt");
     CHECK(fileHash(existing) == existingHash, "cancel keeps the file that was going to be overwritten");
     CHECK(!QFileInfo::exists(outDir + "/existing.partial.mp4"), "cancel leaves no partial file");
+    CHECK(h.waitUntil([&] { return h.gl()->getLastFrameWidth() == 160 && !h.pendingPreview(); }, 3000) &&
+          engine.playbackQuality() == 4 && !engine.isExportPrefetchEnabled() &&
+          engine.isAsyncDecodeEnabled() == async && AppLogging::enabled() == logging,
+          "cancel restores quarter preview pixels, decoder and logging");
     pass("Cancelling an export keeps existing files and leaves nothing behind");
+    h.setMarks(0.0, 0.5);
+    ExportRequest replacement;
+    replacement.encoder = ExportEncoder::X264;
+    replacement.output = existing;
+    runExport(h, replacement);
+    CHECK(h.waitUntil([&] { return h.gl()->getLastFrameWidth() == 160 && !h.pendingPreview(); }, 3000) &&
+          engine.playbackQuality() == 4 && !engine.isExportPrefetchEnabled() &&
+          engine.isAsyncDecodeEnabled() == async && AppLogging::enabled() == logging,
+          "publication restores quarter preview pixels, decoder and logging");
+    h.qualityCombo()->setCurrentIndex(previewChoice);
+    const auto replaced = ffprobe(existing)["streams"].toArray().at(0).toObject();
+    CHECK(fileHash(existing) != existingHash && replaced["nb_read_frames"].toString().toInt() == 15,
+          "a confirmed replacement publishes a complete file");
+    const auto collision = outDir + "/existing.partial.mp4";
+    CHECK(QFile::copy(media.tone, collision), "reserve competing filename");
+    const auto old = fileHash(existing);
+    const auto refused = runExport(h, replacement);
+    CHECK(refused.join(' ').contains("Export Failed") && old == fileHash(existing) && fileHash(collision) == fileHash(media.tone),
+          "a colliding work file is never truncated");
+    h.setMarks(-1.0, -1.0);
 
     // Failure: the temporary output name is blocked by a folder.
     QDir().mkpath(outDir + "/blocked.partial.mp4");
@@ -703,9 +1101,6 @@ void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) 
     CHECK(!QFileInfo::exists(outDir + "/blocked.mp4"), "no output on failure");
     pass("A failing export explains itself and writes nothing");
 
-    // Retimed export: a linked pair at 2x, the audio time-stretched. The
-    // flash and the beep (both at source 2.0 s) must land at 1.0 s, with
-    // 90 frames and 3.0 s of audio.
     {
         TimelineTrack vt = track(1);
         TimelineTrack at = track(2, TimelineTrackType::Audio);
@@ -792,9 +1187,86 @@ void testInvalidData(EditorHarness& h, const QString& dir, const Media& media) {
     pass("Broken shader, extreme parameters and degenerate masks do not crash");
 }
 
-// A preview-quality change while a frame is still being decoded at the old
-// scale: that frame must not be cached (it was served as the current frame
-// indefinitely before), and the new-scale frame must appear.
+void testTransitionGap(EditorHarness& h, const QString& dir, const Media& media) {
+    TimelineTrack video = track(1);
+    video.clips = {clip(media.tone, "a", 0.0, 1.5, 0.0), clip(media.tone, "b", 2.0, 1.5, 1.5),
+                   clip(media.flash, "after-gap", 0.0, 1.0, 4.0)};
+    ProjectTransition dissolve;
+    dissolve.id = "blend";
+    dissolve.pluginId = "cross_dissolve";
+    dissolve.leftClipId = "a";
+    dissolve.rightClipId = "b";
+    dissolve.cutTime = 1.5;
+    video.transitions.push_back(dissolve);
+    CHECK(h.openProject(writeProjectFile(dir + "/gap.json", {video})), "transition project opens");
+    const auto preview = [&](double time) {
+        h.scrub(time);
+        CHECK(h.waitUntil([&] { return !h.pendingPreview(); }, 4000), "preview settles");
+        h.gl()->renderFrameNow();
+        const auto image = h.gl()->grabRenderedFrame();
+        CHECK(!image.isNull(), "read back program monitor");
+        return image.isNull() ? -1 : image.pixelColor(image.width() / 2, image.height() / 2).value();
+    };
+    const int blend = preview(1.5);
+    const int gap = preview(3.5);
+    CHECK(blend > 60 && gap == 0 && std::isnan(h.gl()->displayedSourceTimestamp()),
+          "seeking from a transition into a gap clears both pictures and the displayed PTS");
+    const auto output = [&](double time) {
+        std::vector<uint8_t> pixels;
+        if (!h.prepareExport(time).isEmpty() || !h.gl()->renderExportFrame(160, 90, pixels)) return -1;
+        int peak = 0;
+        for (size_t i = 0; i < pixels.size(); ++i) {
+            if (i % 4 != 3) peak = std::max(peak, int(pixels[i]));
+        }
+        return peak;
+    };
+    const int exportBlend = output(1.5);
+    const int exportGap = output(3.5);
+    std::printf("[AUDIT] Transition to gap: preview center %d -> %d, output RGB peak %d -> %d\n",
+                blend, gap, exportBlend, exportGap);
+    CHECK(exportBlend > 60 && exportGap == 0, "no stale transition in the exported gap");
+    CHECK(preview(0.5) > 60, "seeking back restores the clip");
+    pass("Transition to empty timeline in preview and export");
+}
+
+void testNewDecoderQuality(EditorHarness& h, const QString& dir, const Media& media) {
+    VideoDecoder preloaded;
+    CHECK(preloaded.openFile(media.tone.toStdString(), true, false) && preloaded.hasAudioStream(),
+          "decoder audio metadata available");
+    const auto samples = preloaded.sharedAudioSamples();
+    CHECK(samples && !samples->empty() && preloaded.getAudioSamples().size() == samples->size(),
+          "explicit audio preload still works without an idle second codec");
+    preloaded.close();
+    CHECK(!preloaded.hasAudioStream() && preloaded.sharedAudioSamples()->empty() && !samples->empty(),
+          "closed decoder releases its reference without invalidating old readers");
+    const int previous = h.qualityCombo()->currentIndex();
+    h.qualityCombo()->setCurrentIndex(2);
+    CHECK(h.openProject(standardProject(dir, media)), "reopen while quarter preview is selected");
+    h.scrub(0.5);
+    CHECK(h.waitUntil([&] { return !h.pendingPreview() && h.gl()->getLastFrameWidth() == 160; }, 6000),
+          "reopened preview displays the first quarter-resolution frame");
+    const int actual = h.gl()->getLastFrameWidth();
+    std::printf("[AUDIT] Reopen at quarter preview: %d pixels wide\n", actual);
+    CHECK(actual == 160, "replacement decoder inherits quarter preview without reselecting the menu");
+    h.qualityCombo()->setCurrentIndex(previous);
+    h.pump(90);
+
+    VideoDecoder decoder;
+    CHECK(decoder.openFile(media.tone.toStdString(), false, false), "open reference frame source");
+    decoder.setPlaybackQuality(7);
+    decoder.setOpticalSmear(true, 0.25, 0.0, 0.0, 0.0);
+    DecodedVideoFrame first, held, masked;
+    CHECK(decoder.decodeFrameAt(0, first) && decoder.decodeFrameAt(0, held), "repeat smear frame");
+    CHECK(held.width == first.width && held.height == first.height && held.rgbData == first.rgbData &&
+          held.rgbData.size() == static_cast<size_t>(held.width) * held.height * 3,
+          "a held frame matches its even-sized output buffer after downscaling");
+    decoder.setCaptureBase(true);
+    CHECK(decoder.decodeFrameAt(0, masked) && masked.baseRgb == first.rgbData,
+          "enabling a mask on a held frame supplies its clean input");
+    pass("Quality inheritance, repeated frames and source-mask changes");
+}
+
+// A decode at the old scale must not re-enter the cache after a quality change.
 void testQualitySwitchDuringDecode(EditorHarness& h, const QString& dir) {
     const QString uhd = dir + "/uhd.mp4";
     // One keyframe for 2 s of 4K: decoding the frame at 1.9 s takes ~57
@@ -828,9 +1300,45 @@ void testQualitySwitchDuringDecode(EditorHarness& h, const QString& dir) {
     pass("Preview quality change during an in-flight decode never serves the old resolution");
 }
 
-// The two datamosh styles share the packet engine but are separate effects
-// with their own names and defaults; legacy and modern logic effects are
-// separate too (the GPU versions used to share the CPU ids and never ran).
+void testAdaptivePreview(EditorHarness& h, const QString& dir, const Media& media) {
+    const int previous = h.qualityCombo()->currentIndex();
+    h.qualityCombo()->setCurrentIndex(3);
+    CHECK(h.qualityCombo()->currentText() == "Adaptive", "Adaptive in the preview selector");
+    CHECK(h.openProject(standardProject(dir, media)), "open adaptive preview project");
+    h.scrub(0.5);
+    CHECK(h.waitUntil([&] { return !h.pendingPreview() && h.gl()->getLastFrameWidth() == 640; }, 4000), "initial full decode");
+    h.pump(80);
+    const auto full = h.gl()->previewRenderSize();
+    const auto sample = [&](int count, int advance, double ms) {
+        for (int i = 0; i < count; ++i) h.pacingSample(advance, 30, ms);
+    };
+    sample(15, 1, 40);
+    CHECK(h.gl()->previewRenderSize() == full, "paused monitor stays full");
+    std::vector<uint8_t> original, current;
+    CHECK(h.gl()->renderExportFrame(640, 360, original) && original.size() == 640 * 360 * 4, "full GL reference");
+    h.togglePlayback();
+    sample(1, 1, 60);
+    CHECK(h.gl()->previewRenderSize() == full, "ignore single late sample");
+    sample(14, 1, 35);
+    CHECK(h.gl()->previewRenderSize().width() == full.width() / 2, "sustained submission cost cuts preview size");
+    sample(5, 3, 3);
+    CHECK(h.gl()->previewRenderSize().width() == full.width() / 4 && VideoEngine::instance().playbackQuality() == 1,
+          "dropped slots reduce render size again, not the decoder");
+    h.gl()->renderFrameNow();
+    CHECK(h.gl()->renderExportFrame(640, 360, current) && current == original,
+          "full-size offscreen GL bytes identical while Adaptive uses quarter preview");
+    sample(74, 1, 2);
+    CHECK(h.gl()->previewRenderSize().width() == full.width() / 4, "avoid oscillating on a brief recovery");
+    sample(1, 1, 2);
+    CHECK(h.gl()->previewRenderSize().width() == full.width() / 2, "restore a step after five stable windows");
+    h.togglePlayback();
+    h.pump(100);
+    CHECK(h.gl()->previewRenderSize() == full, "pause restores full preview");
+    h.qualityCombo()->setCurrentIndex(previous);
+    h.markSaved();
+    pass("Adaptive GL preview, hysteresis and unchanged offscreen export");
+}
+
 void testEffectVariants(EditorHarness& h, const QString& dir, const Media& media) {
     CHECK(h.openProject(standardProject(dir, media)), "open");
     h.selectClip(0, 0);
@@ -916,8 +1424,6 @@ void testShutdownDuringWork(EditorHarness& h, const QString& dir, const Media& m
 } // namespace
 
 
-// ------------------------------------------------------------ editing systems overhaul
-
 double clipStart(const std::string& id) {
     for (const auto& t : Project::instance().getTracks())
         for (const auto& c : t.clips)
@@ -944,10 +1450,13 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
 
     // Dragging one side moves both, in sync, as one undo step.
     const QPoint from = h.clipPoint(0, 0, 1.0);
-    h.drag(tl, from, from + QPoint(60, 0), Qt::ShiftModifier); // Shift: no snapping
+    // A one-second drag at the actual zoom, including after a fitted first import.
+    const int oneSecondPx = static_cast<int>(std::lround(tl->scale()));
+    h.drag(tl, from, from + QPoint(oneSecondPx, 0), Qt::ShiftModifier); // Shift: no snapping
     h.pump(100);
     const double moved = clipStart("v") - 1.0;
-    CHECK(moved > 0.5 && std::abs(clipStart("va") - clipStart("v")) < 1e-9, "linked pair moved together");
+    CHECK(std::abs(moved - 1.0) <= 1.0 / tl->scale() && std::abs(clipStart("va") - clipStart("v")) < 1e-9,
+          "linked pair moved one second together to within a pixel");
     h.undo()->trigger();
     h.pump(100);
     CHECK(std::abs(clipStart("v") - 1.0) < 1e-9 && std::abs(clipStart("va") - 1.0) < 1e-9, "one undo restores the pair");
@@ -1036,9 +1545,6 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
     pass("Timeline linking, multi-selection, group move, clipboard, undo, persistence");
 }
 
-// Audio on the timeline, driven like a user: waveform, fade handles, the
-// volume line and keyframes, track header controls, the speed dialog with
-// linked audio, the speed curve, undo, save/load, and what playback hears.
 void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v = track(1);
     TimelineTrack a = track(2, TimelineTrackType::Audio);
@@ -1315,8 +1821,6 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
               r->gainKeys[0].smooth && r->preservePitch && tl->trackHeight(1) == Timeline::kAudioTrackHeight + 30,
               "fades, keyframes, pitch mode and track height survive save and reopen");
     }
-    // Sticky header: scrolled sideways, the header column stays at the view's
-    // left edge and clicks there reach the header, not the clip underneath.
     if (auto* scroll = qobject_cast<QScrollArea*>(tl->parentWidget() ? tl->parentWidget()->parentWidget() : nullptr)) {
         for (int i = 0; i < 22; ++i) tl->zoomIn();
         h.pump(150);
@@ -1421,11 +1925,8 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
 }
 
 void testShortcutTooltips(EditorHarness& h) {
-    QPushButton* cutButton = nullptr;
-    for (QPushButton* button : h.window().findChildren<QPushButton*>()) {
-        if (button->text() == "Cut Clip") cutButton = button;
-    }
-    CHECK(cutButton != nullptr, "Cut Clip button exists");
+    auto* cutButton = h.window().findChild<QToolButton*>("splitAtPlayhead");
+    CHECK(cutButton != nullptr, "Timeline Split button exists");
     if (!cutButton) return;
     auto& sm = ShortcutManager::instance();
     const QKeySequence original = sm.getShortcut("edit.cut_clip");
@@ -1474,11 +1975,7 @@ void testAudioPlaybackInEditor(EditorHarness& h, const QString& dir, const Media
     pass("Audio plays inside the editor (mixed timeline clips)");
 }
 
-// Opt-in diagnostic (Z_EDITOR_TESTS=audiodiag), not part of the default run.
-// Repeats the scenario of testAudioPlaybackInEditor and timestamps every
-// underrun against the moment Play was pressed, with the audio position at
-// that moment. Z_AUDIO_TRIALS sets the repetitions (default 10) and
-// Z_AUDIO_SETTLE_MS a pause between the scrub and Play (the test uses none).
+// Z_EDITOR_TESTS=audiodiag; adjust Z_AUDIO_TRIALS and Z_AUDIO_SETTLE_MS to reproduce underruns.
 static void diagnoseAudioUnderruns(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v = track(1);
     TimelineTrack a = track(2, TimelineTrackType::Audio);
@@ -1564,6 +2061,7 @@ static void testPointMotion(EditorHarness& h, const QString& dir) {
     auto* cancel = h.window().findChild<QPushButton*>("cancelScan");
     auto* pause = h.window().findChild<QPushButton*>("pauseScan");
     auto* status = h.window().findChild<QLabel*>("pointStatus");
+    const auto initialHint = status->text();
     for (bool backwards : {false, true}) {
         h.createMask();
         auto& masks = Project::instance().getTracks().front().clips.front().masks;
@@ -1590,6 +2088,22 @@ static void testPointMotion(EditorHarness& h, const QString& dir) {
         std::printf("[INFO] point max error %.2f px\n", worst);
         CHECK(worst <= 3.0, "point follows known motion within three pixels");
     }
+    h.createMask();
+    auto* forward = h.window().findChild<QPushButton*>("followForward");
+    CHECK(forward && forward->isEnabled(), "forward tracking available");
+    if (forward) forward->click();
+    CHECK(cancel->isEnabled(), "tracking started before track lock");
+    pause->click();
+    h.timeline()->trackToggleRequested(0, "lock");
+    const auto locked = projectJson();
+    const auto history = AppState::instance().undoStepNames();
+    pause->click();
+    CHECK(h.waitUntil([&] { return !cancel->isEnabled(); }, 15000), "tracking finishes after lock");
+    CHECK(status->text().contains("locked", Qt::CaseInsensitive) && projectJson() == locked &&
+          history == AppState::instance().undoStepNames(), "lock during tracking rejects late keys and preserves history");
+    h.markSaved();
+    CHECK(h.openProject(dir + "/point.json"), "reopen point project");
+    CHECK(status->text() == initialHint, "project switch clears previous tracking result");
     pass("testPointMotion");
 }
 #endif
@@ -1600,9 +2114,9 @@ static void measureAnalysis(EditorHarness& h, const QString& dir, const QString&
     trackVideo.clips.push_back(clip(input, "long-run", start, length, 0));
     CHECK(h.openProject(writeProjectFile(dir + "/long.json", {trackVideo})), "open analysis fixture");
     h.selectClip(0,0);
-    auto* mode = h.window().findChild<QCheckBox*>("scanEveryFrame");
+    auto* mode = h.window().findChild<QComboBox*>("scanSampling");
     auto* run = h.window().findChild<QPushButton*>("scanEntireClip");
-    mode->setChecked(true);
+    mode->setCurrentIndex(mode->findData(0));
     h.pump(500);
     h.clearPaints();
     h.startHeartbeat();
@@ -1650,7 +2164,7 @@ static void measureAnalysis(EditorHarness& h, const QString& dir, const QString&
     if (qEnvironmentVariableIsSet("Z_EXPECT_SCAN_COUNT")) {
         CHECK(rows.size() == qEnvironmentVariableIntValue("Z_EXPECT_SCAN_COUNT"), "all requested source frames scanned");
     }
-    mode->setChecked(false);
+    mode->setCurrentIndex(mode->findData(100));
     pass("measureAnalysis");
 }
 
@@ -1688,6 +2202,60 @@ static void testScanPages() {
     pass("testScanPages");
 }
 
+static void testPresentationIntervals(EditorHarness& h, const QString& dir) {
+    const QString source = dir + "/presentation.mp4";
+    CHECK(ffmpeg({"-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3", "-vf",
+                  "select='lt(n,30)+gte(n,30)*not(mod(n,3))'", "-fps_mode", "vfr", "-c:v", "libx264", "-bf", "3",
+                  "-g", "60", source}), "generate VFR B-frame reference source");
+    auto row = track(1);
+    row.clips.push_back(clip(source, "vfr-pts", 0, 2.95, 0));
+    CHECK(h.openProject(writeProjectFile(dir + "/presentation.json", {row})), "open VFR media");
+    h.pump(120);
+    VideoDecoder isolated;
+    CHECK(isolated.openFile(source.toStdString(), false, false), "open independent software decoder");
+    int wrongDecode = 0, wrongPreview = 0, wrongExport = 0;
+    const std::vector<double> times{0, 0.035, 0.069, 0.139, 0.360, 0.999, 1.0, 1.075, 1.101, 1.188, 1.19999,
+                                    1.200, 1.299, 1.770, 1.841, 2.91, 0.2334, 2.674, 1.280, 0.072};
+    for (const double time : times) {
+        const double expected = time < 1.0 ? std::floor(time * 30.0 + 1e-7) / 30 : std::floor(time * 10.0 + 1e-7) / 10;
+        const auto correct = [&](double pts) { return std::abs(pts - expected) < 1e-6; };
+        DecodedVideoFrame frame;
+        if (!isolated.decodeFrameAt(time, frame) || !correct(frame.timestamp)) ++wrongDecode;
+        h.scrub(time);
+        if (!h.waitUntil([&] { return !h.pendingPreview(); }, 3000)) ++wrongPreview;
+        else {
+            h.gl()->renderFrameNow();
+            if (!correct(h.gl()->displayedSourceTimestamp())) ++wrongPreview;
+        }
+        const auto error = h.prepareExport(time);
+        std::vector<uint8_t> rgba;
+        if (!error.isEmpty() || !h.gl()->renderExportFrame(320, 180, rgba) || !correct(h.gl()->displayedSourceTimestamp())) ++wrongExport;
+    }
+    std::printf("[INTERVALS] %zu requests, wrong decoded=%d preview=%d export=%d\n", times.size(), wrongDecode, wrongPreview, wrongExport);
+    CHECK(!wrongDecode && !wrongPreview && !wrongExport, "VFR lookup uses adjacent display timestamps, not a nominal period");
+    row.clips[0].speed.reverse = true;
+    row.clips[0].sourceDuration = 2.9;
+    CHECK(h.openProject(writeProjectFile(dir + "/reverse-intervals.json", {row})), "open VFR media reversed");
+    int wrongReverse = 0;
+    for (const double boundary : {2.9, 1.20001, 1.2, 1.19999, 1.0, 0.5, 0.001}) {
+        const double expected = boundary > 1.0 ? (std::ceil(boundary * 10 - 1e-7) - 1) / 10
+                                               : (std::ceil(boundary * 30 - 1e-7) - 1) / 30;
+        const double time = row.clips[0].sourceDuration - boundary;
+        h.scrub(time);
+        if (!h.waitUntil([&] { return !h.pendingPreview(); }, 3000)) ++wrongReverse;
+        h.gl()->renderFrameNow();
+        const auto matches = [&] { return std::abs(h.gl()->displayedSourceTimestamp() - expected) < 1e-6; };
+        if (!matches()) ++wrongReverse;
+        std::vector<uint8_t> rgba;
+        if (!h.prepareExport(time).isEmpty() || !h.gl()->renderExportFrame(320, 180, rgba) ||
+            !matches()) ++wrongReverse;
+    }
+    std::printf("[INTERVALS] reverse: 7 boundaries, wrong preview/export=%d\n", wrongReverse);
+    CHECK(!wrongReverse, "reversed VFR preview and export choose the frame before the exclusive boundary");
+    h.markSaved();
+    pass("VFR source lookup, async preview and exact export at irregular PTS");
+}
+
 static void testVariableRate(EditorHarness& h, const QString& dir) {
     const auto file = dir + "/variable.mp4";
     CHECK(ffmpeg({"-f","lavfi","-i","testsrc2=s=320x180:r=30:d=3", "-vf", "select='lt(n,30)+gte(n,30)*not(mod(n,3))'",
@@ -1696,9 +2264,9 @@ static void testVariableRate(EditorHarness& h, const QString& dir) {
     layer.clips.push_back(clip(file, "variable", 0, 2.95, 0));
     CHECK(h.openProject(writeProjectFile(dir+"/vfr.json",{layer})), "open VFR project");
     h.selectClip(0,0);
-    auto* mode = h.window().findChild<QCheckBox*>("scanEveryFrame");
+    auto* mode = h.window().findChild<QComboBox*>("scanSampling");
     auto* run = h.window().findChild<QPushButton*>("scanEntireClip");
-    mode->setChecked(true);
+    mode->setCurrentIndex(mode->findData(0));
     run->click();
     CHECK(h.waitUntil([&]{ return run->isEnabled(); },30000), "every-frame scan settled");
     const ScanPages::View scan(Project::instance().getTracks().front().clips.front().detectionScan);
@@ -1708,7 +2276,7 @@ static void testVariableRate(EditorHarness& h, const QString& dir) {
         const double expected = i<30 ? i/30.0 : 1.0 + (i-30)/10.0;
         CHECK(std::abs(ScanPages::timeOf(scan.at(i))-expected)<1e-6,"VFR source presentation time");
     }
-    mode->setChecked(false);
+    mode->setCurrentIndex(mode->findData(100));
     pass("testVariableRate");
 }
 
@@ -1733,6 +2301,11 @@ static void testClipScan(EditorHarness& h, const QString& dir) {
     CHECK(h.openProject(writeProjectFile(dir + "/scan.json", {video})), "open scan project");
     const bool fullRate = qEnvironmentVariableIsSet("Z_SCAN_25FPS") && !reference.isEmpty();
     const int expectedSamples = fullRate ? 75 : 3;
+    auto* sampling = h.window().findChild<QComboBox*>("scanSampling");
+    CHECK(sampling && sampling->findData(1000) >= 0 && sampling->findData(-1) >= 0, "coarse and custom scans available");
+    if (!sampling) return;
+    const int previousSampling = sampling->currentIndex();
+    sampling->setCurrentIndex(sampling->findData(fullRate ? -1 : 1000));
     if (fullRate) h.window().findChild<QSlider*>("scanIntervalMs")->setValue(40);
     h.scrub(0.25);
     h.pump(250);
@@ -1832,18 +2405,11 @@ static void testClipScan(EditorHarness& h, const QString& dir) {
     cancel->click();
     h.pump(350);
     CHECK(start->isEnabled() && !cancel->isEnabled() && scan() == saved, "cancel keeps previous scan");
+    sampling->setCurrentIndex(previousSampling);
     pass("testClipScan");
 }
 
-// ------------------------------------------------------------ tracked mask modes
-//
-// Opt-in (Z_EDITOR_TESTS=maskmodes) on real footage (Z_MASK_FOOTAGE, from
-// Z_MASK_START source seconds for Z_MASK_SECONDS) with a segmentation model
-// (first entry of Z_TEST_YOLO_MODELS). The clip is scanned frame by frame,
-// one tracked person is kept, Thermal Vision is applied, and the share of the
-// effect in every rendered pixel is measured against the subject's box for
-// Box border and Invert: full-size render, preview widget, a real export and
-// save/reopen. Z_MASK_MODES_OUT keeps the frames and a metrics JSON.
+// Z_EDITOR_TESTS=maskmodes requires Z_MASK_FOOTAGE and Z_TEST_YOLO_MODELS.
 
 namespace maskmodes {
 
@@ -1982,8 +2548,7 @@ std::pair<double, double> complementError(const std::vector<float>& inverted, co
     return {count ? sum / double(count) : 1.0, count ? double(close) / double(count) : 0.0};
 }
 
-// Median effected run, in pixels, across the box's left and right edges on the
-// middle half of its rows (the visible thickness of a vertical border).
+// Estimate border thickness from the median run on the middle half of both sides.
 double borderThickness(const std::vector<float>& share, int width, int height, const PixelBox& box) {
     std::vector<int> runs;
     const int top = std::max(0, int(std::floor(box.top + (box.bottom - box.top) * 0.25)));
@@ -2095,12 +2660,12 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         "Thermal Vision applied to the clip");
 
     // Every source frame, so the mask is frame-accurate.
-    auto* everyFrame = h.window().findChild<QCheckBox*>("scanEveryFrame");
+    auto* everyFrame = h.window().findChild<QComboBox*>("scanSampling");
     auto* scanButton = h.window().findChild<QPushButton*>("scanEntireClip");
     auto* objects = h.window().findChild<QListWidget*>("scanObjects");
     CHECK(everyFrame && scanButton && objects, "scan controls exist");
     if (!everyFrame || !scanButton || !objects) return;
-    everyFrame->setChecked(true);
+    everyFrame->setCurrentIndex(everyFrame->findData(0));
     h.scrub(0.5);
     h.pump(300);
     QElapsedTimer scanClock;
@@ -2110,7 +2675,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
     auto* scanStatus = h.window().findChild<QLabel*>("scanStatus");
     CHECK(h.waitUntil([&] { return scanButton->isEnabled(); }, 900000), "footage scan finished");
     if (scanStatus) std::printf("[MASK] scan status: %s\n", qPrintable(scanStatus->text()));
-    everyFrame->setChecked(false);
+    everyFrame->setCurrentIndex(everyFrame->findData(100));
     const ScanPages::View scan(footageClip().detectionScan);
     std::printf("[MASK] scanned %d frames in %.1f s\n", int(scan.size()), scanClock.elapsed() / 1000.0);
     CHECK(scan.size() >= qsizetype(length * fps) - 1, "every source frame scanned");
@@ -2271,7 +2836,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         {"subject", subject}};
     std::printf("[MASK] main box %.1f,%.1f - %.1f,%.1f px\n", box.left, box.top, box.right, box.bottom);
 
-    // 1. Box border, 6 px: only the rectangular perimeter is affected.
+    // Box border
     {
         const auto share = measure(main, {DetectionShape::Outline, false, 6, 0, 0}, "border_w6");
         const Region core = band(share, W, H, box, 1.0, 5.0);
@@ -2287,7 +2852,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["border_w6"] = QJsonObject{{"core", regionJson(core)}, {"interior", regionJson(interior)},
             {"exterior", regionJson(exterior)}, {"thickness", thickness}};
     }
-    // 2. Wider border pushed outwards by padding.
+    // Border padding
     {
         const auto share = measure(main, {DetectionShape::Outline, false, 8, 0, 10}, "border_w8_pad10");
         const PixelBox padded = pixelBox(main.box, W, H, 10.0);
@@ -2304,8 +2869,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["border_w8_pad10"] = QJsonObject{{"core", regionJson(core)}, {"interior", regionJson(interior)},
             {"exterior", regionJson(exterior)}, {"thickness", thickness}};
     }
-    // 3. Feathered border: the band stays at full strength and softens on both
-    // sides instead of fading away when the feather exceeds the width.
+    // Feathering should preserve the centre of the band.
     {
         const auto share = measure(main, {DetectionShape::Outline, false, 4, 16, 0}, "border_w4_feather16");
         const Region core = band(share, W, H, box, 1.0, 3.0);
@@ -2322,7 +2886,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["border_w4_feather16"] = QJsonObject{{"core", regionJson(core)}, {"innerHalf", regionJson(innerHalf)},
             {"outerHalf", regionJson(outerHalf)}, {"interior", regionJson(interior)}, {"exterior", regionJson(exterior)}};
     }
-    // 4. Invert complements each mode exactly.
+    // Invert must complement each mode.
     {
         QJsonObject inverted;
         struct Case { const char* name; Mode mode; };
@@ -2356,7 +2920,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         }
         metrics["invert"] = inverted;
     }
-    // 5. Tracer: frame bottom-centre to the bottom of the (padded) box.
+    // Tracer
     {
         // Mask build cost for this subject (the worker builds one per frame;
         // export builds it synchronously).
@@ -2390,7 +2954,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         std::printf("[MASK] tracer midpoint mean %.3f (%ld px)\n", line.mean(), line.measured);
         CHECK(line.measured == 0 || line.mean() > 0.5, "tracer reaches from the frame to the subject");
     }
-    // 6. Preview widget shows the same mask as the full-size render.
+    // Preview parity
     {
         const Mode mode{DetectionShape::Outline, true, 8, 0, 10};
         const auto full = measure(main, mode, "preview_reference");
@@ -2432,7 +2996,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["preview"] = QJsonObject{{"width", previewSize.width()}, {"height", previewSize.height()},
             {"meanError", meanError}, {"agreement", agreement}};
     }
-    // 6b. "Match mask" guides are drawn on the padded mask, not the raw box.
+    // Guides must follow the padded mask.
     {
         CHECK(apply({DetectionShape::Outline, false, 8, 0, 10}), "padded border for the guide check");
         const Frame clean = render(h, main.size);
@@ -2463,7 +3027,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         CHECK(guideLeft >= 0 && std::abs(guideLeft - padded.left) <= 3.0, "Match mask guide follows the mask padding");
         metrics["guide"] = QJsonObject{{"left", guideLeft}, {"paddedLeft", padded.left}, {"boxLeft", box.left}};
     }
-    // 7. Subject absent: no effect normally; inverted, the whole frame is background.
+    // An absent subject leaves only the background.
     if (absentTime >= 0.0) {
         Shot absent;
         CHECK(capture(absentTime, absent), "rendered the frame without the subject");
@@ -2482,8 +3046,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
     } else {
         std::printf("[MASK] subject never leaves this clip; absent-frame case not measured\n");
     }
-    // 8. Box meeting the frame edge: the border is cut by the frame, never
-    // redrawn along it.
+    // Clip at the frame edge without adding a border.
     if (edgeTime >= 0.0) {
         Shot edge;
         CHECK(capture(edgeTime, edge), "rendered the frame-edge subject");
@@ -2545,7 +3108,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         }
     }
 
-    // 9. Real export through the dialog: inverted padded border.
+    // Export an inverted padded border.
     const Mode exportMode{DetectionShape::Outline, true, 8, 0, 10};
     {
         const int mainFrame = int(std::floor(mainTime * fps));
@@ -2598,7 +3161,6 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         }
     }
 
-    // 10. Save and reopen: the same mode and the same pixels.
     {
         CHECK(settle(mainTime), "main frame before saving");
         CHECK(apply(exportMode), "mode before saving");
@@ -2640,8 +3202,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["reopen"] = QJsonObject{{"maxDifference", maxDifference}};
     }
 
-    // 11. Object Mask samples the tracked mask itself: it must isolate the
-    // subject (not be masked a second time into a no-op) and follow Invert.
+    // Object Mask must apply the tracked mask exactly once.
     {
         CHECK(settle(mainTime), "main frame for Object Mask");
         h.parameterChanged("thermal_vision", "active", 0.0);
@@ -2699,13 +3260,809 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
     pass("testTrackedMaskModes");
 }
 
-// Optional integration test: pass named ONNX files via Z_TEST_YOLO_MODELS.
-// ------------------------------------------------------------ effect regions
-//
-// Active Effects shows, per effect, where it applies (whole clip, inside or
-// outside a mask, the tracked subjects, or the whole layer) and edits it with
-// a dropdown. The rendered frame, the Masks panel, undo and save/reopen must
-// all agree with it.
+static void testProxyLifecycle(EditorHarness& h, const QString& dir, const Media& media) {
+    const auto original = standardProject(dir, media);
+    auto video = track(1);
+    video.clips = {clip(media.flash, "replacement", 0, 5, 0)};
+    video.clips.front().mediaId = "m_tone";
+    const auto replacement = writeProjectFile(dir + "/replacement.json", {video});
+    const auto start = [&] {
+        h.selectClip(0, 0);
+        h.scrub(1.0);
+        h.applyEffect("datamosh_bloom");
+    };
+    const auto linked = [&] {
+        const auto& tracks = Project::instance().getTracks();
+        return !tracks.empty() && !tracks.front().clips.empty();
+    };
+    const bool opened = h.openProject(original);
+    CHECK(opened, "open video for proxy conversion");
+    if (!opened) {
+        pass("Datamosh proxy lifecycle");
+        return;
+    }
+    const auto damaged = MediaImporter::datamoshProxyPathForSource(media.tone);
+    CHECK(QFileInfo(damaged).absolutePath() == dir + "/media-cache" && QFile::copy(media.corrupt, damaged),
+          "simulate a damaged cached proxy without touching any real cache");
+    const auto originalBytes = fileHash(damaged);
+    start();
+    CHECK(h.proxyBusy(), "B-frame source queues background proxy");
+    CHECK(h.prepareExport(1.0).contains("Datamosh"), "export cannot silently omit a pending effect");
+    const bool switched = h.openProject(replacement);
+    CHECK(switched, "switch away during proxy generation without blocking on the encoder");
+    CHECK(h.waitUntil([&] { return h.codecsIdle(); }, 10000), "proxy encoder stopped on project switch");
+    h.pump(80);
+    if (switched && linked()) {
+        const auto& current = Project::instance().getTracks().front().clips.front();
+        CHECK(current.id == "replacement" && current.datamoshProxyPath.empty() && !h.projectModified() &&
+              !VideoEngine::instance().hasDatamoshPacketSource("m_tone"), "late proxy cannot attach to a reused media ID");
+    } else {
+        CHECK(false, "replacement project intact");
+    }
+    const bool reopened = h.openProject(original);
+    CHECK(reopened, "reopen for proxy cancel and retry");
+    if (reopened) {
+        start();
+        auto* progress = h.window().findChild<QProgressDialog*>("datamoshProgress");
+        auto* cancel = progress ? progress->findChild<QPushButton*>() : nullptr;
+        CHECK(cancel != nullptr, "proxy dialog has a real cancel action");
+        if (cancel) cancel->click();
+        CHECK(h.waitUntil([&] { return h.codecsIdle(); }, 10000), "canceled encoder settles");
+        h.scrub(1.3);
+        CHECK(!h.proxyBusy() && !VideoEngine::instance().hasDatamoshPacketSource("m_tone"),
+              "scrubbing does not restart a canceled job");
+        h.applyEffect("datamosh_bloom");
+        CHECK(h.waitUntil([&] { return h.codecsIdle(); }, 30000), "retry completes");
+        CHECK(VideoEngine::instance().hasDatamoshPacketSource("m_tone") && h.prepareExport(1.0).isEmpty(),
+              "retry publishes a usable decoder and enables export");
+        if (linked()) {
+            const auto& current = Project::instance().getTracks().front().clips.front();
+            const auto* item = Project::instance().findMedia("m_tone");
+            CHECK(item && item->datamoshProxyPath == current.datamoshProxyPath &&
+                  QFileInfo::exists(QString::fromStdString(current.datamoshProxyPath)), "media and clip refer to the completed proxy");
+            CHECK(!originalBytes.isEmpty() && fileHash(damaged) == originalBytes &&
+                  MediaImporter::isDatamoshDirectSourceEligible(QString::fromStdString(current.datamoshProxyPath)),
+                  "a damaged cache entry is bypassed without overwriting its bytes");
+        }
+        const QDir cache(qEnvironmentVariable("Z_MEDIA_CACHE_DIR"));
+        CHECK(cache.entryList({"*.partial.*"}, QDir::Files).isEmpty(), "no abandoned proxy output");
+    }
+    h.markSaved();
+    pass("Datamosh cancel, retry, export and project switch with a reused media ID");
+}
+
+static void testSplitStack(EditorHarness& h, const QString& dir, const Media& media) {
+    TimelineTrack video = track(1);
+    TimelineTrack audio = track(2, TimelineTrackType::Audio);
+    video.clips = {clip(media.tone, "video", 0, 5, 0)};
+    audio.clips = {clip(media.tone, "audio", 0, 5, 0)};
+    video.clips[0].linkId = audio.clips[0].linkId = "linked";
+    const bool opened = h.openProject(writeProjectFile(dir + "/split-stack.json", {video, audio}));
+    CHECK(opened, "open linked pair");
+    if (!opened) {
+        pass("open linked split project");
+        return;
+    }
+    h.click(h.timeline(), h.clipPoint(0, 0, 1.0));
+    h.applyEffect("gpu_or");
+    h.addMask(MaskShapeType::Rectangle, 0.25, 0.5, 1.0, 2.0);
+    h.pump(90);
+    h.scrub(2.0);
+    h.cutAtPlayhead();
+    h.pump(80);
+    auto& tracks = Project::instance().getTracks();
+    const bool split = tracks.size() == 2 && tracks[0].clips.size() == 2 && tracks[1].clips.size() == 2;
+    CHECK(split, "split the pair");
+    if (!split) {
+        pass("split the linked clips");
+        return;
+    }
+    CHECK(h.timeline()->primaryClip() == tracks[0].clips[1].id, "inspect the half at the cut");
+    CHECK(h.effectsList()->count() == 1, "right half has a visible effect");
+    const auto& halves = tracks[0].clips;
+    CHECK(halves[0].masks.size() == 1 && halves[1].masks.size() == 1 &&
+          halves[0].masks.front().id != halves[1].masks.front().id, "each side owns a mask");
+    CHECK(halves[0].effects.size() == 1 && halves[1].effects.size() == 1 &&
+          halves[0].effects.front().instanceId != halves[1].effects.front().instanceId, "independent effect identities");
+    for (int half : {0, 1}) {
+        h.click(h.timeline(), h.clipPoint(0, half, 0.7));
+        CHECK(h.effectsList()->count() == 1, "each half lists one effect");
+        if (h.effectsList()->count() != 1 || tracks[0].clips[half].effects.empty()) return;
+        CHECK(!halves[half].masks.empty() && EffectMasks::findRef(halves[half].effects[0], halves[half].masks[0].id),
+              "each copy references its own mask");
+        auto* row = h.effectsList()->item(0);
+        CHECK(row->data(Qt::UserRole + 1).toString().toStdString() == tracks[0].clips[half].effects[0].instanceId,
+              "the row belongs to the clicked half");
+    }
+    h.effectsList()->setCurrentRow(0);
+    h.removeSelectedEffect();
+    CHECK(tracks[0].clips[1].effects.empty() && tracks[0].clips[0].effects.size() == 1, "remove from right only");
+    h.undo()->trigger();
+    h.pump(80);
+    CHECK(tracks[0].clips[1].effects.size() == 1, "undo restores the right stack");
+    h.redoAction()->trigger();
+    h.pump(80);
+    CHECK(tracks[0].clips[1].effects.empty(), "redo removes only the right instance");
+    const QString saved = dir + "/split-stack-saved.json";
+    CHECK(h.saveProjectTo(saved) && h.openProject(saved), "reopen split stack");
+    h.click(h.timeline(), h.clipPoint(0, 0, 0.7));
+    CHECK(h.effectsList()->count() == 1, "left effect still editable after reopening");
+    h.click(h.timeline(), h.clipPoint(0, 1, 0.7));
+    CHECK(h.effectsList()->count() == 0, "right stays empty after reopening");
+    h.click(h.timeline(), h.clipPoint(0, 0, 0.7));
+    h.effectsList()->setCurrentRow(0);
+    h.removeSelectedEffect();
+    CHECK(tracks[0].clips[0].effects.empty(), "left effect can also be removed");
+    h.markSaved();
+    pass("independent masked effects on both halves of a linked split");
+}
+
+static void testTrackTargets(EditorHarness& h, const QString& dir, const Media& media) {
+    auto video = track(1);
+    auto sound = track(3, TimelineTrackType::Audio);
+    video.clips.push_back(clip(media.tone, "original", 0, 2, 0));
+    sound.clips.push_back(clip(media.tone, "originalSound", 0, 2, 0));
+    video.clips.front().linkId = sound.clips.front().linkId = "pair";
+    auto overlay = track(2);
+    overlay.syncLocked = false;
+    overlay.clips.push_back(clip(media.flash, "second", 1, 1, 0));
+    CHECK(h.openProject(writeProjectFile(dir + "/target.json", {video, overlay, sound, track(4, TimelineTrackType::Audio)})), "open targeting project");
+    h.pump(80);
+    auto& tracks = Project::instance().getTracks();
+    auto* timeline = h.timeline();
+    const auto target = [&](int row) {
+        const int left = timeline->visibleRegion().boundingRect().left();
+        h.click(timeline, QPoint(left + 16, timeline->trackTop(row) + 10));
+        h.pump(20);
+    };
+    h.click(timeline, h.clipPoint(0, 0));
+    timeline->setSelection({"original", "originalSound"}, "original");
+    h.editCommand("copy");
+    const auto previous = timeline->selectedClips();
+    const int selected = timeline->getSelectedTrackIndex();
+    target(1);
+    CHECK(tracks[1].targeted && !tracks[1].locked && !tracks[1].syncLocked && timeline->selectedClips() == previous &&
+          timeline->getSelectedTrackIndex() == selected, "clicking V2 targets only, without moving the track or clip selection");
+    h.scrub(0.1);
+    h.goToEdit(1);
+    CHECK(std::abs(h.playhead() - 1.0) < 1e-6, "edit navigation follows targeted cuts");
+    h.scrub(0.25);
+    h.matchFrame();
+    CHECK(h.sourceMonitor() && h.sourceMonitor()->mediaId() == "m_flash", "Match Frame uses the highest targeted video not selected V1");
+    h.scrub(3.0);
+    const int before = AppState::instance().undoStackSize();
+    h.editCommand("paste");
+    CHECK(before == AppState::instance().undoStackSize() && tracks[1].clips.size() == 1,
+          "no partial paste and no undo when no audio target is armed");
+    target(3);
+    h.editCommand("paste");
+    CHECK(tracks[1].clips.size() == 2 && tracks[3].clips.size() == 1 && tracks[0].clips.size() == 1 &&
+          tracks[1].clips.back().linkId == tracks[3].clips.back().linkId, "linked paste goes to V2 and A2");
+    h.undo()->trigger();
+    h.pump(60);
+    CHECK(tracks[3].clips.empty() && tracks[1].targeted && tracks[3].targeted, "undo paste preserves targets");
+    h.redoAction()->trigger();
+    h.pump(60);
+    CHECK(tracks[3].clips.size() == 1 && tracks[1].clips.size() == 2, "redo targeted paste");
+    target(1);
+    h.openInSourceMonitor("m_tone");
+    auto* monitor = h.sourceMonitor();
+    auto* overwrite = monitor ? monitor->findChild<QToolButton*>("sourceOverwrite") : nullptr;
+    CHECK(overwrite && !tracks[1].targeted && tracks[3].targeted, "only A2 is targeted");
+    if (overwrite) {
+        monitor->setMarkIn(0.0);
+        monitor->setMarkOut(1.0);
+        h.scrub(2.0);
+        overwrite->click();
+        h.pump(80);
+        CHECK(tracks[3].clips.size() == 2 && tracks[2].clips.size() == 1 && tracks[1].clips.size() == 2 &&
+              tracks[0].clips.size() == 1 && tracks[3].clips.front().linkId.empty(), "audio-only source overwrite remains on A2");
+        tracks[3].locked = true;
+        const int steps = AppState::instance().undoStackSize();
+        h.scrub(1.0);
+        overwrite->click();
+        CHECK(steps == AppState::instance().undoStackSize() && tracks[3].clips.size() == 2, "locked target refuses source edit");
+    }
+    h.markSaved();
+    pass("Targeted paste, source routing, Match Frame, navigation, selection, locks and undo");
+}
+
+static void testReplaceAndGaps(EditorHarness& h, const QString& dir, const Media& media) {
+    auto video = track(1);
+    auto audio = track(2, TimelineTrackType::Audio);
+    video.clips = {clip(media.tone, "speech", 0, 2, 0), clip(media.flash, "b", 0, 1, 3), clip(media.flash, "c", 1, 1, 5)};
+    audio.clips = {clip(media.tone, "voice", 0, 2, 0), clip(media.tone, "music", 0, 1, 5)};
+    audio.clips[0].linkId = video.clips[0].linkId = "L";
+    audio.clips[0].gainKeys = {{0.25, -5}, {1.5, -1}};
+    video.targeted = true;
+    CHECK(h.openProject(writeProjectFile(dir + "/replace.json", {video, audio})), "open replacement test");
+    auto& tracks = Project::instance().getTracks();
+    auto* tl = h.timeline();
+    h.click(tl, h.clipPoint(0, 0, 1.0));
+    h.applyEffect("gpu_or");
+    h.addMask(MaskShapeType::Rectangle, 0.25, 0.5, 1.0, 2.0);
+    h.openInSourceMonitor("m_flash");
+    h.pump(60);
+    auto* source = h.sourceMonitor();
+    auto* replace = h.window().findChild<QAction*>("replaceFromSourceAction");
+    auto* next = h.window().findChild<QAction*>("nextGapAction");
+    auto* previous = h.window().findChild<QAction*>("previousGapAction");
+    auto* close = h.window().findChild<QAction*>("closeGapAction");
+    if (!source || !replace || !next || !previous || !close) {
+        CHECK(false, "Source Monitor and gap commands available");
+        return;
+    }
+    tl->setSelection({"speech"}, "speech");
+    source->setMarkIn(1.0);
+    source->setMarkOut(2.0);
+    auto& state = AppState::instance();
+    const int before = state.undoStackSize();
+    const auto original = projectJson();
+    replace->trigger();
+    CHECK(state.undoStackSize() == before && projectJson() == original, "refused replacement changes nothing");
+    source->setMarkOut(3.0);
+    h.editCommand("replace_source");
+    h.pump(100);
+    const auto replaced = [&] {
+        const auto& v = tracks[0].clips.front();
+        const auto& a = tracks[1].clips.front();
+        const auto segments = h.audibleSegments();
+        return v.mediaId == "m_flash" && a.mediaId == v.mediaId && a.linkId == "L" && v.linkId == "L" &&
+               v.sourceStart == 1.0 && v.sourceDuration == 2.0 && v.timelineStart == 0.0 && v.masks.size() == 1 &&
+               v.effects.size() == 1 && a.gainKeys.size() == 2 && a.gainKeys.front().sourceTime == 1.25 &&
+               std::any_of(segments.begin(), segments.end(), [&](const auto& segment) {
+                   return segment.clipId == a.id && segment.filePath == v.filePath && segment.sourceStart() == 1.0;
+               });
+    };
+    CHECK(replaced() && state.undoStackSize() == before + 1, "replacement retargets picture, effects, masks and audible linked stream");
+    h.undo()->trigger();
+    h.pump(60);
+    CHECK(tracks[0].clips[0].mediaId == "m_tone" && tracks[1].clips[0].sourceStart == 0.0, "undo replacement");
+    h.redoAction()->trigger();
+    h.pump(60);
+    CHECK(replaced(), "redo replacement");
+    h.scrub(0.2);
+    next->trigger();
+    CHECK(h.playhead() == 2.0 && tl->selectedClips().empty(), "next gap replaces the clip selection");
+    next->trigger();
+    CHECK(h.playhead() == 4.0, "next gap on targeted row");
+    previous->trigger();
+    CHECK(h.playhead() == 2.0, "previous gap");
+    h.deleteSelection();
+    CHECK(clipStart("b") == 2.0 && clipStart("c") == 4.0 && clipStart("music") == 4.0, "Delete closes the selected gap with Sync Lock");
+    h.undo()->trigger();
+    h.pump(60);
+    CHECK(clipStart("b") == 3.0 && clipStart("music") == 5.0, "undo gap close");
+    h.click(tl, QPoint(h.timeX(2.5), tl->trackTop(0) + 13));
+    h.deleteSelection();
+    CHECK(clipStart("b") == 2.0 && h.playhead() == 2.0, "click selects bounded gap, Delete closes it at its first frame");
+    h.undo()->trigger();
+    h.pump(60);
+    tracks[0].locked = true;
+    h.scrub(2.5);
+    const int steps = state.undoStackSize();
+    close->trigger();
+    CHECK(state.undoStackSize() == steps && clipStart("b") == 3.0, "locked gap cannot be closed");
+    tracks[0].locked = false;
+    close->trigger();
+    CHECK(clipStart("b") == 2.0 && replaced(), "close at playhead preserves replacement");
+    const auto saved = dir + "/replace-saved.json";
+    CHECK(h.saveProjectTo(saved) && h.openProject(saved) && replaced() && clipStart("b") == 2.0,
+          "replacement and closed gap survive save and reopen");
+    h.markSaved();
+    pass("Source replacement, navigating and closing gaps, locks and persistence");
+}
+
+static void testTrackBands(EditorHarness& h, const QString& dir, const Media& media) {
+    const double oldScale = h.timeline()->scale();
+    CHECK(h.openProject(writeProjectFile(dir + "/new-lanes.json", {})), "open empty timeline");
+    auto* tl = h.timeline();
+    const auto& tracks = Project::instance().getTracks();
+    auto& state = AppState::instance();
+    const auto grouped = [&](int videos, int audios) {
+        if (int(tracks.size()) != videos + audios) return false;
+        for (int t = 0; t < int(tracks.size()); ++t) {
+            if ((tracks[t].type == TimelineTrackType::Video) != (t < videos)) return false;
+        }
+        return true;
+    };
+    for (const auto& path : {media.tone, media.flash}) {
+        h.importMedia(path);
+        CHECK(h.waitUntil([&] { return !h.importBusy(); }, 15000), "finish real A/V import");
+        h.pump(100);
+    }
+    CHECK(grouped(2, 2) && tracks[0].name == "Video 1" && tracks[1].name == "Video 2" &&
+          tracks[2].name == "Audio 1" && tracks[3].name == "Audio 2", "two imports create V1 V2 A1 A2");
+    if (!grouped(2, 2) || std::any_of(tracks.begin(), tracks.end(), [](const auto& t) { return t.clips.empty(); })) return;
+    const auto video = tracks[1].clips[0].id;
+    const auto sound = tracks[3].clips[0].id;
+    const double start = clipStart(video);
+    const auto rowOf = [&](const auto& id) { return TimelineEdit::findClip(tracks, id).track; };
+    const auto linked = [&](const auto& id) { return TimelineEdit::expandLinked(tracks, {id}); };
+    CHECK(linked(video) == TimelineEdit::ClipIdSet({video, sound}), "second import linked across the two bands");
+    auto* controls = h.window().findChild<TrackControl*>();
+    auto* up = controls ? controls->findChild<QPushButton*>("moveTrackUp") : nullptr;
+    auto* down = controls ? controls->findChild<QPushButton*>("moveTrackDown") : nullptr;
+    CHECK(up && down && !up->icon().isNull() && !down->icon().isNull() &&
+          !up->accessibleName().isEmpty() && !down->accessibleName().isEmpty(), "named track move buttons with icons");
+    CHECK(tl->trackTop(1) < tl->trackTop(0) && tl->trackTop(0) < tl->trackTop(2) && tl->trackTop(2) < tl->trackTop(3),
+          "timeline displays V2 above V1 above A1 above A2");
+    CHECK(up && down && !up->isEnabled() && down->isEnabled(), "V2 is the frontmost track");
+    if (controls && up && down) {
+        auto* list = controls->findChild<QListWidget*>();
+        CHECK(list && list->item(0)->text().startsWith("V2 ") && list->item(1)->text().startsWith("V1 ") &&
+              list->item(2)->text().startsWith("A1 ") && list->item(3)->text().startsWith("A2 "),
+              "Project track list matches timeline");
+        controls->selectTrack(0);
+        CHECK(up->isEnabled() && !down->isEnabled() && list && list->currentRow() == 1,
+              "cannot move V1 down into the audio band");
+        controls->selectTrack(2);
+        CHECK(!up->isEnabled() && down->isEnabled(), "track controls cannot move A1 into video");
+        controls->selectTrack(1);
+    }
+    tl->zoomFit(1200, 16);
+    QDockWidget* dock = nullptr;
+    for (auto* w = tl->parentWidget(); w && !dock; w = w->parentWidget()) dock = qobject_cast<QDockWidget*>(w);
+    const int oldHeight = dock ? dock->height() : 0;
+    if (dock) h.window().resizeDocks({dock}, {470}, Qt::Vertical);
+    auto* area = qobject_cast<QScrollArea*>(tl->parentWidget()->parentWidget());
+    if (area) {
+        area->verticalScrollBar()->setValue(0);
+        area->horizontalScrollBar()->setValue(0);
+    }
+    h.scrub(start + 1.0);
+    h.pump(140);
+    const auto send = [&](QEvent::Type type, const QPoint& pos, Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QMouseEvent event(type, pos, tl->mapToGlobal(pos), type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, mods);
+        QApplication::sendEvent(tl, &event);
+    };
+    const auto binDrop = [&](QPoint pos) {
+        QMimeData mime;
+        mime.setData(MediaPool::kMediaMime, QByteArray::fromStdString(tracks[0].clips[0].mediaId));
+        QDragEnterEvent enter(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(tl, &enter);
+        QDragMoveEvent move(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(tl, &move);
+        QDropEvent drop(QPointF(pos), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(tl, &drop);
+        h.pump(60);
+        return drop.isAccepted();
+    };
+    const auto takeShot = [&](const QString& name) {
+        const QString dir = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+        if (dir.isEmpty()) return;
+        QDir().mkpath(dir);
+        const auto view = tl->visibleRegion().boundingRect();
+        const QRect frame = view.intersected(QRect(0, 0, 1030, tl->trackTop(int(tracks.size())) + 17));
+        CHECK(!frame.isEmpty() && tl->grab(frame).save(dir + name), "capture timeline viewport");
+    };
+    const QPoint from = h.clipPoint(1, 0, 1.4);
+    const QPoint seam(from.x() + 1, tl->trackTop(2) + 34);
+    const int before = state.undoStackSize();
+    send(QEvent::MouseButtonPress, from);
+    send(QEvent::MouseMove, seam);
+    h.pump(80);
+    CHECK(grouped(2, 2) && state.undoStackSize() == before, "preview creates no real lanes");
+    takeShot("/layer_drop.png");
+    h.keyPress(tl, Qt::Key_Escape);
+    send(QEvent::MouseButtonRelease, seam);
+    CHECK(grouped(2, 2) && rowOf(video) == 1 && state.undoStackSize() == before, "Escape leaves the stack untouched");
+    h.drag(tl, from, seam);
+    h.pump(75);
+    CHECK(grouped(3, 3) && rowOf(video) == 2 && rowOf(sound) == 5 && clipStart(video) == start && clipStart(sound) == start &&
+          tl->getSelectedTrackIndex() == 2 && state.undoStackSize() == before + 1, "vertical drop at audio adds a linked pair without slipping");
+    h.undo()->trigger();
+    h.pump(60);
+    CHECK(grouped(2, 2) && rowOf(video) == 1 && rowOf(sound) == 3, "undo removes just the created lanes");
+    h.redoAction()->trigger();
+    h.pump(60);
+    CHECK(grouped(3, 3) && rowOf(video) == 2 && rowOf(sound) == 5, "redo restores the grouped drop");
+    const auto saved = dir + "/grouped-tracks.json";
+    CHECK(h.saveProjectTo(saved) && h.openProject(saved), "save and reopen the stack");
+    h.pump(80);
+    CHECK(grouped(3, 3) && rowOf(video) == 2 && rowOf(sound) == 5 && linked(sound).count(video), "reopened lanes keep the link");
+    if (!grouped(3, 3) || rowOf(video) != 2 || rowOf(sound) != 5) return;
+    const QPoint audioFrom = h.clipPoint(5, 0, 1.5);
+    h.drag(tl, audioFrom, QPoint(audioFrom.x(), tl->trackTop(6) + 10), Qt::AltModifier);
+    h.pump(60);
+    CHECK(grouped(3, 4) && rowOf(sound) == 6 && rowOf(video) == 2 && linked(sound).count(video),
+          "Alt pressed first: drag audio alone below the last row without unlinking");
+    h.undo()->trigger();
+    h.pump(60);
+    if (area) area->verticalScrollBar()->setValue(0);
+    const auto copyFrom = h.clipPoint(2, 0, 1.2);
+    const auto copyTo = QPoint(copyFrom.x(), tl->trackTop(3) + 15);
+    send(QEvent::MouseButtonPress, copyFrom);
+    send(QEvent::MouseMove, copyFrom + QPoint(5, 0));
+    send(QEvent::MouseMove, copyTo, Qt::AltModifier);
+    send(QEvent::MouseButtonRelease, copyTo, Qt::AltModifier);
+    h.pump(80);
+    const auto copyId = tl->primaryClip();
+    CHECK(grouped(4, 4) && rowOf(copyId) == 3 && rowOf(video) == 2 && rowOf(sound) == 6 &&
+          clipStart(copyId) == start && tl->selectedClips() == linked(copyId) && linked(copyId).size() == 2 && !linked(copyId).count(sound),
+          "Alt after starting a drag makes a separate linked copy, selected on its own lanes");
+    h.undo()->trigger();
+    h.pump(60);
+    CHECK(grouped(3, 3) && rowOf(copyId) < 0 && rowOf(video) == 2 && rowOf(sound) == 5, "one undo removes just the copied pair");
+    if (area) area->verticalScrollBar()->setValue(0);
+    CHECK(binDrop(QPoint(h.timeX(1.0), tl->trackTop(3))) && grouped(4, 4) && tracks[3].clips.size() == 1 &&
+          tracks[7].clips.size() == 1 && rowOf(video) == 2 && rowOf(sound) == 6, "bin drop on the V/A divider adds new tracks, not an overwrite");
+    h.undo()->trigger();
+    h.pump(70);
+    CHECK(binDrop(QPoint(h.timeX(1.0), tl->trackTop(6) + 8)) && grouped(4, 4) && tracks[0].clips.size() == 1 &&
+          tracks[3].clips.size() == 1 && tracks[7].clips.size() == 1, "bin drop below the stack also adds tracks");
+    if (dock) h.window().resizeDocks({dock}, {oldHeight}, Qt::Vertical);
+    tl->zoomFit(1220, 1000.0 / oldScale);
+    h.pump(75);
+    pass("track bands, imports, divider and bottom drop, cancel, copy, undo and persistence");
+}
+
+static void testTimelineStress(EditorHarness& h, const QString& dir, const Media& media) {
+    std::vector<TimelineTrack> layers;
+    std::set<std::string> moving;
+    for (int row = 0; row < 20; ++row) {
+        auto t = track(row + 1);
+        if (row < 10) {
+            for (int n = 0; n < 5; ++n) {
+                const auto id = "move-" + std::to_string(row) + "-" + std::to_string(n);
+                auto c = clip(media.tone, id, 0.25, 1.5, 2.0 * n);
+                c.transform.values[ClipTransform::Opacity] = row == 0 ? 100.0 : 40.0;
+                t.clips.push_back(c);
+                moving.insert(id);
+            }
+        }
+        layers.push_back(std::move(t));
+    }
+    auto& last = layers.back();
+    auto fixed = clip(media.flash, "fixed", 0.0, 1.75, 2.5);
+    fixed.transform.curves[ClipTransform::Opacity].insertKeyframe(0.75, 50.0);
+    last.clips.push_back(fixed);
+    CHECK(h.openProject(writeProjectFile(dir + "/stress.json", std::move(layers))), "open 20-track project");
+    const auto& tracks = Project::instance().getTracks();
+    auto* tl = h.timeline();
+    auto* area = qobject_cast<QScrollArea*>(tl->parentWidget()->parentWidget());
+    if (!area) {
+        CHECK(false, "timeline scroll area");
+        return;
+    }
+    const auto snap = tl->snappingEnabled();
+    const auto tool = tl->tool();
+    const auto scale = tl->scale();
+    tl->setTool(Timeline::Tool::Selection);
+    tl->zoomFit(1420, 10.0);
+    area->horizontalScrollBar()->setValue(0);
+    area->verticalScrollBar()->setValue(0);
+    tl->setSnappingEnabled(false);
+    h.scrub(0.15);
+    h.pump(150);
+    const auto send = [&](QEvent::Type type, QPoint p, Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QMouseEvent event(type, p, tl->mapToGlobal(p), type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, mods);
+        QApplication::sendEvent(tl, &event);
+    };
+    const auto intact = [&](int offset, double delta) {
+        for (int row = 0; row < 10; ++row) {
+            for (int i = 0; i < 5; ++i) {
+                const auto id = "move-" + std::to_string(row) + "-" + std::to_string(i);
+                const auto location = TimelineEdit::findClip(tracks, id);
+                if (!location || location.track != row + offset) return false;
+                const auto& c = tracks[location.track].clips[location.clip];
+                if (std::abs(c.timelineStart - i * 2.0 - delta) > 1e-6 || c.sourceStart != 0.25 || c.sourceDuration != 1.5 ||
+                    c.transform.values[ClipTransform::Opacity] != (row ? 40.0 : 100.0)) return false;
+            }
+        }
+        return clipStart("fixed") == 2.5;
+    };
+    tl->setSelection(moving, "move-0-0");
+    const int steps = AppState::instance().undoStackSize();
+    h.togglePlayback();
+    h.clearPaints();
+    auto from = h.clipPoint(0, 0, 0.75);
+    send(QEvent::MouseButtonPress, from);
+    QPoint dest;
+    bool stable = true;
+    double worst = 0.0;
+    for (int i = 1; i <= 50; ++i) {
+        const int row = i / 5;
+        dest = QPoint(from.x() + i, tl->trackTop(row) + 12);
+        area->verticalScrollBar()->setValue(std::max(0, dest.y() - 100));
+        const auto start = h.nowNs();
+        send(QEvent::MouseMove, dest);
+        worst = std::max(worst, double(h.nowNs() - start) * 1e-6);
+        stable = stable && intact(0, 0) && AppState::instance().undoStackSize() == steps;
+        if (i == 25) h.gl()->update();
+        h.pump(6);
+    }
+    CHECK(tl->clipDragActive() && h.paints().empty(), "live drag holds the video even on incidental repaint");
+    CHECK(stable && h.isPlaying() && h.playhead() > 0.25, "playhead advances; all 50 moves remain provisional");
+    CHECK(h.dragHint().contains("Overlap") && h.dragHint().contains("00:"), "overlap and timecode shown before drop");
+    const double delta = 50.0 / tl->scale();
+    const auto start = h.nowNs();
+    send(QEvent::MouseButtonRelease, dest);
+    std::printf("[STRESS] 50 clips, 20 rows, playing; max input %.3f ms, release %.3f ms, clock %.3f s\n",
+                worst, (h.nowNs() - start) * 1e-6, h.playhead());
+    if (h.isPlaying()) h.togglePlayback();
+    CHECK(intact(10, delta) && AppState::instance().undoStackSize() == steps + 1,
+          "50 clips on ten rows move together to rows 11–20 without rippling or changing source ranges");
+    h.undo()->trigger();
+    h.pump(80);
+    CHECK(intact(0, 0), "one undo restores all 50 clips");
+    h.redoAction()->trigger();
+    h.pump(80);
+    CHECK(intact(10, delta), "redo restores every destination");
+    h.undo()->trigger();
+    h.pump(80);
+    area->verticalScrollBar()->setValue(0);
+    h.scrub(0.25);
+    tl->setSelection({"move-0-0"}, "move-0-0");
+    tl->setSnappingEnabled(true);
+    from = h.clipPoint(0, 0, 0.75);
+    send(QEvent::MouseButtonPress, from);
+    send(QEvent::MouseMove, from + QPoint(int(tl->scale() * 3.25) + 2, 0));
+    CHECK(std::abs(h.snappedTime() - 3.25) < 1e-6, "snap to a motion key in another row");
+    send(QEvent::MouseMove, from + QPoint(int(tl->scale() * 3.25) + 2, 0), Qt::ControlModifier);
+    CHECK(h.snappedTime() < 0, "Ctrl temporarily suspends snapping");
+    h.keyPress(tl, Qt::Key_Escape);
+    CHECK(intact(0, 0), "cancel leaves positions untouched");
+    auto* action = h.window().findChild<QAction*>("positionSelection");
+    CHECK(action, "numeric move available from Edit");
+    if (action) {
+        Project::instance().sequence().fps = 24;
+        h.scrub(0.25);
+        h.stepForwardAction()->trigger();
+        CHECK(std::abs(h.playhead() - 7.0 / 24) < 1e-6, "frame step follows sequence instead of 30 fps media");
+        tl->setSelection(moving, "move-0-0");
+        h.setDialogHandler([](QWidget* widget) {
+            auto* input = qobject_cast<QInputDialog*>(widget);
+            if (!input || input->windowTitle() != "Move Selection to Time") return false;
+            input->setTextValue("00:00:01:12");
+            input->accept();
+            return true;
+        });
+        action->trigger();
+        h.setDialogHandler({});
+        CHECK(intact(0, 1.5), "absolute typed time moves each clip by the same amount");
+        const auto cursor = h.playhead();
+        CHECK(tl->fitSelection(), "fit selection");
+        for (int i = 0; i < 40; ++i) {
+            tl->zoomAt(i % 2 ? 0.8 : 1.25, 430);
+            area->horizontalScrollBar()->setValue(i * 7);
+            h.pump(2);
+        }
+        tl->zoomPlayhead(false);
+        tl->zoomPlayhead(true);
+        h.pump(30);
+        CHECK(tl->scale() >= 480.0 && cursor == h.playhead() && intact(0, 1.5), "frame-level zoom and scroll preserve exact times");
+        tl->setSelection(moving, "move-0-0");
+        const int beforeCut = AppState::instance().undoStackSize();
+        h.scrub(1.5);
+        h.cutAction()->trigger();
+        CHECK(beforeCut == AppState::instance().undoStackSize() && intact(0, 1.5), "cut exactly at an edge is a no-op");
+        const double at = 1.5 + 7.0 / 24.0;
+        h.scrub(at + 0.001);
+        h.cutAction()->trigger();
+        bool aligned = tl->selectedClips().size() == 10 && std::abs(h.playhead() - at) < 1e-9;
+        for (int row = 0; row < 10; ++row) {
+            const auto& clips = tracks[row].clips;
+            aligned = aligned && clips.size() == 6 && std::abs(clips[1].timelineStart - at) < 1e-9 &&
+                      std::abs(clips[0].sourceDuration - 7.0 / 24.0) < 1e-9 &&
+                      std::abs(clips[1].sourceStart - 0.25 - 7.0 / 24.0) < 1e-9 &&
+                      clips[0].transform.values[ClipTransform::Opacity] == clips[1].transform.values[ClipTransform::Opacity];
+        }
+        CHECK(aligned && AppState::instance().undoStackSize() == beforeCut + 1, "one 24 fps sequence cut across 10 selected 30 fps sources");
+        h.undo()->trigger();
+        h.pump(60);
+        CHECK(intact(0, 1.5), "one undo restores all source ranges after a mixed-rate split");
+    }
+    tl->setSnappingEnabled(snap);
+    tl->setTool(tool);
+    tl->zoomAt(scale / tl->scale(), Timeline::kHeaderWidth);
+    h.pump(60);
+    area->horizontalScrollBar()->setValue(0);
+    area->verticalScrollBar()->setValue(0);
+    h.markSaved();
+    pass("20-track / 50-clip edits during playback, timecode, snapping and frame zoom");
+}
+
+static void testStackDrag(EditorHarness& h, const QString& dir, const Media& media) {
+    const bool distinct = qEnvironmentVariableIsSet("Z_TEST_LAYER_SOURCES");
+    std::vector<TimelineTrack> layers;
+    for (int t = 0; t < 12; ++t) {
+        auto lane = track(t + 1, t < 8 ? TimelineTrackType::Video : TimelineTrackType::Audio);
+        QString source = media.tone;
+        if (distinct && t < 8) {
+            source = dir + QString("/layer-source-%1.mp4").arg(t);
+            CHECK(ffmpeg({"-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-vf", QString("hue=h=%1").arg(42 * t),
+                          "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", source}), "generate independent video layer");
+        }
+        for (int c = 0; c < 24; ++c) {
+            const auto id = "layer-" + std::to_string(t) + "-" + std::to_string(c);
+            lane.clips.push_back(clip(source, id, 0.0, 1.75, 5.0 + 2.0 * c));
+        }
+        layers.push_back(std::move(lane));
+    }
+    layers[0].clips.insert(layers[0].clips.begin(), clip(media.tone, "stack-v", 0, 2.5, 0));
+    layers[8].clips.insert(layers[8].clips.begin(), clip(media.tone, "stack-a", 0, 2.5, 0));
+    layers[0].clips[0].linkId = layers[8].clips[0].linkId = "stack-link";
+    CHECK(h.openProject(writeProjectFile(dir + "/stack-drag.json", std::move(layers))), "open layered timeline");
+    auto* widget = h.timeline();
+    auto* area = qobject_cast<QScrollArea*>(widget->parentWidget()->parentWidget());
+    CHECK(area, "timeline in scroll area");
+    if (!area) return;
+    QDockWidget* dock = nullptr;
+    for (auto* w = area->parentWidget(); w && !dock; w = w->parentWidget()) dock = qobject_cast<QDockWidget*>(w);
+    const int oldHeight = dock ? dock->height() : 0;
+    const double oldScale = widget->scale();
+    const bool wasSnapping = widget->snappingEnabled();
+    widget->setSnappingEnabled(true);
+    if (dock) h.window().resizeDocks({dock}, {475}, Qt::Vertical);
+    widget->zoomFit(1420, 40.0);
+    area->horizontalScrollBar()->setValue(0);
+    area->verticalScrollBar()->setValue(0);
+    h.scrub(distinct ? 5.6 : 0.4);
+    h.pump(distinct ? 850 : 240);
+    const auto send = [&](QEvent::Type type, const QPoint& pos) {
+        QMouseEvent event(type, pos, widget->mapToGlobal(pos),
+                          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(widget, &event);
+    };
+    const auto visible = widget->visibleRegion().boundingRect();
+    CHECK(!visible.isEmpty(), "visible busy timeline");
+    QImage viewport(visible.size(), QImage::Format_ARGB32_Premultiplied);
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> times, paints;
+    const QPoint from = h.clipPoint(0, 0, 1.0);
+    send(QEvent::MouseButtonPress, from);
+    CHECK(widget->selectedClips().size() == 2, "selected linked pair on separated rows");
+    int intermediateEdits = 0;
+    QPoint dest;
+    for (int i = 0; i < 48; ++i) {
+        dest = from + QPoint(6 + i, widget->trackTop((i / 6) % 4) - widget->trackTop(0));
+        const auto start = Clock::now();
+        send(QEvent::MouseMove, dest);
+        const auto paint = Clock::now();
+        widget->render(&viewport, QPoint(), QRegion(visible));
+        const auto end = Clock::now();
+        times.push_back(std::chrono::duration<double, std::milli>(paint - start).count());
+        paints.push_back(std::chrono::duration<double, std::milli>(end - paint).count());
+        const auto& tracks = Project::instance().getTracks();
+        if (tracks.size() != 12 || clipStart("stack-v") != 0.0 || clipStart("stack-a") != 0.0 ||
+            TimelineEdit::findClip(tracks, "stack-v").track != 0 || TimelineEdit::findClip(tracks, "stack-a").track != 8)
+            ++intermediateEdits;
+    }
+    const auto beforeDrop = Clock::now();
+    send(QEvent::MouseButtonRelease, dest);
+    const double drop = std::chrono::duration<double, std::milli>(Clock::now() - beforeDrop).count();
+    std::sort(times.begin(), times.end());
+    std::sort(paints.begin(), paints.end());
+    std::printf("[STACK] 8V+4A, 290 clips, 48 moves, %dx%d: input p95 %.4f ms, offscreen paint median %.3f ms, p95 %.3f ms, max %.3f ms, drop %.3f ms\n",
+                visible.width(), visible.height(), times[45], paints[24], paints[45], paints.back(), drop);
+    const auto& tracks = Project::instance().getTracks();
+    CHECK(!intermediateEdits, "no writes during the layered drag");
+    CHECK(TimelineEdit::findClip(tracks, "stack-v").track == 3 && TimelineEdit::findClip(tracks, "stack-a").track == 11,
+          "drop moves a pair down three lanes of their own kind");
+    CHECK(clipStart("stack-v") > 0.0 && clipStart("stack-v") == clipStart("stack-a"), "drop stays synchronized");
+    h.undo()->trigger();
+    h.pump(80);
+    CHECK(TimelineEdit::findClip(tracks, "stack-v").track == 0 && TimelineEdit::findClip(tracks, "stack-a").track == 8,
+          "one undo restores both lanes");
+    if (dock) h.window().resizeDocks({dock}, {230}, Qt::Vertical);
+    widget->zoomFit(1420, 12.0);
+    h.pump(80);
+    const auto original = h.clipPoint(0, 0, 1.0);
+    auto* xBar = area->horizontalScrollBar();
+    auto* yBar = area->verticalScrollBar();
+    xBar->setValue(original.x() - Timeline::kHeaderWidth - 10);
+    const int initialScroll = xBar->value();
+    const auto down = original + QPoint(0, widget->trackTop(1) - widget->trackTop(0));
+    send(QEvent::MouseButtonPress, original);
+    send(QEvent::MouseMove, down);
+    h.clearPaints();
+    h.pump(110);
+    CHECK(widget->clipDragActive() && h.paints().empty(), "vertical drag never paints a new program frame");
+    CHECK(initialScroll > 0 && initialScroll == xBar->value(), "vertical motion beside the header doesn't auto-scroll time");
+    send(QEvent::MouseButtonRelease, down);
+    CHECK(clipStart("stack-v") == 0.0 && TimelineEdit::findClip(tracks, "stack-v").track == 1, "vertical motion preserves time");
+    h.undo()->trigger();
+    h.pump(75);
+    xBar->setValue(0);
+    yBar->setValue(0);
+    const auto corner = widget->visibleRegion().boundingRect().bottomRight() - QPoint(3, 3);
+    send(QEvent::MouseButtonPress, original);
+    send(QEvent::MouseMove, corner);
+    CHECK(h.waitUntil([&] { return xBar->value() > 0 && yBar->value() > 0; }, 650), "held pointer scrolls across time and layers");
+    h.scrub(0.75);
+    h.pump(15);
+    CHECK(widget->clipDragActive(), "transport change does not commit the drag");
+    h.clearPaints();
+    h.keyPress(widget, Qt::Key_Escape);
+    send(QEvent::MouseButtonRelease, corner);
+    CHECK(!widget->clipDragActive() && h.waitUntil([&] { return !h.pendingPreview() && !h.paints().empty(); }, 3000),
+          "Escape resumes preview at the requested playhead");
+    const QPoint stopped(xBar->value(), yBar->value());
+    h.pump(90);
+    CHECK(stopped == QPoint(xBar->value(), yBar->value()) && tracks.size() == 12 && clipStart("stack-v") == 0.0,
+          "cancelling stops edge scrolling and never adds lanes");
+    xBar->setValue(0);
+    yBar->setValue(0);
+    if (dock) h.window().resizeDocks({dock}, {oldHeight}, Qt::Vertical);
+    widget->setSnappingEnabled(wasSnapping);
+    widget->zoomFit(1220, 1000.0 / oldScale);
+    h.pump(60);
+    pass("busy timeline, drag feedback and one-step commit");
+}
+
+static void testLongClipDrag(EditorHarness& h, const QString& dir, const Media& media) {
+    TimelineTrack video = track(1);
+    TimelineTrack audio = track(2, TimelineTrackType::Audio);
+    QString path = media.tone;
+    const bool longMedia = qEnvironmentVariableIsSet("Z_TEST_LONG_DRAG");
+    const int seconds = longMedia ? 1320 : 3600;
+    if (longMedia) {
+        path = dir + "/long-clip.mp4";
+        CHECK(ffmpeg({"-f", "lavfi", "-i", "smptebars=size=320x180:rate=30", "-f", "lavfi", "-i",
+                      "sine=frequency=440:sample_rate=44100", "-t", QString::number(seconds), "-c:v", "libx264",
+                      "-preset", "ultrafast", "-g", "240", "-c:a", "aac", "-b:a", "64k", path}), "generate long source");
+    }
+    video.clips = {clip(path, "long", 0, seconds, 0)};
+    audio.clips = {clip(path, "long-a", 0, seconds, 0)};
+    video.clips[0].linkId = audio.clips[0].linkId = "av";
+    CHECK(h.openProject(writeProjectFile(dir + "/long-drag.json", {video, audio})), "open long timeline");
+    auto* timeline = h.timeline();
+    h.scrub(4.5);
+    h.pump(150);
+    const auto from = h.clipPoint(0, 0, 1.0);
+    const auto send = [&](QEvent::Type type, const QPoint& pos) {
+        QMouseEvent event(type, pos, timeline->mapToGlobal(pos),
+                          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::ShiftModifier);
+        QApplication::sendEvent(timeline, &event);
+    };
+    using Clock = std::chrono::steady_clock;
+    send(QEvent::MouseButtonPress, from);
+    send(QEvent::MouseMove, from + QPoint(35, 0));
+    h.keyPress(timeline, Qt::Key_Escape);
+    send(QEvent::MouseButtonRelease, from + QPoint(35, 0));
+    CHECK(clipStart("long") == 0 && clipStart("long-a") == 0, "Escape cancels a linked drag");
+    send(QEvent::MouseButtonPress, from);
+    std::vector<double> times, paints;
+    const auto visible = timeline->visibleRegion().boundingRect();
+    CHECK(!visible.isEmpty(), "visible timeline to repaint");
+    QImage viewport(visible.size(), QImage::Format_ARGB32_Premultiplied);
+    int intermediateEdits = 0;
+    for (int i = 1; i <= 48; ++i) {
+        const auto start = Clock::now();
+        send(QEvent::MouseMove, from + QPoint(i + 4, 0));
+        times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        if (clipStart("long") != 0.0 || clipStart("long-a") != 0.0) ++intermediateEdits;
+        if (longMedia) {
+            const auto paint = Clock::now();
+            timeline->render(&viewport, QPoint(), QRegion(visible));
+            paints.push_back(std::chrono::duration<double, std::milli>(Clock::now() - paint).count());
+        }
+    }
+    const auto beforeDrop = Clock::now();
+    send(QEvent::MouseButtonRelease, from + QPoint(52, 0));
+    const double drop = std::chrono::duration<double, std::milli>(Clock::now() - beforeDrop).count();
+    std::sort(times.begin(), times.end());
+    std::printf("[DRAG] 48 moves: median %.4f ms, p95 %.4f ms, release %.3f ms, intermediate edits %d\n",
+                times[24], times[45], drop, intermediateEdits);
+    if (!paints.empty()) {
+        std::sort(paints.begin(), paints.end());
+        std::printf("[DRAG] %d s A/V, visible offscreen render %dx%d: median %.3f ms, p95 %.3f ms, max %.3f ms\n",
+                    seconds, visible.width(), visible.height(), paints[24], paints[45], paints.back());
+    }
+    CHECK(intermediateEdits == 0, "dragging previews without writing intermediate project states");
+    CHECK(clipStart("long-a") == clipStart("long"), "linked audio moves once with video");
+    CHECK(std::abs(clipStart("long") - 52.0 / timeline->scale()) < 1e-6, "commit final drag delta");
+    h.undo()->trigger();
+    h.pump(80);
+    CHECK(clipStart("long") == 0.0 && clipStart("long-a") == 0.0, "one undo restores the long pair");
+    pass("long linked drag, Escape and undo");
+}
+
 static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const Media& media) {
     using namespace maskmodes;
     CHECK(h.openProject(standardProject(dir, media)), "open");
@@ -2761,6 +4118,11 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     CHECK(!maskId.empty() && effectRefs("thermal_vision") == (std::vector<EffectMaskRef>{{maskId, false}}),
         "the new mask limits the effect");
     CHECK(h.activeEffectsText().contains("Inside “Rectangle 1”"), qPrintable("the row shows the mask: " + h.activeEffectsText()));
+    auto* maskFields = h.window().findChild<QWidget*>("maskSelectionTools");
+    auto* maskScroll = h.window().findChild<QScrollArea*>("maskScroll");
+    auto* maskEffects = h.window().findChild<QListWidget*>("maskTargetEffects");
+    CHECK(maskFields && !maskFields->isHidden() && maskScroll && maskScroll->isAncestorOf(maskFields) &&
+              maskEffects && maskEffects->count() == 1, "selected mask exposes its effect targets inside the scrollable settings");
     const auto [insideLeft, insideRight] = sides(frameAt());
     std::printf("[REGION] inside mask: left %.3f right %.3f\n", insideLeft, insideRight);
     CHECK(insideLeft > 0.95 && insideRight < 0.05, "inside the mask: the effect is on the left only");
@@ -2872,6 +4234,11 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
         CHECK(tracked && tracked->outside, "outside the subjects stored");
         CHECK(h.chooseEffectRegion(0, "whole"), "free the effect");
         CHECK(clipA().effects.front().maskRefs.empty(), "whole clip again");
+        h.applyEffect("cpu_or");
+        h.pump(100);
+        const int legacyRow = int(clipA().effects.size()) - 1;
+        CHECK(h.chooseEffectRegion(legacyRow, "tracked:out"), "legacy logic can target tracked subjects");
+        CHECK(effectRefs("cpu_or") == (std::vector<EffectMaskRef>{{"@tracked", true}}), "OR outside stored");
         subjects->setChecked(false);
         h.pump(100);
     }
@@ -2879,16 +4246,6 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     pass("Active Effects shows and edits where each effect applies");
 }
 
-// ------------------------------------------------------------ names, colours, markers
-//
-// Adobe-style organisation: track names (inline rename in the header) and
-// colours, Premiere clip labels and Select Label Group, After Effects mask
-// colours, effect names and named, coloured sequence markers. All of it is
-// undoable and saved with the project.
-// Premiere's editing basics through the real window: Ripple Delete (and Sync
-// Lock), gap ripple delete, Enable/Disable, Q/W, Lift/Extract, Add Edit to All
-// Tracks, the Razor tool, Snap and Linked Selection, edit-point navigation,
-// Mark Clip / Go to In/Out, Paste Attributes and Export Frame.
 static void testPremiereEditing(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     TimelineTrack v2 = track(3);
@@ -3018,7 +4375,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
 
     // Razor tool: click cuts the clip there; Shift-click cuts every track.
     trigger("Razor Tool");
-    CHECK(tl->tool() == Timeline::Tool::Razor, "C / Tools > Razor Tool selects the razor");
+    CHECK(tl->tool() == Timeline::Tool::Razor, "Tools > Razor Tool selects the razor");
     h.click(tl, h.clipPoint(0, 1, 1.0));
     h.pump(50);
     // The click lands within a pixel of 5.0 s; the cut is on a frame boundary.
@@ -3137,9 +4494,6 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     pass("Premiere editing basics: ripple delete, sync lock, enable, Q/W, lift/extract, add edit, razor, toggles, marks, paste attributes, export frame");
 }
 
-// Premiere round two through the real window: the Ripple, Rolling, Slip and
-// Slide tools (mouse drags), Add / Insert Frame Hold, Group, typing a time in
-// the timecode field and the Audio Gain dialog.
 static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Media& media) {
     const auto open = [&](const QString& name) {
         TimelineTrack v1 = track(1);
@@ -3342,8 +4696,6 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     pass("Premiere trim tools, frame holds, groups, timecode entry and audio gain");
 }
 
-// Premiere round three: the History panel (named steps, click to go back and
-// forward), J/K/L shuttle and the video thumbnails on the timeline.
 static void testHistoryShuttleThumbnails(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     TimelineTrack a1 = track(2, TimelineTrackType::Audio);
@@ -3734,6 +5086,502 @@ static void testMarkersPanel(EditorHarness& h, const QString& dir, const Media& 
     pass("Markers panel: list, jump, edit, search, color filter, delete, range markers");
 }
 
+static void testLayerSubjectMask(EditorHarness& h, const QString& dir, const Media& media) {
+    auto lower = track(1), upper = track(2);
+    auto base = clip(media.flash, "base", 0, 1.5, 0);
+    auto glass = clip(media.flash, "glass", 0, 1.5, 0);
+    glass.transform.values[ClipTransform::Opacity] = 25;
+    DetectionWorkerResult sample;
+    sample.width = 640;
+    sample.height = 360;
+    sample.sourceTime = 0;
+    DetectionBox person;
+    person.label = "person";
+    person.trackId = 1;
+    person.x = person.y = 0.10f;
+    person.w = 0.3f;
+    person.h = 0.8f;
+    person.confidence = 0.9f;
+    DetectionBox bus = person;
+    bus.trackId = 2;
+    bus.label = "bus";
+    bus.x = 0.6f;
+    sample.detections = {person, bus};
+    ScanPages::Builder pages;
+    pages.append(EditorHarness::serializedScanSample(sample));
+    base.detectionScan = {{"start", 0}, {"end", 1.5}, {"path", QString::fromStdString(base.filePath)},
+        {"pages", pages.finish()}, {"classFilter", QJsonArray{"person"}},
+        {"effectMask", QJsonObject{{"enabled", true}, {"shape", int(DetectionShape::Rectangle)}, {"feather", 0}}}};
+    AppliedEffect effect;
+    effect.instanceId = "masked-or";
+    effect.pluginId = "gpu_or";
+    effect.parameters = PluginManager::instance().findPlugin(effect.pluginId)->parameters;
+    effect.maskRefs = {{"@tracked", false}};
+    base.effects = {effect};
+    base.useClipEffects = true;
+    lower.clips = {base};
+    upper.clips = {glass};
+    CHECK(h.openProject(writeProjectFile(dir + "/underlay-mask.json", {lower, upper})), "open two-layer scan");
+    const auto grab = [&] {
+        h.scrub(0.4);
+        h.pump(150);
+        return maskmodes::render(h, QSize(320, 180));
+    };
+    const auto inside = grab();
+    CHECK(h.gl()->underlayCount() == 1 && inside.valid() && inside.at(80, 90)[2] > 70 && inside.at(240, 90)[2] < 8,
+          "the upper video does not remove the lower video's People only mask");
+    auto& saved = Project::instance().getTracks()[0].clips[0].detectionScan;
+    auto settings = saved.value("effectMask").toObject();
+    settings.insert("invert", true);
+    saved.insert("effectMask", settings);
+    const auto outside = grab();
+    CHECK(outside.valid() && outside.at(80, 90)[2] < 8 && outside.at(240, 90)[2] > 70, "inversion is local to the lower layer");
+    settings.insert("invert", false);
+    saved.insert("effectMask", settings);
+    saved.insert("hidden", QJsonArray{1});
+    const auto empty = grab();
+    CHECK(empty.valid() && empty.at(80, 90)[2] < 8 && empty.at(240, 90)[2] < 8, "hidden subject leaves no stale matte");
+    h.markSaved();
+    pass("tracked clip effects below a translucent layer, filters, invert and empty selection");
+
+    lower.locked = true;
+    CHECK(h.openProject(writeProjectFile(dir + "/locked-scan.json", {lower})), "open a locked, scanned clip");
+    h.selectClip(0, 0);
+    h.scrub(0.4);
+    h.pump(150);
+    auto* enabled = h.window().findChild<QCheckBox*>("maskTrackedSubjects");
+    auto* invert = h.window().findChild<QCheckBox*>("invertTrackedMask");
+    auto* shape = h.window().findChild<QComboBox*>("effectMaskShape");
+    auto* feather = h.window().findChild<QSlider*>("trackedMaskFeather");
+    CHECK(enabled && enabled->isChecked() && invert && shape && feather, "restored subject mask controls");
+    if (enabled && invert && shape && feather) {
+        const auto before = projectJson();
+        const auto history = AppState::instance().undoStepNames();
+        enabled->click();
+        invert->click();
+        shape->setCurrentIndex(shape->findData(int(DetectionShape::Ellipse)));
+        feather->setValue(41);
+        CHECK(enabled->isChecked() && !invert->isChecked() && shape->currentData().toInt() == int(DetectionShape::Rectangle)
+              && feather->value() == 0, "locked scan retains its automatic mask settings");
+        CHECK(projectJson() == before && history == AppState::instance().undoStepNames(),
+              "locked subject mask rejects changes without creating undo entries");
+    }
+    h.markSaved();
+    pass("tracked mask settings on locked clips");
+}
+
+static void testFrontLayer(EditorHarness& h, const QString& dir, const Media& media) {
+    auto* mono = PluginManager::instance().findPlugin("black_white");
+    if (!mono) {
+        CHECK(false, "Black & White is installed");
+        return;
+    }
+    auto back = track(1);
+    auto front = track(2);
+    auto background = clip(media.tone, "Background", 0, 5, 0);
+    AppliedEffect effect;
+    effect.instanceId = "bw";
+    effect.pluginId = "black_white";
+    effect.parameters = mono->parameters;
+    background.effects = {effect};
+    background.useClipEffects = true;
+    back.clips = {background};
+    front.clips = {clip(media.tone, "Foreground", 1, 2, 1), clip(media.tone, "Inset", 3, 1, 3)};
+    front.clips[1].transform.values[ClipTransform::Scale] = 50;
+    CHECK(h.openProject(writeProjectFile(dir + "/front-layer.json", {back, front})), "open two copies of the bars");
+    h.pump(130);
+    auto* tl = h.timeline();
+    auto* gl = h.gl();
+    tl->zoomFit(1160, 5.5);
+    h.pump(60);
+    CHECK(h.clipPoint(1, 0).y() < h.clipPoint(0, 0).y(), "foreground clip is physically above the background");
+    h.click(tl, h.clipPoint(0, 0, 0.5));
+    CHECK(tl->primaryClip() == "Background", "click selects lower clip");
+    const auto shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    const auto check = [&](double time, const QString& id, bool colorMiddle, bool colorEdge, int lower) {
+        h.scrub(time);
+        CHECK(h.waitUntil([&] { return !h.pendingPreview(); }, 5000), "settle requested layer");
+        h.pump(55);
+        CHECK(h.activeClipId() == id && int(gl->underlayCount()) == lower, "visible layer, not selection, determines coverage");
+        const QImage preview = gl->grabRenderedFrame();
+        CHECK(h.prepareExport(time).isEmpty(), "prepare foreground export");
+        std::vector<uint8_t> rgba;
+        CHECK(gl->renderExportFrame(640, 360, rgba), "render foreground export");
+        if (preview.isNull() || rgba.size() != 640 * 360 * 4) {
+            CHECK(false, "preview and export pixels available");
+            return;
+        }
+        const auto matches = [&](double x, bool color) {
+            const auto p = preview.pixelColor(int(preview.width() * x), preview.height() / 2);
+            const int offset = 4 * (180 * 640 + int(640 * x));
+            const QColor e(rgba[offset], rgba[offset + 1], rgba[offset + 2]);
+            for (const auto& pixel : {p, e}) {
+                const int span = std::max({pixel.red(), pixel.green(), pixel.blue()}) -
+                                 std::min({pixel.red(), pixel.green(), pixel.blue()});
+                if (color ? span < 150 : span > 10 || pixel.value() < 10) return false;
+            }
+            return true;
+        };
+        CHECK(matches(0.455, colorMiddle) && matches(0.08, colorEdge),
+              "lower monochrome effect affects only exposed background in preview and export");
+    };
+    check(0.5, "Background", false, false, 0);
+    check(1.0, "Foreground", true, true, 0);
+    check(2.5, "Foreground", true, true, 0);
+    check(3.5, "Inset", true, false, 1);
+    if (!shots.isEmpty()) {
+        QDir().mkpath(shots);
+        CHECK(h.window().grab().save(shots + "/layer_priority.png"), "capture actual layered editor preview");
+    }
+    check(4.0, "Background", false, false, 0);
+    {
+        auto& upper = Project::instance().getTracks()[1].clips[0];
+        const auto saved = upper;
+        upper.transform.values[ClipTransform::Scale] = 125;
+        check(1.0, "Foreground", true, true, 0);
+        upper.transform.values[ClipTransform::PositionX] = 0.75;
+        check(1.0, "Foreground", true, false, 1);
+        upper = saved;
+        upper.transform.values[ClipTransform::AnchorX] = 0.25;
+        check(1.0, "Foreground", true, false, 1);
+        upper = saved;
+        const auto* crop = PluginManager::instance().findPlugin("crop");
+        if (crop && !crop->parameters.empty()) {
+            AppliedEffect cut;
+            cut.pluginId = "crop";
+            cut.instanceId = "crop-foreground";
+            cut.parameters = crop->parameters;
+            cut.parameters.front().currentVal = 22;
+            upper.effects = {cut};
+            upper.useClipEffects = true;
+            check(1.0, "Foreground", true, false, 1);
+            upper.effects.front().enabled = false;
+            check(1.0, "Foreground", true, true, 0);
+            upper = saved;
+        } else {
+            CHECK(false, "crop plugin is installed");
+        }
+        CHECK(h.prepareExport(1.0, QSize(640, 480)).isEmpty() && gl->underlayCount() == 1,
+              "export coverage uses output aspect, not the preview dimensions");
+    }
+    {
+        GLWidget::LayerComposite layer;
+        layer.sourceWidth = 640;
+        layer.sourceHeight = 360;
+        layer.transform.rotation = 10;
+        layer.transform.scaleX = layer.transform.scaleY = 1.25;
+        CHECK(!layer.fillsCanvas({640, 360}), "rotated picture with a bare corner needs a background");
+        layer.transform.scaleX = layer.transform.scaleY = 1.5;
+        CHECK(layer.fillsCanvas({640, 360}), "rotated picture covering all four corners can omit the background");
+        layer.transform.opacity = 0.99;
+        CHECK(!layer.fillsCanvas({640, 360}), "slight transparency still needs the background");
+    }
+    check(2.0, "Foreground", true, true, 0);
+    h.selectClip(0, 0);
+    h.pump(75);
+    const auto& stats = h.previewStats();
+    const auto reads = [&] { return stats.exact + stats.synchronous + stats.deferred + stats.missing; };
+    const auto initial = reads();
+    const auto snapshot = projectJson();
+    h.deleteSelectedClip();
+    CHECK(h.saveStatusText().startsWith("Unsaved"), "delete marks the project modified immediately");
+    h.pump(75);
+    CHECK(Project::instance().getTracks()[0].clips.empty() && h.activeClipId() == "Foreground" &&
+          !h.pendingPreview() && reads() == initial, "deleting covered footage does not request a preview");
+    h.undo()->trigger();
+    CHECK(h.waitUntil([&] { return h.saveStatusText() == "No unsaved changes"; }, 4000) && projectJson() == snapshot,
+          "undo restores the saved project and the idle check clears its dirty flag");
+    h.selectClip(1, 0);
+    h.deleteSelectedClip();
+    CHECK(h.waitUntil([&] { return h.activeClipId() == "Background" && !h.pendingPreview(); }, 5000),
+          "deleting the active foreground automatically reveals the background");
+    h.undo()->trigger();
+    check(2.0, "Foreground", true, true, 0);
+    h.selectTrack(1);
+    h.toggleTrackHidden();
+    check(2.0, "Background", false, false, 0);
+    h.toggleTrackHidden();
+    check(2.0, "Foreground", true, true, 0);
+    auto* controls = h.window().findChild<TrackControl*>();
+    auto* list = controls ? controls->findChild<QListWidget*>() : nullptr;
+    if (list && list->count() == 2) {
+        list->setCurrentRow(1);
+        CHECK(controls->getSelectedTrack() == 0, "bottom list row is the background");
+        auto* moveUp = controls->findChild<QPushButton*>("moveTrackUp");
+        CHECK(moveUp && moveUp->isEnabled(), "track can be raised");
+        if (moveUp) moveUp->click();
+        check(2.0, "Background", false, false, 0);
+        h.undo()->trigger();
+        h.pump(120);
+        check(2.0, "Foreground", true, true, 0);
+    } else {
+        CHECK(false, "two tracks in control panel");
+    }
+    VideoDecoder decoder;
+    DecodedVideoFrame dark, held, unfiltered;
+    CHECK(decoder.openFile(media.flash.toStdString(), false, false), "open source shared by two layers");
+    decoder.setOpticalSmear(true, 1, 0, 0, 0);
+    CHECK(decoder.decodeFrameAt(1.95, dark) && decoder.decodeFrameAt(2.05, held) &&
+          !held.rgbData.empty() && held.rgbData.front() < 25, "lower smear holds the dark frame");
+    decoder.setOpticalSmear(false, 0, 0, 0, 0);
+    CHECK(decoder.decodeFrameAt(2.05, unfiltered) && !unfiltered.rgbData.empty() && unfiltered.rgbData.front() > 225,
+          "clean foreground at the same source time cannot reuse a smeared frame");
+    const auto flashCopy = [&](const std::string& id, double merge, double scale) {
+        auto item = clip(media.flash, id, 0, 4, 0);
+        item.transform.values[ClipTransform::Scale] = scale;
+        item.useClipEffects = true;
+        AppliedEffect smear;
+        smear.instanceId = id + "-smear";
+        smear.pluginId = "optical_smear";
+        for (const double v : {merge, 0.0, 0.0, 0.0}) {
+            const auto key = "param" + std::to_string(smear.parameters.size());
+            smear.parameters.push_back({key, key, 0, 1, v, v, false, AnimationCurve(v)});
+        }
+        item.effects = {smear};
+        return item;
+    };
+    back.clips = {flashCopy("lower", 1.0, 100)};
+    front.clips = {flashCopy("upper", 0.25, 50)};
+    CHECK(h.openProject(writeProjectFile(dir + "/shared-smear.json", {back, front})), "two temporal filters on shared footage");
+    h.pump(130);
+    const auto sampleFlash = [&](double time, int expectedMiddle) {
+        h.scrub(time);
+        CHECK(h.waitUntil([&] { return !h.pendingPreview(); }, 5000), "shared frame ready");
+        h.pump(45);
+        const auto preview = gl->grabRenderedFrame();
+        CHECK(h.prepareExport(time).isEmpty(), "prepare two temporal filters");
+        std::vector<uint8_t> rgba;
+        CHECK(gl->renderExportFrame(640, 360, rgba), "export shared media twice");
+        if (preview.isNull() || rgba.size() != 640 * 360 * 4) {
+            CHECK(false, "shared source readback");
+            return;
+        }
+        for (const int x : {40, 320}) {
+            const int target = x == 40 ? 0 : expectedMiddle;
+            const int screen = preview.pixelColor(x * preview.width() / 640, preview.height() / 2).red();
+            const int exported = rgba[4 * (180 * 640 + x)];
+            std::printf("[FRONT] t=%.2f x=%d expected=%d preview=%d export=%d\n", time, x, target, screen, exported);
+            CHECK(std::abs(screen - target) < 8 && std::abs(exported - target) < 8,
+                  "two copies of a source keep independent optical feedback across redraws");
+        }
+    };
+    sampleFlash(1.95, 0);
+    sampleFlash(2.05, 191);
+    sampleFlash(2.05, 191);
+    Project::instance().getTracks()[1].clips[0].effects[0].enabled = false;
+    sampleFlash(2.05, 255);
+    h.markSaved();
+    pass("Foreground occlusion, lower clip effects, coverage, visibility and reorder in preview/export");
+}
+
+static void testAlphaStack(EditorHarness& h, const QString& dir) {
+    const auto solid = [&](const QString& name, QColor color) {
+        QImage image(160, 90, QImage::Format_RGBA8888);
+        image.fill(color);
+        const auto path = dir + "/" + name + ".png";
+        CHECK(image.save(path), "write RGBA fixture");
+        return path;
+    };
+    const auto blue = solid("blue", QColor(0, 0, 255, 255));
+    const auto halfBlue = solid("halfBlue", QColor(0, 0, 255, 128));
+    const auto red = solid("halfRed", QColor(255, 0, 0, 128));
+    const auto associated = solid("premultRed", QColor(128, 0, 0, 128));
+    const auto transparent = solid("hole", QColor(255, 255, 255, 0));
+    const auto mov = dir + "/rgba.mov";
+    const bool prores = ffmpeg({"-y", "-loop", "1", "-i", red, "-frames:v", "5", "-c:v", "prores_ks", "-profile:v", "4",
+                               "-pix_fmt", "yuva444p10le", mov});
+    CHECK(prores, "encode ProRes 4444 with alpha");
+    const auto evaluate = [&](const QString& baseFile, const QString& overlay, int count, bool premul, double opacity,
+                              BlendMode mode, QColor expected, int tolerance = 4) {
+        std::vector<TimelineTrack> rows;
+        for (int i = 0; i < count; ++i) {
+            auto layer = track(1 + i);
+            auto item = clip(i == 0 ? baseFile : overlay, "layer" + std::to_string(i), 0, 0.15, 0);
+            item.mediaId = "plane" + std::to_string(i);
+            if (i) {
+                layer.opacity = opacity;
+                layer.blend = mode;
+                item.premultipliedAlpha = premul;
+            }
+            layer.clips.push_back(std::move(item));
+            rows.push_back(std::move(layer));
+        }
+        CHECK(h.openProject(writeProjectFile(dir + "/planes.json", std::move(rows))), "open alpha project");
+        h.scrub(0);
+        CHECK(h.waitUntil([&] { return !h.pendingPreview(); }, 4000), "all required layers ready");
+        h.pump(50);
+        CHECK(h.gl()->underlayCount() == size_t(count - 1), "partial coverage retains every lower layer");
+        const auto image = h.gl()->grabRenderedFrame();
+        CHECK(!image.isNull(), "real GL preview readback");
+        if (image.isNull()) return;
+        const auto center = image.pixelColor(image.width() / 2, image.height() / 2);
+        CHECK(h.prepareExport(0).isEmpty(), "prepare exact frame with all layers");
+        std::vector<uint8_t> rgba;
+        CHECK(h.gl()->renderExportFrame(160, 90, rgba), "export RGBA readback");
+        if (rgba.size() != 160 * 90 * 4) return;
+        const int p = 4 * (160 * 45 + 80);
+        QColor exported(rgba[p], rgba[p + 1], rgba[p + 2], rgba[p + 3]);
+        const auto close = [&](const QColor& color) {
+            return std::abs(color.red() - expected.red()) <= tolerance && std::abs(color.green() - expected.green()) <= tolerance &&
+                   std::abs(color.blue() - expected.blue()) <= tolerance && std::abs(color.alpha() - expected.alpha()) <= tolerance;
+        };
+        std::printf("[ALPHA] %d layers %s, premul=%d opacity=%.2f blend=%s ARGB expected=%08x preview=%08x export=%08x\n",
+                    count, QFileInfo(overlay).fileName().toUtf8().constData(), premul, opacity, Blend::key(mode),
+                    expected.rgba(), center.rgba(), exported.rgba());
+        CHECK(close(center) && close(exported), "preview and export match source-over reference including output alpha");
+        h.markSaved();
+    };
+    evaluate(blue, transparent, 2, false, 1.0, BlendMode::Normal, QColor(0, 0, 255));
+    evaluate(halfBlue, red, 2, false, 1.0, BlendMode::Normal, QColor(170, 0, 85, 192));
+    evaluate(blue, associated, 2, true, 1.0, BlendMode::Normal, QColor(128, 0, 127));
+    evaluate(blue, red, 2, false, 0.5, BlendMode::Normal, QColor(64, 0, 191));
+    evaluate(blue, red, 2, false, 1.0, BlendMode::Multiply, QColor(0, 0, 127));
+    evaluate(blue, red, 2, false, 1.0, BlendMode::Screen, QColor(128, 0, 255));
+    for (int n : {5, 10}) {
+        const int b = int(std::lround(255.0 * std::pow(1.0 - 0.25 * 128.0 / 255.0, n - 1)));
+        evaluate(blue, red, n, false, 0.25, BlendMode::Normal, QColor(255 - b, 0, b));
+    }
+    if (prores) evaluate(blue, mov, 2, false, 1.0, BlendMode::Normal, QColor(128, 0, 127), 9);
+    auto& rows = Project::instance().getTracks();
+    rows[0].clips.front().mediaId = "missing-plane";
+    CHECK(h.prepareExport(0).contains("missing-plane"), "missing required lower frame fails export explicitly");
+    h.markSaved();
+    pass("PNG, ProRes 4444, straight and premultiplied alpha, video track blends and exact export layers");
+}
+
+static void testStackPreview(EditorHarness& h, const QString& dir, const Media& media) {
+    TimelineTrack lower = track(1);
+    TimelineTrack upper = track(2);
+    lower.clips.push_back(clip(media.tone, "moving", 0.0, 3.0, 0.0));
+    upper.clips.push_back(clip(media.flash, "shade", 0.0, 1.0, 0.5));
+    upper.clips.front().transform.values[ClipTransform::Opacity] = 50.0;
+    upper.clips.push_back(clip(media.flash, "second", 0.0, 0.5, 2.0));
+    const QString path = writeProjectFile(dir + "/stacked.json", {lower, upper});
+    CHECK(h.openProject(path), "open stacked preview project");
+    const int previousQuality = h.qualityCombo()->currentIndex();
+    h.qualityCombo()->setCurrentIndex(0);
+    h.selectClip(1, 0);
+    h.scrub(0.75);
+    h.markRange(0.6, 1.0);
+    h.pump(120);
+    auto* render = h.window().findChild<QAction*>("preRenderStackedClips");
+    auto* clear = h.window().findChild<QAction*>("clearStackPreviews");
+    CHECK(render && clear && !clear->isEnabled(), "stack actions are available with an empty cache");
+    if (!render || !clear) return;
+    CHECK(!render->shortcut().isEmpty(), "pre-render is bound to a shortcut");
+    const auto before = projectJson();
+    const auto revision = h.editCounter();
+    const bool async = VideoEngine::instance().isAsyncDecodeEnabled();
+    render->trigger();
+    const auto marked = h.stackRanges();
+    CHECK(marked.size() == 1 && marked[0].first == 0.6 && marked[0].second == 1.0 && clear->isEnabled(),
+          "only the marked overlap has a green line");
+    CHECK(h.playhead() == 0.75 && !h.isPlaying() && !h.gl()->showingStackPreview() &&
+          h.editCounter() == revision && projectJson() == before && VideoEngine::instance().isAsyncDecodeEnabled() == async,
+          "render restores live editing and does not alter clips, sources, playhead or undo state");
+    render->trigger();
+    CHECK(h.stackRanges() == marked, "repeated command reuses the marked frames");
+
+    // Cancellation of a second, larger batch leaves the first range usable.
+    bool cancelled = false;
+    QTimer cancel;
+    cancel.setSingleShot(true);
+    QObject::connect(&cancel, &QTimer::timeout, [&] {
+        if (auto* progress = h.window().findChild<QProgressDialog*>("stackRenderProgress")) {
+            cancelled = true;
+            progress->cancel();
+        }
+    });
+    cancel.start(0);
+    h.editCommand("prerender_selection");
+    cancel.stop();
+    CHECK(cancelled && h.stackRanges() == marked && h.playhead() == 0.75,
+          "cancel preserves the completed range and restores the playhead");
+
+    GLWidget* view = h.gl();
+    std::vector<uint8_t> direct;
+    const auto initialHits = h.previewStats().preRendered;
+    CHECK(h.prepareExport(0.8, QSize(640, 360)).isEmpty() && view->renderExportFrame(640, 360, direct),
+          "render the original layers as an independent reference");
+    view->releaseExportTargets();
+    CHECK(h.previewStats().preRendered == initialHits && !view->showingStackPreview(),
+          "exports never substitute a cached preview");
+    h.togglePlayback();
+    h.scrub(0.8);
+    view->renderFrameNow();
+    const QImage shown = view->grabRenderedFrame();
+    CHECK(h.previewStats().preRendered > initialHits && view->showingStackPreview() && !shown.isNull(),
+          "playback selects the cached frame before scheduling decodes");
+    if (!shown.isNull() && direct.size() == 640 * 360 * 4) {
+        const QImage raw(direct.data(), 640, 360, QImage::Format_RGBA8888);
+        const auto small = [](const QImage& image) {
+            return image.scaled(80, 45, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        };
+        const auto reference = small(raw);
+        const auto cached = small(shown);
+        double difference = 0;
+        int peak = 0;
+        for (int y = 0; y < reference.height(); ++y) {
+            for (int x = 0; x < reference.width(); ++x) {
+                const auto a = reference.pixelColor(x, y);
+                const auto b = cached.pixelColor(x, y);
+                difference += std::abs(a.red() - b.red()) + std::abs(a.green() - b.green()) + std::abs(a.blue() - b.blue());
+                peak = std::max(peak, a.value());
+            }
+        }
+        const double mae = difference / (reference.width() * reference.height() * 3);
+        std::printf("[STACK] export vs playback mean channel error %.3f, peak %d\n", mae, peak);
+        CHECK(peak > 80 && peak < 175 && mae < 3.0, "cached image matches a fresh half-opacity composite without flipping or reprocessing");
+    }
+    h.scrub(0.9);
+    view->renderFrameNow();
+    CHECK(view->showingStackPreview(), "next cached frame is uploaded as a texture update");
+    h.togglePlayback();
+    h.pump(150);
+    CHECK(!view->showingStackPreview(), "pause restores the original editable layers");
+    h.editCommand("prerender_selection");
+    const auto selected = h.stackRanges();
+    CHECK(selected.size() == 1 && selected[0].first == 0.5 && selected[0].second == 1.5,
+          "clip command fills missing frames on both sides without rendering a different clip");
+    h.markRange(-1.0, -1.0);
+    render->trigger();
+    const auto all = h.stackRanges();
+    CHECK(all.size() == 2 && all[1].first == 2.0 && all[1].second == 2.5,
+          "whole sequence includes the other stack but not the single-track gap");
+    CHECK(projectJson() == before && h.editCounter() == revision, "incremental rendering and playback create no edits");
+    const auto shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    if (!shots.isEmpty()) {
+        QDir().mkpath(shots);
+        h.timeline()->zoomFit(910, 3.0);
+        h.pump(80);
+        h.timeline()->grab(QRect(0, 0, 930, 155)).save(shots + "/stack-prerender.png");
+    }
+    h.scrub(1.8);
+    h.pump(100);
+    const auto hits = h.previewStats().preRendered;
+    h.togglePlayback();
+    h.scrub(1.8);
+    CHECK(!view->showingStackPreview() && h.previewStats().preRendered == hits, "gap uses normal source playback");
+    h.togglePlayback();
+    h.scrub(0.8);
+    h.selectClip(1, 0);
+    h.pump(100);
+    auto* opacity = h.window().findChild<QDoubleSpinBox*>("motion_opacity");
+    CHECK(opacity, "opacity editor available");
+    if (opacity) opacity->setValue(30.0);
+    h.pump(80);
+    CHECK(!clear->isEnabled() && h.stackRanges().empty(), "opacity change invalidates the cache and ruler");
+    h.markRange(0.7, 0.9);
+    render->trigger();
+    CHECK(clear->isEnabled(), "can render the edited stack");
+    clear->trigger();
+    CHECK(h.stackRanges().empty() && !clear->isEnabled(), "manual clear discards the previews");
+    h.qualityCombo()->setCurrentIndex(previousQuality);
+    h.markRange(-1.0, -1.0);
+    h.markSaved();
+    pass("non-destructive stacked pre-render, ranges, cancellation, playback, export and invalidation");
+}
+
 static void testCompositing(EditorHarness& h, const QString& dir, const Media& media) {
     const QString narrowFile = dir + "/composite_43.mp4";
     if (!QFileInfo::exists(narrowFile)) {
@@ -3926,8 +5774,6 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
     pass("Compositing: tracks stack with Motion, Opacity, blend modes and keyframes; fit; export");
 }
 
-// File > New items: titles, color mattes, bars, the counting leader and
-// adjustment layers, drawn at the sequence size and composited like footage.
 static void testGenerators(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "bars", 0.0, 4.0, 0.0));
@@ -3985,7 +5831,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     h.pump(100);
     const QImage barsOnly = grab();
 
-    // ---- Text: File > New > Text at the playhead, on a new track above.
+    // Text
     auto* newText = h.window().findChild<QAction*>("newTextAction");
     CHECK(newText != nullptr, "File > New > Text exists");
     if (!newText) return;
@@ -4070,7 +5916,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     h.pump(100);
     CHECK(changed(grab(), bigger, QRectF(0.0, 0.0, 1.0, 1.0), 60).fraction < 0.01, "the reopened title renders the same");
 
-    // ---- Color matte: an opaque matte hides the tracks below.
+    // Color matte
     QJsonObject red;
     red["color"] = "#FF0000";
     h.scrub(0.5);
@@ -4080,7 +5926,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     h.pump(100);
     const QImage matte = grab();
     const QColor matteColor = at(matte, 0.5, 0.5);
-    std::printf("[GENERATORS] matte: (%d, %d, %d), underlays %d\n", matteColor.red(), matteColor.green(), matteColor.blue(),
+    std::printf("[GENERATORS] matte: (%d, %d, %d), underlays %zu\n", matteColor.red(), matteColor.green(), matteColor.blue(),
                 view->underlayCount());
     CHECK(Project::instance().getTracks().size() == 3 && Project::instance().getTracks()[2].clips[0].generator == Generators::kColor,
           "the matte goes on a new track (the others are busy at the playhead)");
@@ -4088,7 +5934,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
           "an opaque full-frame matte covers the frame and nothing below is rendered");
     CHECK(Project::instance().getTracks()[2].clips[0].name == "Color Matte", "named Color Matte");
 
-    // ---- Bars and counting leader (fresh project, generated clips only).
+    // Bars and counting leader
     CHECK(h.openProject(writeProjectFile(dir + "/generators_bars.json", {track(1)})), "open an empty sequence");
     h.pump(100);
     h.selectTrack(0);
@@ -4133,7 +5979,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
         CHECK(sweep > 0.1 && digit > 0.05, "the leader's wipe sweeps and its number counts down");
     }
 
-    // ---- Adjustment layer: its effects change every track below.
+    // Adjustment layer
     v1 = track(1);
     v1.clips.push_back(clip(media.tone, "bars", 0.0, 4.0, 0.0));
     CHECK(h.openProject(writeProjectFile(dir + "/generators_adjust.json", {v1})), "open");
@@ -4179,7 +6025,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
         CHECK(stillColourful == colourfulSamples, "an adjustment layer at 0% opacity leaves the picture unchanged");
     }
 
-    // ---- Apply Default Video Transition: a Cross Dissolve at the nearest edit.
+    // Apply Default Video Transition
     v1 = track(1);
     v1.clips.push_back(clip(media.tone, "left", 0.0, 2.0, 0.0));
     v1.clips.push_back(clip(media.flash, "right", 0.0, 2.0, 2.0));
@@ -4200,7 +6046,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     h.pump(60);
     CHECK(Project::instance().getTracks()[0].transitions.empty(), "undo removes it");
 
-    // ---- Export: a title over a matte, rendered by the real export dialog.
+    // Export
     {
         TimelineTrack base = track(1);
         TimelineTrack over = track(2);
@@ -4302,6 +6148,41 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
 
 // Project panel, Source Monitor, Insert / Overwrite and drags from the bin.
 static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media& media) {
+    {
+        std::atomic<int> reads{0};
+        std::atomic<bool> staleCancelled{false};
+        const auto uiThread = std::this_thread::get_id();
+        SourceMonitor slow;
+        slow.setMedia("old", "Old", 6, 30, -1, -1, false,
+                      [&](double, QSize, const std::function<bool()>& cancelled) {
+            ++reads;
+            if (std::this_thread::get_id() != uiThread) {
+                for (int i = 0; i < 1500 && !cancelled(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                staleCancelled = cancelled();
+            }
+            QImage stale(10, 10, QImage::Format_RGB32);
+            stale.fill(Qt::red);
+            return stale;
+        });
+        CHECK(h.waitUntil([&] { return reads.load() > 0; }, 2000), "source worker begins");
+        slow.setMedia("new", "New", 6, 30, -1, -1, false,
+                      [&](double time, QSize, const std::function<bool()>&) {
+            ++reads;
+            QImage stamp(10, 10, QImage::Format_RGB32);
+            stamp.fill(QColor(0, qRound(time * 10), 0));
+            return stamp;
+        });
+        CHECK(slow.currentImage().isNull(), "switching media clears the old picture immediately");
+        for (int i = 1; i <= 50; ++i) slow.setPosition(i * 0.1);
+        const bool latest = h.waitUntil([&] { return !slow.currentImage().isNull(); }, 2000);
+        CHECK(latest && staleCancelled.load() && slow.currentImage().pixelColor(0, 0) == QColor(0, 50, 0),
+              "old media cancelled off-thread; only the last seek paints");
+        slow.setMedia({}, {}, 0, 30, -1, -1, false);
+        h.pump(30);
+        CHECK(!slow.hasMedia() && slow.currentImage().isNull(), "cleared source stays empty");
+    }
     TimelineTrack v1 = track(1);
     TimelineTrack a1 = track(2, TimelineTrackType::Audio);
     ProjectClip toneVideo = clip(media.tone, "tone", 0.0, 3.0, 0.0);
@@ -4333,7 +6214,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
           "the Project panel lists every media item, the sequence's with its length, size and audio");
     CHECK(!h.projectModified(), "filling in what the decoders know about the media is not an edit");
 
-    // ---- Source Monitor: open, scrub, mark.
+    // Source Monitor
     SourceMonitor* monitor = h.sourceMonitor();
     CHECK(monitor != nullptr, "the Source Monitor exists");
     if (!monitor) return;
@@ -4354,11 +6235,15 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
         }
         return count > 0 ? sum / count : -1.0;
     };
+    for (int i = 0; i < 20; ++i) monitor->setPosition(i % 2 ? 1.25 : 4.1);
     monitor->setPosition(2.05);
-    h.pump(40);
+    CHECK(h.waitUntil([&] { return meanBrightness(monitor->currentImage()) > 200; }, 3000), "last source seek wins");
     const double flashLevel = meanBrightness(monitor->currentImage());
     monitor->setPosition(1.0);
-    h.pump(40);
+    CHECK(h.waitUntil([&] {
+        const auto level = meanBrightness(monitor->currentImage());
+        return level >= 0.0 && level < 30;
+    }, 3000), "seek backwards to dark frame");
     const double darkLevel = meanBrightness(monitor->currentImage());
     std::printf("[SOURCE] monitor brightness at 2.05 s: %.0f, at 1.0 s: %.0f\n", flashLevel, darkLevel);
     CHECK(flashLevel > 200.0 && darkLevel >= 0.0 && darkLevel < 30.0, "the monitor shows the frame at its playhead");
@@ -4373,7 +6258,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
               std::abs(monitor->rangeEnd() - monitor->rangeStart() - 1.0) < 1e-6,
           "the marks are kept with the media item");
 
-    // ---- Overwrite at the playhead (1.0 s) on V1.
+    // Overwrite at the playhead
     auto* overwriteButton = monitor->findChild<QToolButton*>("sourceOverwrite");
     auto* insertButton = monitor->findChild<QToolButton*>("sourceInsert");
     CHECK(overwriteButton && insertButton, "Insert and Overwrite buttons");
@@ -4413,7 +6298,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     h.pump(80);
     CHECK(tracks[0].clips.size() == 1 && tracks[1].clips.size() == 1, "undo removes the overwrite");
 
-    // ---- Insert at 1.0 s: later material moves right.
+    // Insert at 1.0 s
     h.scrub(1.0);
     insertButton->click();
     h.pump(100);
@@ -4428,7 +6313,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     h.undo()->trigger();
     h.pump(80);
 
-    // ---- Drag from the Project panel to the timeline (after the clip).
+    // Drag from the Project panel to the timeline
     {
         QMimeData mime;
         mime.setData(MediaPool::kMediaMime, QByteArray("m_flash"));
@@ -4444,7 +6329,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     CHECK(dropped && dropped->mediaId == "m_flash" && std::abs(dropped->sourceStart - 1.5) < 1e-6 &&
               std::abs(dropped->timelineStart - 3.5) < 0.05 && clipAt(1, 3.6), "dragging media from the bin places its In to Out there");
 
-    // ---- Saved and reopened: the media list and its marks.
+    // Saved and reopened
     const QString saved = dir + "/source_saved.json";
     CHECK(h.saveProjectTo(saved) && h.openProject(saved), "save and reopen");
     h.pump(100);
@@ -4453,7 +6338,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
               std::abs(flash->markOut - 2.5) < 1e-6 && std::abs(flash->duration - 6.0) < 0.1,
           "media, metadata and source marks are saved");
 
-    // ---- Remove Unused: the bin keeps only what the sequence uses.
+    // Remove Unused
     for (const auto& t : Project::instance().getTracks()) {
         std::set<std::string> doomed;
         for (const auto& c : t.clips) {
@@ -4471,7 +6356,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     h.pump(60);
     CHECK(Project::instance().media().size() == 2, "undo brings it back");
 
-    // ---- Match Frame (F): the clip under the playhead, at the same frame.
+    // Match Frame
     h.scrub(1.25);
     h.pump(40);
     h.editCommand("match_frame");
@@ -4479,7 +6364,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     CHECK(monitor->mediaId() == "m_tone" && std::abs(monitor->position() - 1.25) < 0.02 && std::abs(monitor->markIn()) < 1e-6 &&
               std::abs(monitor->markOut() - 3.0) < 1e-6, "Match Frame opens the clip's media at the same frame with its In and Out");
 
-    // ---- Source playback with sound (the tone media plays 440 Hz).
+    // Source playback with sound
     monitor->setPosition(1.0);
     AudioEngine::instance().setOutputCapture(96000);
     monitor->togglePlayback();
@@ -4498,7 +6383,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     CHECK(pictureTime > 1.3 && std::abs(pictureTime - audioClock) < 0.1, "the picture follows the sound");
     CHECK(!AudioEngine::instance().isPlaying() && !monitor->isPlaying(), "pausing the source stops its sound");
 
-    // ---- Video Options: Fill Frame / Set to Frame Size for a 4:3 clip.
+    // Video Options
     const QString narrow = dir + "/composite_43.mp4";
     if (!QFileInfo::exists(narrow)) {
         ffmpeg({"-y", "-f", "lavfi", "-i", "testsrc2=s=480x360:r=30:d=2", "-c:v", "libx264", "-preset", "veryfast",
@@ -4752,10 +6637,386 @@ static void testScopes(EditorHarness& h, const QString& dir) {
     pass("Lumetri Scopes: waveform, RGB parade, vectorscope and histogram measure the output");
 }
 
-// Opt-in (Z_EDITOR_TESTS=layersbench): playback of stacked 1080p layers.
-// Reports paints per second and UI-thread stalls for footage alone, a title
-// over footage (the background decoder serves the footage) and footage over
-// footage (the lower layer decodes on the UI thread).
+static void benchmarkEditing(EditorHarness& h, const QString& dir, const Media& media) {
+    const auto* thermal = PluginManager::instance().findPlugin("thermal_vision");
+    if (!thermal) {
+        CHECK(false, "load effects for the edit benchmark");
+        return;
+    }
+    constexpr int layers = 10, count = 100;
+    std::vector<TimelineTrack> rows;
+    for (int row = 0; row < layers; ++row) {
+        rows.push_back(track(row + 1));
+        for (int j = 0; j < count; ++j) {
+            const auto key = std::to_string(row) + "-" + std::to_string(j);
+            auto c = clip(media.tone, key, 0, 1.6, 2.0 * j);
+            c.mediaId = "video-" + std::to_string(row);
+            AppliedEffect fx;
+            fx.instanceId = "fx-" + key;
+            fx.pluginId = "thermal_vision";
+            fx.parameters = thermal->parameters;
+            c.effects.push_back(std::move(fx));
+            c.useClipEffects = true;
+            if (j == 1 && row == layers - 1) c.transform.values[ClipTransform::Scale] = 125;
+            rows.back().clips.push_back(std::move(c));
+        }
+    }
+    CHECK(h.openProject(writeProjectFile(dir + "/benchmark-editing.json", std::move(rows))), "open edit benchmark");
+    auto* tl = h.timeline();
+    const auto scale = tl->scale();
+    tl->zoomFit(1200, 12);
+    h.scrub(0.5);
+    h.pump(650);
+    auto& engine = VideoEngine::instance();
+    const auto& tracks = Project::instance().getTracks();
+    const auto settle = [&] {
+        CHECK(h.waitUntil([&] { return !h.pendingPreview(); }, 6000), "preview ready");
+        h.pump(70);
+    };
+    const auto startDecode = engine.previewMetrics();
+    h.scrub(2.5);
+    settle();
+    CHECK(h.gl()->underlayCount() == 0, "zoomed opaque cover excludes all nine lower layers");
+    std::printf("[EDIT] 125 percent top underlays=%zu batchDecodes=%llu\n", h.gl()->underlayCount(),
+                static_cast<unsigned long long>(engine.previewMetrics().decoded - startDecode.decoded));
+    h.scrub(0.5);
+    settle();
+    CHECK(h.gl()->underlayCount() == 0, "opaque cover excludes lower layers");
+    const auto send = [&](QEvent::Type type, QPoint pos) {
+        QMouseEvent event(type, pos, tl->mapToGlobal(pos), type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(tl, &event);
+    };
+    const auto elapsed = [&](qint64 start) { return (h.nowNs() - start) * 1e-6; };
+    const auto& stats = h.previewStats();
+    const auto requests = [&] { return stats.exact + stats.synchronous + stats.deferred + stats.missing; };
+    const auto original = projectJson();
+    const auto from = h.clipPoint(8, 1, 0.6);
+    const auto reads = requests();
+    h.clearPaints();
+    const auto press = h.nowNs();
+    send(QEvent::MouseButtonPress, from);
+    const auto down = elapsed(press);
+    QPoint to;
+    std::vector<double> moves;
+    for (int i = 0; i < 40; ++i) {
+        to = from + QPoint(7 + i * 2, 0);
+        auto tick = h.nowNs();
+        send(QEvent::MouseMove, to);
+        moves.push_back(elapsed(tick));
+        h.pump(3);
+    }
+    const auto paints = h.paints().size();
+    const auto dragReads = requests() - reads;
+    CHECK(tl->clipDragActive() && dragReads == 0 && paints == 0, "no preview requests or video paints during drag");
+    CHECK(tracks[8].clips[1].timelineStart == 2, "drag has not committed");
+    const auto drop = h.nowNs();
+    send(QEvent::MouseButtonRelease, to);
+    const auto release = elapsed(drop);
+    QApplication::processEvents();
+    const auto flushed = elapsed(drop);
+    std::sort(moves.begin(), moves.end());
+    std::printf("[EDIT] clips=1000 press=%.3f move95=%.3f dragRequests=%d paints=%zu drop=%.3f plusPump=%.3f\n",
+                down, moves[37], dragReads, paints, release, flushed);
+    CHECK(clipStart("8-1") > 2.01, "commit drag");
+    CHECK(!tl->clipDragActive() && !h.pendingPreview() && requests() == reads, "off-playhead move reuses preview");
+    h.undo()->trigger();
+    settle();
+    CHECK(projectJson() == original, "busy move undo preserves every clip and effect");
+    const auto deleteReads = requests();
+    std::vector<double> deletes, dispatch;
+    for (int i = 0; i < 9; ++i) {
+        h.selectClip(6, 2);
+        h.pump(20);
+        const auto before = tracks[6].clips.size();
+        const auto started = h.nowNs();
+        h.deleteSelectedClip();
+        deletes.push_back(elapsed(started));
+        QApplication::processEvents();
+        dispatch.push_back(elapsed(started));
+        CHECK(tracks[6].clips.size() + 1 == before, "delete commits immediately");
+        h.pump(25);
+    }
+    CHECK(requests() == deleteReads && !h.pendingPreview(), "off-playhead deletes do not restart preview");
+    std::sort(deletes.begin(), deletes.end());
+    std::sort(dispatch.begin(), dispatch.end());
+    std::printf("[EDIT] delete n=9 med=%.3f max=%.3f plusPumpMed=%.3f plusPumpMax=%.3f\n",
+                deletes[4], deletes.back(), dispatch[4], dispatch.back());
+    h.selectClip(9, 0);
+    h.pump(50);
+    const auto start = h.nowNs();
+    h.deleteSelectedClip();
+    const auto foregroundDelete = elapsed(start);
+    CHECK(h.waitUntil([&] { return h.activeClipId() == "8-0" && !h.pendingPreview(); }, 6000), "expose next layer");
+    std::printf("[EDIT] frontDelete=%.3f nextLayer=%.3f\n", foregroundDelete, elapsed(start));
+    h.undo()->trigger();
+    settle();
+    CHECK(h.activeClipId() == "9-0", "undo restores the topmost video");
+    tl->zoomFit(1220, 1000.0 / scale);
+    h.markSaved();
+}
+
+static void benchmarkPlayhead(EditorHarness& h, const QString& dir, const Media& media) {
+    std::vector<TimelineTrack> rows{track(1)};
+    rows[0].clips.push_back(clip(media.tone, "front", 0, 5, 0));
+    for (int r = 0; r < 10; ++r) {
+        auto lane = track(r + 2, TimelineTrackType::Audio);
+        for (int i = 0; i < 200; ++i) {
+            auto c = clip(media.tone, "voice-" + std::to_string(r) + "-" + std::to_string(i), 0, 2, 6 + i * 2);
+            c.volume = 0.5;
+            lane.clips.push_back(std::move(c));
+        }
+        rows.push_back(std::move(lane));
+    }
+    CHECK(h.openProject(writeProjectFile(dir + "/clock.json", std::move(rows))), "open two thousand audio edits");
+    h.scrub(0);
+    h.pump(600);
+    h.togglePlayback();
+    std::vector<double> calls;
+    const auto before = h.playhead();
+    for (int n = 0; n < 160; ++n) {
+        const auto start = h.nowNs();
+        h.clockTick();
+        calls.push_back((h.nowNs() - start) * 1e-6);
+        h.pump(3);
+    }
+    const auto after = h.playhead();
+    if (h.isPlaying()) h.togglePlayback();
+    std::sort(calls.begin(), calls.end());
+    std::printf("[CLOCK] 2000 audio edits: %zu timer calls; median %.4f ms, p95 %.4f ms, worst %.4f ms; transport %.3f s\n",
+                calls.size(), calls[80], calls[151], calls.back(), after - before);
+    CHECK(after > before && after < 5, "transport advances inside the measured shot");
+    h.markSaved();
+    pass("playhead callback in a sequence with two thousand audio edits");
+}
+
+static void benchmarkSource(EditorHarness& h, const QString& dir) {
+    const auto file = dir + "/srcbench.mp4";
+    CHECK(ffmpeg({"-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=5",
+                  "-vf", "drawbox=enable='between(t,3.8,3.95)':c=white:t=fill",
+                  "-c:v", "libx264", "-preset", "ultrafast", "-g", "120", "-sc_threshold", "0",
+                  "-pix_fmt", "yuv420p", file}, nullptr, 120000), "generate long GOP Source Monitor fixture");
+    auto video = track(1);
+    video.clips.push_back(clip(file, "source", 0.0, 4.8, 0));
+    CHECK(h.openProject(writeProjectFile(dir + "/srcbench.json", {video})), "open source workload");
+    h.openInSourceMonitor("m_srcbench");
+    auto* monitor = h.sourceMonitor();
+    if (!monitor || !h.waitUntil([&] { return !monitor->currentImage().isNull(); }, 5000)) {
+        CHECK(false, "initial Source Monitor frame loaded");
+        return;
+    }
+    h.pump(150);
+    std::vector<double> calls;
+    for (int i = 0; i < 17; ++i) {
+        const auto start = h.nowNs();
+        monitor->setPosition((i % 2 ? 3.4 : 0.2) + i / 60.0);
+        calls.push_back((h.nowNs() - start) * 1e-6);
+        h.pump(2);
+    }
+    const auto atFlash = [&] {
+        const QImage image = monitor->currentImage();
+        if (image.isNull()) return false;
+        for (int y = 2; y < image.height(); y += 37) {
+            for (int x = 2; x < image.width(); x += 41) {
+                const QColor c = image.pixelColor(x, y);
+                if (std::min({c.red(), c.green(), c.blue()}) < 240) return false;
+            }
+        }
+        return true;
+    };
+    const auto seekToFlash = [&] {
+        const auto request = h.nowNs();
+        monitor->setPosition(3.87);
+        if (!h.waitUntil(atFlash, 6000)) return -1.0;
+        return (h.nowNs() - request) * 1e-6;
+    };
+    const double elapsed = seekToFlash();
+    std::sort(calls.begin(), calls.end());
+    std::printf("[SOURCE] 1080p30 GOP120 n=%zu median=%.3f p95=%.3f max=%.3f finalMs=%.2f\n",
+                calls.size(), calls[calls.size() / 2], calls[size_t(0.95 * (calls.size() - 1))], calls.back(),
+                elapsed);
+    CHECK(elapsed >= 0, "the final seek delivers the white reference frame");
+    for (const double position : {0.4, 3.65}) {
+        monitor->setPosition(position);
+        CHECK(h.waitUntil([&] { return !monitor->currentImage().isNull() && !atFlash(); }, 6000),
+              "control seek shows pattern before white reference frame");
+        const auto latency = seekToFlash();
+        std::printf("[SOURCE] settled seek from %.2fs to 3.87s: %.2fms\n", position, latency);
+        CHECK(latency >= 0, "settled seek reaches reference frame");
+    }
+    h.markSaved();
+}
+
+static void benchmarkEffectPressure(EditorHarness& h, const QString& dir) {
+    const auto file = dir + "/effects-load.mp4";
+    CHECK(ffmpeg({"-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=5", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60",
+                  "-pix_fmt", "yuv420p", file}, nullptr, 120000), "generate effects workload");
+    auto* blur = PluginManager::instance().findPlugin("gaussian_blur");
+    auto* radial = PluginManager::instance().findPlugin("radial_blur");
+    if (!blur || !radial) {
+        CHECK(false, "load blur shaders for pressure benchmark");
+        return;
+    }
+    std::vector<TimelineTrack> stack;
+    for (int i = 0; i < 4; ++i) {
+        auto c = clip(file, "layer" + std::to_string(i), 0, 4.9, 0);
+        c.mediaId = "pressure" + std::to_string(i);
+        c.useClipEffects = true;
+        if (i) c.transform.values[ClipTransform::Opacity] = 65;
+        for (int passIndex = 0; passIndex < 4; ++passIndex) {
+            AppliedEffect fx;
+            fx.instanceId = c.id + "-" + std::to_string(passIndex);
+            fx.pluginId = passIndex % 2 ? "radial_blur" : "gaussian_blur";
+            fx.parameters = (passIndex % 2 ? radial : blur)->parameters;
+            fx.parameters.front().defaultVal = passIndex % 2 ? 4.0 : 60.0;
+            c.effects.push_back(std::move(fx));
+        }
+        stack.push_back(track(i + 1));
+        stack.back().clips.push_back(std::move(c));
+    }
+    const int oldQuality = h.qualityCombo()->currentIndex();
+    const auto project = writeProjectFile(dir + "/effects-load.json", std::move(stack));
+    for (int mode : {0, 3}) {
+        if (mode >= h.qualityCombo()->count()) continue;
+        h.qualityCombo()->setCurrentIndex(mode);
+        CHECK(h.openProject(project), "open four 1080p60 streams with four filters on each");
+        h.scrub(0.0);
+        h.pump(800);
+        const auto initial = h.gl()->previewRenderSize();
+        h.previewStats() = {};
+        h.clearPaints();
+        h.startHeartbeat();
+        const auto start = h.nowNs();
+        h.togglePlayback();
+        h.pump(3000);
+        const double elapsed = (h.nowNs() - start) * 1e-9;
+        const double end = h.playhead();
+        const auto quality = h.gl()->previewRenderSize();
+        const auto avg = h.gl()->getAvgRenderTimeMs();
+        if (h.isPlaying()) h.togglePlayback();
+        h.stopHeartbeat();
+        auto gaps = h.heartbeatGapsMs();
+        std::sort(gaps.begin(), gaps.end());
+        std::set<int> seen;
+        for (const auto& p : h.paints()) {
+            if (std::isfinite(p.pts) && p.pts >= 0.0 && p.pts <= end + 0.001) seen.insert(int(std::llround(p.pts * 60.0)));
+        }
+        const auto stats = h.previewStats();
+        std::printf("[PRESSURE] mode=%d pixels=%dx%d -> %dx%d unique=%zu/%d fps=%.2f clockDrops=%llu gap95=%.2f max=%.2f submitAvg=%.2f wait=%llu sync=%d\n",
+                    mode, initial.width(), initial.height(), quality.width(), quality.height(), seen.size(), int(end * 60) + 1,
+                    seen.size() / elapsed, stats.skippedClock, gaps.empty() ? 0.0 : gaps[size_t(gaps.size() * 0.95)],
+                    gaps.empty() ? 0.0 : gaps.back(), avg, stats.held, stats.synchronous);
+        CHECK(!seen.empty() && !stats.synchronous && h.gl()->underlayCount() == 3, "render all layers without a synchronous decode");
+        h.pump(150);
+        CHECK(h.gl()->previewRenderSize() == initial, "pausing restores the preview size");
+    }
+    h.qualityCombo()->setCurrentIndex(oldQuality);
+    h.markSaved();
+    pass("effects pressure benchmark");
+}
+
+static void benchmarkEngine(EditorHarness& h, const QString& dir, bool opaqueStack = false) {
+    const auto p95 = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values.empty() ? 0.0 : values[size_t(std::ceil(0.95 * values.size())) - 1];
+    };
+    auto& engine = VideoEngine::instance();
+    const int oldQuality = h.qualityCombo()->currentIndex();
+    h.qualityCombo()->setCurrentIndex(0);
+    struct Workload { int layers; int height; int fps; int topScale = 100; };
+    const std::vector<Workload> mixed{{1,1080,30}, {2,1080,30}, {5,360,30}, {10,360,30}, {1,2160,24}};
+    const std::vector<Workload> covered{{1,1080,30,125}, {10,1080,30}, {10,1080,30,125}};
+    for (const auto test : opaqueStack ? covered : mixed) {
+        const auto file = dir + QString("/workload_%1.mp4").arg(test.height);
+        if (!QFileInfo::exists(file)) {
+            const auto source = QString("testsrc2=s=%1x%2:r=%3:d=5").arg(test.height * 16 / 9).arg(test.height).arg(test.fps);
+            CHECK(ffmpeg({"-f", "lavfi", "-i", source, "-c:v", "libx264", "-preset", "ultrafast", "-g", "60",
+                          "-pix_fmt", "yuv420p", file}, nullptr, 240000), "generate engine workload");
+        }
+        std::vector<TimelineTrack> stack;
+        for (int i = 0; i < test.layers; ++i) {
+            auto footage = clip(file, "shot" + std::to_string(i), 0, 4.9, 0);
+            footage.mediaId = "view" + std::to_string(i);
+            if (opaqueStack && i == test.layers - 1) {
+                footage.transform.values[ClipTransform::Scale] = test.topScale;
+            } else if (i) {
+                footage.transform.values[ClipTransform::Opacity] = 65;
+            }
+            stack.push_back(track(i + 1));
+            stack.back().clips.push_back(std::move(footage));
+        }
+        CHECK(h.openProject(writeProjectFile(dir + "/load.json", std::move(stack))), "open generated render stack");
+        h.scrub(0);
+        h.pump(500);
+        const auto counters = engine.previewMetrics();
+        const auto underruns = AudioEngine::instance().underrunCount();
+        h.previewStats() = {};
+        h.clearPaints();
+        h.startHeartbeat();
+        const qint64 started = h.nowNs();
+        h.togglePlayback();
+        h.pump(3000);
+        const double elapsed = (h.nowNs() - started) * 1e-9;
+        const double end = h.playhead();
+        h.togglePlayback();
+        h.stopHeartbeat();
+        const int expected = int(std::floor(end * test.fps + 0.0005)) + 1;
+        std::set<int> seen;
+        int repeats = 0, backwards = 0, previous = -1;
+        for (const auto& sample : h.paints()) {
+            if (!std::isfinite(sample.pts) || sample.pts < 0.0) continue;
+            const int index = int(std::llround(sample.pts * test.fps));
+            if (index >= expected) continue;
+            if (index == previous) ++repeats;
+            if (index < previous) ++backwards;
+            previous = index;
+            seen.insert(index);
+        }
+        const auto stats = h.previewStats();
+        const auto counts = engine.previewMetrics();
+        if (opaqueStack) {
+            CHECK(h.gl()->underlayCount() == 0, "covered stack retains only the top layer");
+            std::printf("[COVER] layers=%d top=%d underlays=%zu batchDecoded=%llu\n", test.layers, test.topScale,
+                        h.gl()->underlayCount(), static_cast<unsigned long long>(counts.decoded - counters.decoded));
+        }
+        const auto bytes = engine.getCacheByteSize();
+        const auto audioGaps = AudioEngine::instance().underrunCount() - underruns;
+        const auto gaps = h.heartbeatGapsMs();
+        std::vector<double> scrubs;
+        for (int i = 0; i < 17; ++i) {
+            const auto start = h.nowNs();
+            h.scrub(0.2 + 0.1 * ((i * 23) % 43));
+            scrubs.push_back((h.nowNs() - start) * 1e-6);
+            h.pump(2);
+        }
+        const auto request = h.nowNs();
+        h.scrub(1.5);
+        const auto ready = h.waitForPaint(request, [&](const auto& p) {
+            return std::abs(p.timeline - 1.5) < 1e-6 && EditorHarness::covers(p.pts, 1.5, test.fps);
+        }, 6000);
+        std::printf("[ENGINE] %dx%dp%d async=%d unique=%zu/%d fps=%.2f repeats=%d backwards=%d gap95=%.2f max=%.2f sync=%d cacheMiB=%.1f scrub95=%.2f finalMs=%.2f\n",
+                    test.layers, test.height, test.fps, engine.isAsyncDecodeEnabled(), seen.size(), expected, seen.size() / elapsed,
+                    repeats, backwards, p95(gaps), gaps.empty() ? 0 : *std::max_element(gaps.begin(), gaps.end()), stats.synchronous,
+                    bytes / 1048576.0, p95(scrubs), ready < 0 ? -1.0 : (ready - request) * 1e-6);
+        std::printf("[SCHEDULE] %d layers: skips %llu held %llu coalesced %llu late %d missing %d; "
+                    "batch hit %llu miss %llu decoded %llu worker ms %.1f; audio underruns %llu\n",
+                    test.layers, stats.skippedClock, stats.held, stats.coalesced, stats.nearest, stats.missing,
+                    static_cast<unsigned long long>(counts.hits - counters.hits),
+                    static_cast<unsigned long long>(counts.misses - counters.misses),
+                    static_cast<unsigned long long>(counts.decoded - counters.decoded),
+                    (counts.decodeUs - counters.decodeUs) * 1e-3, static_cast<unsigned long long>(audioGaps));
+        CHECK(!seen.empty() && expected > 2, "playback actually presented source pictures");
+        CHECK(!backwards && !stats.synchronous, "ordinary playback is monotonic and does not fall back to UI decode");
+        CHECK(bytes <= 512ull * 1024 * 1024 && engine.getCacheFrameCount() <= 96, "decoded cache within both bounds");
+        CHECK(h.waitUntil([&] { return !h.pendingPreview() && engine.previewMetrics().outstanding == 0; }, 5000),
+              "the final frame has no pending work");
+        CHECK(ready >= 0, "latest scrub resolves to the requested frame");
+    }
+    h.qualityCombo()->setCurrentIndex(oldQuality);
+    h.markSaved();
+    pass("measured preview workloads");
+}
+
 static void benchmarkLayerPlayback(EditorHarness& h, const QString& dir) {
     const QString hd = dir + "/layers_1080p.mp4";
     if (!QFileInfo::exists(hd)) {
@@ -5357,8 +7618,6 @@ static void testLoudnessTools(EditorHarness& h, const QString& dir, const Media&
     pass("Loudness: Normalize Loudness in Audio Gain and the mixer's EBU R128 measurement");
 }
 
-// Audio transitions: Apply Default Audio Transition, change type, reject a
-// video transition on audio, drag the duration (one undo step), saved.
 static void testAudioCrossfades(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     TimelineTrack a1 = track(2, TimelineTrackType::Audio);
@@ -5436,8 +7695,7 @@ static void testAudioCrossfades(EditorHarness& h, const QString& dir, const Medi
     pass("Audio transitions: Constant Power / Constant Gain / Exponential crossfades through the handles");
 }
 
-// Export > Normalize loudness: the soundtrack reaches the target (measured on
-// the decoded output file), or stops at the -1 dBFS sample-peak ceiling.
+// Measure the decoded export. The sample peak ceiling overrides the LUFS target.
 static void testExportLoudness(EditorHarness& h, const QString& dir, const Media& media) {
     const QString outDir = dir + "/exports";
     QDir().mkpath(outDir);
@@ -5486,8 +7744,6 @@ static void testExportLoudness(EditorHarness& h, const QString& dir, const Media
     pass("Export loudness normalization: target reached, or held back by the peak ceiling");
 }
 
-// Essential Graphics shapes: rectangle, rounded rectangle and ellipse with
-// fill and stroke, composited over the track below; edited in Effect Controls.
 static void testShapes(EditorHarness& h, const QString& dir) {
     CHECK(h.openProject(writeProjectFile(dir + "/shapes.json", {track(1)})), "open");
     h.pump(80);
@@ -5974,15 +8230,14 @@ static void testEditingBasicsMore(EditorHarness& h, const QString& dir, const Me
     h.pump(20);
     CHECK(std::abs(startOf("ec") - 4.0) < 1e-6, "but never into the neighbouring clip (eb ends at 4.0 s)");
 
-    // Alt+Down / Alt+Up: to the next video track and back.
     h.selectClip(0, 0);
-    h.moveSelectionToTrack(1);
-    h.pump(20);
-    CHECK(tracks[1].clips.size() == 1 && tracks[1].clips[0].id == "ea" && std::abs(startOf("ea")) < 1e-9,
-          "Alt+Down moves the selection to the track below, same time");
     h.moveSelectionToTrack(-1);
     h.pump(20);
-    CHECK(tracks[1].clips.empty() && TimelineEdit::findClip(tracks, "ea").track == 0, "Alt+Up moves it back");
+    CHECK(tracks[1].clips.size() == 1 && tracks[1].clips[0].id == "ea" && std::abs(startOf("ea")) < 1e-9,
+          "Alt+Up moves the selection from V1 to V2, same time");
+    h.moveSelectionToTrack(1);
+    h.pump(20);
+    CHECK(tracks[1].clips.empty() && TimelineEdit::findClip(tracks, "ea").track == 0, "Alt+Down moves it back");
     h.markSaved();
     pass("Hand and Zoom tools, Paste Insert, Extend Edit, move a track up / down");
 }
@@ -6081,9 +8336,20 @@ static void testDuplicatesAndTracks(EditorHarness& h, const QString& dir, const 
     const QColor marked = at(striped, 2.0);
     std::printf("[DUPES] at 2.0 s before (%d,%d,%d), marked (%d,%d,%d); at 0.5 s unchanged: %d\n", before.red(), before.green(),
                 before.blue(), marked.red(), marked.green(), marked.blue(), at(plain, 0.5) == at(striped, 0.5) ? 1 : 0);
-    const QColor stripe("#FF4F91");
+    auto& themes = ThemeManager::instance();
+    const QColor stripe = themes.palette().accent;
     CHECK(tl->duplicateFramesShown() && marked == stripe && before != stripe && at(striped, 0.5) != stripe,
           "the stripe marks only the repeated footage (1..3 s of the first clip)");
+    const Theme original = themes.current();
+    Theme alternate = original;
+    alternate.fixedPalette = themes.palette();
+    alternate.fixedPalette->accent = stripe == QColor("#F02345") ? QColor("#206FFF") : QColor("#F02345");
+    themes.preview(alternate);
+    h.pump(40);
+    const auto changed = tl->grab().toImage();
+    CHECK(at(changed, 2.0) == alternate.fixedPalette->accent && at(changed, 0.5) != alternate.fixedPalette->accent,
+          "duplicate stripes follow a live change of accent");
+    themes.preview(original);
     toggle->setChecked(false);
 
     auto* deleteEmpty = h.window().findChild<QAction*>("deleteEmptyTracksAction");
@@ -6109,8 +8375,6 @@ static void testDuplicatesAndTracks(EditorHarness& h, const QString& dir, const 
     pass("Duplicate frame markers, Delete Empty Tracks and the snapping playhead");
 }
 
-// DeNoise from the Audio Track Mixer: the noise in the pauses of a voice clip
-// goes down, heard by playback and written by export, in sync with the picture.
 static void testDeNoiseEditor(EditorHarness& h, const QString& dir, const Media& media) {
     constexpr int kRate = 48000;
     const auto voiceAt = [](double t) {
@@ -6241,10 +8505,139 @@ static void testDeNoiseEditor(EditorHarness& h, const QString& dir, const Media&
     pass("DeNoise: adaptive noise reduction on a track, in playback and export");
 }
 
-// Effect Controls keyframes: a lane of diamonds per property; click selects,
-// drag moves (snapping to the playhead), right-click sets Premiere's
-// Temporal Interpolation (Ease In, Ease Out, Hold...), Delete removes. The
-// eased values drive the clip, every command is one undo step, all saved.
+static void checkMotionLayout(EditorHarness& h, QDockWidget* dock, MotionPanel* panel) {
+    auto* scroll = qobject_cast<QScrollArea*>(dock->widget());
+    auto* ruler = panel->findChild<QWidget*>("motionKeyRuler");
+    auto* blend = panel->findChild<QComboBox*>("motionBlendMode");
+    auto* uniform = panel->findChild<QCheckBox*>("motionUniformScale");
+    CHECK(scroll && ruler && blend && uniform, "Effect Controls has a scrollable motion editor");
+    if (!scroll || !ruler || !blend || !uniform) return;
+
+    const auto state = h.window().saveState();
+    const auto project = Project::instance().toJson();
+    const auto selected = panel->selectedKeys();
+    const auto shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    auto& themes = ThemeManager::instance();
+    const auto original = themes.current();
+    themes.setCurrent("Adobe Dark", false);
+    dock->setFloating(true);
+    const auto inspect = [&](int width, const QString& name) {
+        dock->resize(width, 415);
+        h.pump(80);
+        const auto* view = scroll->viewport();
+        const auto bounds = [panel](QWidget* widget) { return QRect(widget->mapTo(panel, QPoint()), widget->size()); };
+        const auto rulerRect = bounds(ruler);
+        std::printf("[MOTION] %s dock=%d viewport=%d panel=%dx%d overflow=%d ruler=%d..%d\n", qPrintable(name),
+                    dock->width(), view->width(), panel->width(), panel->height(), scroll->horizontalScrollBar()->maximum(),
+                    rulerRect.left(), rulerRect.right());
+        CHECK(scroll->horizontalScrollBar()->maximum() == 0, "no sideways scrolling to reach motion values or keys");
+        CHECK(rulerRect.width() >= 60 && panel->rect().contains(rulerRect), "keyframe ruler fits the dock");
+        CHECK(panel->rect().contains(bounds(blend)) && panel->rect().contains(bounds(uniform)), "scale and blend controls fit");
+        const auto labels = panel->findChildren<QLabel*>();
+        int previousBottom = rulerRect.bottom();
+        for (int i = 0; i < ClipTransform::PropertyCount; ++i) {
+            const auto id = QString::fromLatin1(ClipTransform::key(static_cast<ClipTransform::Property>(i)));
+            auto* spin = panel->findChild<QDoubleSpinBox*>("motion_" + id);
+            auto* lane = panel->laneWidget(i);
+            auto* field = spin ? spin->findChild<QLineEdit*>() : nullptr;
+            CHECK(field && lane, "motion value and keyframe lane exist");
+            if (!field || !lane) continue;
+            const auto laneRect = bounds(lane);
+            CHECK(rulerRect.left() == laneRect.left() && rulerRect.right() == laneRect.right(), "ruler and lanes align");
+            CHECK(field->width() >= field->fontMetrics().horizontalAdvance(spin->text()) + 4, "value and unit are readable");
+            QList<QRect> cells{bounds(spin), laneRect};
+            for (auto* label : labels) {
+                if (label->buddy() != spin) continue;
+                CHECK(label->width() >= label->sizeHint().width(), "motion property label is fully readable");
+                cells.append(bounds(label));
+            }
+            CHECK(cells.size() == 3, "each value has a property label");
+            for (const auto* prefix : {"motionStopwatch_", "motionPrev_", "motionKey_", "motionNext_"}) {
+                auto* button = panel->findChild<QToolButton*>(prefix + id);
+                CHECK(button && button->isVisible(), "motion keyframe buttons remain visible");
+                if (button) cells.append(bounds(button));
+            }
+            int rowBottom = previousBottom;
+            for (int a = 0; a < cells.size(); ++a) {
+                CHECK(cells[a].top() > previousBottom, "motion rows do not overlap one another");
+                rowBottom = std::max(rowBottom, cells[a].bottom());
+                CHECK(panel->rect().contains(cells[a]), "motion controls fit within the panel");
+                for (int b = 0; b < a; ++b) CHECK(!cells[a].intersects(cells[b]), "motion controls never cover one another");
+            }
+            previousBottom = rowBottom;
+        }
+        CHECK(bounds(blend).top() > previousBottom, "blend mode stays below the last property");
+        if (!shots.isEmpty()) {
+            QDir().mkpath(shots);
+            panel->grab().save(shots + "/effect_controls_" + name + ".png");
+        }
+    };
+    inspect(760, "keyframes");
+    inspect(186, "narrow");
+    inspect(242, "compact");
+    inspect(306, "dark_306");
+    inspect(350, "middle");
+    inspect(365, "wider");
+    auto large = themes.current();
+    large.fontSize = 16;
+    themes.preview(large);
+    inspect(350, "large");
+    inspect(306, "large_306");
+    inspect(186, "narrow_large");
+    themes.setCurrent("Z Pink", false);
+    inspect(186, "pink_186");
+    inspect(306, "pink_306");
+    CHECK(Project::instance().toJson() == project && panel->selectedKeys() == selected,
+          "resizing and restyling preserve the edit and key selection");
+
+    // A long clip, wider pixel values, and the longer non-uniform scale label.
+    ClipTransform longClip;
+    longClip.uniformScale = false;
+    longClip.values[ClipTransform::PositionX] = -0.625;
+    longClip.blend = BlendMode::LinearDodge;
+    panel->setClip(&longClip, 0.0, 900.0, QSize(1920, 1080), QSize(3840, 2160), "2026-11-06 16-42-25");
+    inspect(306, "long");
+    inspect(186, "long_narrow");
+    CHECK(!uniform->isChecked(), "the narrow panel still shows the non-uniform transform");
+    h.refreshMotionPanel();
+    h.pump(40);
+    CHECK(Project::instance().toJson() == project, "displaying another transform does not edit the project");
+
+    // Click through the viewport, not just a programmatic button activation.
+    const auto press = [&](const char* id) {
+        auto* button = panel->findChild<QToolButton*>(id);
+        CHECK(button && button->isEnabled(), "keyframe action is available");
+        if (!button || !button->isEnabled()) return;
+        scroll->ensureWidgetVisible(button, 0, 4);
+        h.pump(30);
+        const auto center = button->rect().center();
+        const auto point = button->mapTo(scroll->viewport(), center);
+        auto* target = scroll->viewport()->childAt(point);
+        CHECK(target == button, "the keyframe action is reachable and unobstructed");
+        if (target == button) h.click(button, center);
+        h.pump(40);
+    };
+    press("motionNext_positionX");
+    CHECK(std::abs(h.playhead() - 3.0) < 1e-5, "narrow panel jumps to next key");
+    press("motionPrev_positionX");
+    CHECK(std::abs(h.playhead()) < 1e-5, "narrow panel jumps to previous key");
+    h.scrub(1.25);
+    h.pump(40);
+    const auto rotationHasKey = [&] {
+        const auto& transform = Project::instance().getTracks()[0].clips[0].transform;
+        return transform.curves[ClipTransform::Rotation].hasKeyframeAt(1.25, 0.0005);
+    };
+    press("motionKey_rotation");
+    CHECK(rotationHasKey(), "diamond adds a key in the narrow panel");
+    press("motionKey_rotation");
+    CHECK(!rotationHasKey(), "diamond removes a key in the narrow panel");
+    themes.preview(original);
+    inspect(420, "restored");
+    dock->setFloating(false);
+    h.window().restoreState(state);
+    h.pump(60);
+}
+
 static void testKeyframeInterpolationEditor(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "anim", 0.0, 4.0, 0.0));
@@ -6371,7 +8764,7 @@ static void testKeyframeInterpolationEditor(EditorHarness& h, const QString& dir
     h.pump(30);
     CHECK(interpolationOf(0.0) == "Ease Out" && interpolationOf(3.0) == "Ease In", "undo restores Ease Out and Ease In");
 
-    // A richer set for the screenshot: Auto Bezier on Scale, Hold on Opacity.
+    // Exercise all layout widths with keys in several lanes.
     {
         ProjectClip& anim = Project::instance().getTracks()[0].clips[0];
         AnimationCurve& scale = anim.transform.curves[ClipTransform::Scale];
@@ -6389,20 +8782,510 @@ static void testKeyframeInterpolationEditor(EditorHarness& h, const QString& dir
         h.refreshMotionPanel();
         panel->setSelectedKeys({{ClipTransform::PositionX, 3.0}});
         h.pump(80);
-        const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
-        if (!shots.isEmpty()) {
-            // At a typical Effect Controls width (floated for the picture).
-            QDir().mkpath(shots);
-            dock->setFloating(true);
-            dock->resize(760, 470);
-            h.pump(150);
-            panel->grab().save(shots + "/effect_controls_keyframes.png");
-            dock->setFloating(false);
-            h.pump(60);
-        }
+        checkMotionLayout(h, dock, panel);
     }
     h.markSaved();
     pass("Keyframe interpolation: Ease In / Ease Out / Hold / Auto Bezier from the Effect Controls lanes");
+}
+
+static void testEditingWorkflow(EditorHarness& h, const QString& dir, const Media& media) {
+    auto& window = h.window();
+    const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    const auto capture = [&](const QString& name, QWidget* widget = nullptr) {
+        if (shots.isEmpty()) return;
+        QDir().mkpath(shots);
+        h.pump(120);
+        (widget ? widget : &window)->grab().save(shots + "/" + name + ".png");
+    };
+    const quint64 previousProject = h.editCounter();
+    CHECK(h.openProject(writeProjectFile(dir + "/first_edit.json", {})), "open an empty project");
+    CHECK(h.saveStatusText() == "No unsaved changes", "opening a project clears the previous save message");
+    const double writeTime = h.lastAutosaveWriteMs();
+    h.deliverLateAutosave(previousProject);
+    CHECK(h.lastAutosaveWriteMs() == writeTime && h.saveStatusText() == "No unsaved changes",
+          "a stale snapshot completion cannot update the new project's save state");
+    auto* surface = window.findChild<QWidget*>("startSurface");
+    auto* start = window.findChild<QPushButton*>("startImport");
+    auto* open = window.findChild<QPushButton*>("startOpen");
+    auto* find = window.findChild<QToolButton*>("quickFind");
+    auto* split = window.findChild<QToolButton*>("splitAtPlayhead");
+    auto* output = window.findChild<QToolButton*>("quickExport");
+    auto* hint = window.findChild<QLabel*>("activeToolHint");
+    CHECK(surface && start && open && find && split && output && hint, "first-edit controls exist");
+    if (!surface || !start || !open || !find || !split || !output || !hint) return;
+    CHECK(surface->isVisible() && !output->isEnabled(), "empty workspace guides import and disables empty export");
+    auto* maskFields = window.findChild<QWidget*>("maskSelectionTools");
+    auto* maskEffects = window.findChild<QListWidget*>("maskTargetEffects");
+    CHECK(maskFields && maskFields->isHidden() && maskEffects && maskEffects->count() == 0,
+          "opening an empty project clears previous mask targets and hides editing fields");
+    if (auto* project = window.findChild<QDockWidget*>("panelProject")) project->raise();
+    if (auto* motion = h.effectControlsDock()) motion->raise();
+    h.pump(100);
+    capture("empty");
+    const QSize initialSize = window.size();
+    const auto initialLayout = window.saveState();
+    window.resize(1100, 700);
+    h.pump(120);
+    auto* transport = window.findChild<QWidget*>("transportBar");
+    auto* projectDock = window.findChild<QDockWidget*>("panelProject");
+    auto* trackControls = window.findChild<QWidget*>("tracksContainer");
+    CHECK(transport && trackControls && projectDock, "playback and track controls present");
+    if (transport && trackControls && projectDock) {
+        const auto children = transport->findChildren<QWidget*>(QString(), Qt::FindDirectChildrenOnly);
+        for (auto* child : children) {
+            CHECK(transport->rect().contains(child->geometry()), "compact transport keeps every control inside the monitor");
+            for (auto* other : children) {
+                if (child == other) continue;
+                CHECK(!child->geometry().intersects(other->geometry()), "transport controls never cover each other");
+            }
+        }
+        for (auto* button : trackControls->findChildren<QPushButton*>()) {
+            if (!button->isVisibleTo(projectDock)) continue;
+            const QRect bounds(button->mapTo(projectDock, QPoint()), button->size());
+            CHECK(projectDock->rect().contains(bounds), "project track controls fit a compact editor window");
+        }
+    }
+    capture("compact");
+    window.resize(initialSize);
+    window.restoreState(initialLayout);
+    h.pump(80);
+    h.clearDialogLog();
+    start->click();
+    open->click();
+    CHECK(h.dialogLog().join(' ').contains("Import Video Clip") && h.dialogLog().join(' ').contains("Open Project") &&
+              surface->isVisible() && !h.importBusy(), "cancelling both real pickers keeps the empty project");
+
+    const auto drop = [&](const QList<QUrl>& urls) {
+        QMimeData mime;
+        mime.setUrls(urls);
+        const QPoint at = surface->rect().center();
+        QDragEnterEvent enter(at, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(surface, &enter);
+        if (!enter.isAccepted()) return false;
+        QDropEvent event(QPointF(at), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(surface, &event);
+        return event.isAccepted();
+    };
+    CHECK(!drop({QUrl::fromLocalFile(dir + "/notes.txt")}) && !drop({QUrl("https://example.invalid/video.mp4")}) &&
+              !drop({QUrl::fromLocalFile(media.flash), QUrl::fromLocalFile(dir + "/notes.txt")}), "no accidental partial or remote import");
+    CHECK(drop({QUrl::fromLocalFile(media.tone)}), "drop a local video into the blank monitor");
+    CHECK(h.waitUntil([&] { return !h.importBusy(); }, 15000), "first import finishes");
+    h.pump(150);
+    const auto& tracks = Project::instance().getTracks();
+    CHECK(tracks.size() == 2 && !surface->isVisible() && output->isEnabled(), "preview replaces the prompt after real import");
+    if (tracks.size() != 2 || tracks[0].clips.empty() || tracks[1].clips.empty()) return;
+    CHECK(h.timeline()->selectedClips().size() == 2 && !tracks[0].clips[0].linkId.empty() &&
+              tracks[0].clips[0].linkId == tracks[1].clips[0].linkId, "first video and its audio are visibly linked");
+    const auto fits = [&] {
+        const auto viewport = h.timeline()->visibleRegion().boundingRect();
+        const int end = h.timeX(Project::instance().getDuration());
+        return viewport.left() == 0 && end > viewport.width() * 0.75 && end <= viewport.right();
+    };
+    CHECK(fits(), "first import fills the usable timeline width");
+    if (projectDock && trackControls) {
+        window.resize(1100, 700);
+        h.pump(80);
+        auto* toggle = trackControls->findChild<QToolButton*>("trackDisclosure");
+        const bool collapsed = toggle && !toggle->isChecked();
+        if (collapsed) toggle->click();
+        h.pump(30);
+        int visibleCount = 0;
+        for (auto* button : trackControls->findChildren<QPushButton*>()) {
+            if (!button->isVisibleTo(projectDock)) continue;
+            ++visibleCount;
+            const QRect bounds(button->mapTo(projectDock, QPoint()), button->size());
+            CHECK(projectDock->rect().contains(bounds), "populated track controls fit a compact editor");
+        }
+        CHECK(visibleCount == 6, "add, reorder, lock and more buttons visible");
+        if (collapsed) toggle->click();
+        window.resize(initialSize);
+        window.restoreState(initialLayout);
+        h.pump(80);
+        h.timeline()->fitSequence();
+        h.pump(60);
+    }
+    h.timeline()->zoomIn();
+    h.timeline()->zoomIn();
+    h.pump(60);
+    h.timeline()->fitSequence();
+    h.pump(60);
+    CHECK(fits(), "Fit uses viewport width, not the zoomed canvas");
+    const int viewportWidth = h.timeline()->visibleRegion().boundingRect().width();
+    h.timeline()->zoomFit(viewportWidth, 3600.0);
+    CHECK(h.timeX(3600.0) <= viewportWidth && h.timeline()->scale() < 1.0, "long sequences fit below one pixel per second");
+    h.timeline()->fitSequence();
+    h.scrub(2.25);
+    h.pump(120);
+    capture("editing");
+    split->click();
+    CHECK(tracks[0].clips.size() == 2 && tracks[1].clips.size() == 2, "toolbar split edits the linked pair");
+    auto* undo = window.findChild<QToolButton*>("quickUndo");
+    auto* redo = window.findChild<QToolButton*>("quickRedo");
+    CHECK(undo && undo->isEnabled() && redo && !redo->isEnabled(), "toolbar follows history availability");
+    if (!undo || !redo) return;
+    undo->click();
+    CHECK(redo->isEnabled() && tracks[0].clips.size() == 1, "toolbar undo targets the last edit");
+    redo->click();
+    CHECK(tracks[1].clips.size() == 2, "toolbar redo restores the split");
+    undo->click();
+    undo->click();
+    CHECK(surface->isVisible() && !output->isEnabled(), "undoing the first import restores the prompt");
+    redo->click();
+    CHECK(!surface->isVisible() && output->isEnabled(), "redoing import restores the preview");
+
+    auto& sm = ShortcutManager::instance();
+    const auto original = sm.getShortcut("view.commands");
+    sm.setShortcut("view.commands", QKeySequence("Ctrl+Alt+F9"));
+    sm.saveToSettings(); // Preferences publishes changes when the user saves them.
+    CHECK(find->text().contains(sm.displayText("view.commands")) && find->defaultAction()->shortcut() == sm.getShortcut("view.commands"),
+          "command search follows rebindings");
+    sm.setShortcut("view.commands", QKeySequence());
+    sm.saveToSettings();
+    CHECK(find->text() == "Find commands" && find->defaultAction()->shortcut().isEmpty(), "unassigned search shows no stale key");
+    sm.setShortcut("view.commands", original);
+    sm.saveToSettings();
+    h.setPopupHandler([](QWidget* popup) { return popup->objectName() == "commandSearch"; });
+    const auto search = [&](const QString& term, const QString& expected, bool cancel = false) {
+        find->click();
+        QWidget* popup = QApplication::activePopupWidget();
+        auto* query = popup ? popup->findChild<QLineEdit*>("commandQuery") : nullptr;
+        auto* results = popup ? popup->findChild<QTreeWidget*>("commandResults") : nullptr;
+        CHECK(query && results, "command search opens from the toolbar");
+        if (!query || !results) return;
+        query->setText("no matching command xyz");
+        CHECK(!results->currentItem() && results->topLevelItemCount() == 0, "no-match search cannot run a stale action");
+        query->setText(term);
+        CHECK(results->currentItem() && results->currentItem()->text(0).contains(expected), "search chooses a named command or panel");
+        if (results->topLevelItemCount() > 1) {
+            auto* first = results->currentItem();
+            h.keyPress(query, Qt::Key_Down);
+            CHECK(results->currentItem() != first, "Down navigates results");
+            h.keyPress(query, Qt::Key_Up);
+        }
+        if (cancel && results->currentItem()) {
+            capture("commands", popup);
+            const auto key = results->currentItem()->text(2);
+            CHECK(key == sm.displayText("edit.cut_clip") && results->columnWidth(2) >= results->fontMetrics().horizontalAdvance(key) + 14,
+                  "command shortcut is current and fits without truncation");
+        }
+        h.keyPress(query, cancel ? Qt::Key_Escape : Qt::Key_Return);
+        h.pump(40);
+        CHECK(!QApplication::activePopupWidget(), "search releases keyboard focus");
+    };
+    const double before = h.playhead();
+    search("split", "Split at Playhead", true);
+    CHECK(tracks[0].clips.size() == 1 && h.playhead() == before, "search navigation and cancellation never edit or seek");
+    search("razor", "Razor Tool");
+    CHECK(h.timeline()->tool() == Timeline::Tool::Razor && hint->text().contains("Razor") &&
+              hint->text().contains(sm.displayText("tool.razor")), "tool selection shows the active tool and binding");
+    search("selection tool", "Selection Tool");
+    auto* fx = window.findChild<QDockWidget*>("panelEffects");
+    if (fx) fx->hide();
+    search("filters", "Effects");
+    CHECK(fx && !fx->visibleRegion().isEmpty(), "finding a closed panel restores and raises it");
+    h.setPopupHandler({});
+    h.markSaved();
+    pass("first edit: monitor import, fit, split, undo/redo, command and panel search");
+}
+
+static void testEffectStack(EditorHarness& h, const QString& dir, const Media& media) {
+    CHECK(h.openProject(standardProject(dir, media)), "open noncommuting effects fixture");
+    h.selectClip(0, 0);
+    h.effectScopeCombo()->setCurrentIndex(0);
+    h.scrub(1.0);
+    h.pump(180);
+    auto* list = h.effectsList();
+    auto& tracks = Project::instance().getTracks();
+    const auto stack = [&]() -> auto& { return tracks[0].clips[0].effects; };
+    const auto render = [&] {
+        h.scrub(1.0);
+        h.pump(70);
+        const auto result = maskmodes::render(h, QSize(320, 180));
+        CHECK(result.valid(), "stack readback");
+        return result.rgba;
+    };
+    const auto checkAt = [&](int row) -> QCheckBox* {
+        auto* widget = list->item(row) ? list->itemWidget(list->item(row)) : nullptr;
+        return widget ? widget->findChild<QCheckBox*>("effectEnabled") : nullptr;
+    };
+    const auto toggle = [&](int row) {
+        auto* enabled = checkAt(row);
+        CHECK(enabled && enabled->isEnabled(), "enabled checkbox on stack row");
+        if (enabled) enabled->click();
+        h.pump(60);
+    };
+    const auto choose = [&](int row, const QString& label) {
+        if (!list->item(row)) {
+            CHECK(false, "effect menu row exists");
+            return;
+        }
+        bool invoked = false;
+        h.setPopupHandler([&](QWidget* popup) {
+            auto* menu = qobject_cast<QMenu*>(popup);
+            if (!menu || menu->objectName() != "effectStackMenu") return false;
+            for (auto* action : menu->actions()) {
+                if (action->text() != label || !action->isEnabled()) continue;
+                invoked = true;
+                menu->setActiveAction(action);
+                h.keyPress(menu, Qt::Key_Return);
+                return true;
+            }
+            menu->close();
+            return true;
+        });
+        list->customContextMenuRequested(list->visualItemRect(list->item(row)).center());
+        h.setPopupHandler({});
+        h.pump(50);
+        CHECK(invoked, qPrintable("invoke stack menu: " + label));
+    };
+    const auto bare = render();
+    h.applyEffect("solarize");
+    h.addMask(MaskShapeType::Rectangle, 0.25, 0.5, 1.0, 2.0);
+    if (stack().empty() || stack()[0].parameters.empty()) {
+        CHECK(false, "solarize parameters");
+        return;
+    }
+    auto& threshold = stack()[0].parameters[0];
+    threshold.curve.insertKeyframe(0.0, 0.1);
+    threshold.curve.insertKeyframe(2.0, 0.4);
+    const auto solarId = stack()[0].instanceId;
+    const auto refs = stack()[0].maskRefs;
+    const auto solar = render();
+    h.applyEffect("thermal_vision");
+    const auto firstOrder = render();
+    auto* dock = h.window().findChild<QDockWidget*>("panelActiveEffects");
+    if (dock) {
+        dock->show();
+        dock->raise();
+        h.pump(60);
+    }
+    if (stack().size() != 2 || !list || list->count() != 2) {
+        CHECK(false, "two editable effects");
+        return;
+    }
+    CHECK(bare != solar && solar != firstOrder && !refs.empty(), "two visible effects and mask");
+    auto& state = AppState::instance();
+    const int steps = state.undoStackSize();
+    CHECK(list->dragDropMode() == QAbstractItemView::InternalMove && list->model()->moveRow({}, 0, {}, 2),
+          "Active Effects accepts an internal row move");
+    h.pump(90);
+    const auto secondOrder = render();
+    CHECK(stack()[1].instanceId == solarId && stack()[1].maskRefs == refs &&
+          stack()[1].parameters[0].curve.getKeyframes().size() == 2 && state.undoStackSize() == steps + 1 &&
+          firstOrder != secondOrder, "reorder changes pixels and retains masks, keys and identity in one edit");
+    h.undo()->trigger();
+    h.pump(80);
+    CHECK(render() == firstOrder, "undo restores exact first-order pixels");
+    h.redoAction()->trigger();
+    h.pump(80);
+    h.selectClip(0, 0);
+    h.refreshEffects();
+    CHECK(render() == secondOrder, "redo restores reordered pixels");
+    toggle(0);
+    CHECK(render() == solar && !stack()[0].enabled, "bypassing thermal restores the masked solarize frame exactly");
+    const auto screenshots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    if (dock && !screenshots.isEmpty()) {
+        QDir().mkpath(screenshots);
+        dock->raise();
+        h.pump(90);
+        CHECK(dock->grab(QRect(0, 0, dock->width(), std::min(240, dock->height()))).save(screenshots + "/effect_stack.png"),
+              "save Active Effects screenshot");
+    }
+    toggle(1);
+    CHECK(render() == bare && stack()[1].maskRefs == refs, "bypassing the stack restores original bytes");
+    toggle(1);
+    choose(1, "Duplicate Effect");
+    if (stack().size() != 3) {
+        CHECK(false, "effect duplicated");
+        return;
+    }
+    CHECK(stack()[2].instanceId != solarId && stack()[2].maskRefs == refs &&
+          stack()[2].parameters[0].curve.getKeyframes().size() == 2, "copy has its own ID with the same masks and curves");
+    choose(2, "Reset Parameters and Keyframes");
+    CHECK(stack()[2].parameters[0].curve.getKeyframes().empty() && stack()[1].parameters[0].curve.getKeyframes().size() == 2,
+          "reset affects copy only");
+    choose(2, "Move Up");
+    CHECK(stack()[2].instanceId == solarId, "context move and drag share the reorder path");
+    list->setCurrentRow(1);
+    h.removeSelectedEffect();
+    CHECK(stack().size() == 2 && render() == solar, "remove independent copy");
+    h.effectScopeCombo()->setCurrentIndex(1);
+    h.applyEffect("thermal_vision");
+    CHECK(render() != solar && tracks[0].layerEffects.size() == 1, "layer effect renders above clip effects");
+    toggle(0);
+    CHECK(render() == solar && !tracks[0].layerEffects.front().enabled, "layer bypass restores clip composite");
+    h.effectScopeCombo()->setCurrentIndex(0);
+    tracks[0].locked = true;
+    h.refreshEffects();
+    CHECK(!list->dragEnabled() && checkAt(0) && !checkAt(0)->isEnabled(), "locked stack disables edits");
+    tracks[0].locked = false;
+    const auto saved = dir + "/stack-order.json";
+    CHECK(h.saveProjectTo(saved) && h.openProject(saved), "save and reopen ordered stack");
+    h.selectClip(0, 0);
+    h.pump(100);
+    CHECK(stack().size() == 2 && !stack()[0].enabled && stack()[1].instanceId == solarId &&
+          !tracks[0].layerEffects.empty() && !tracks[0].layerEffects[0].enabled && render() == solar,
+          "stack and layer bypass survive save, reload and GL render");
+    const auto preset = dir + "/clip.zfx";
+    const auto layerPreset = dir + "/layer.zfx";
+    CHECK(h.window().findChild<QAction*>("saveEffectStack") && h.window().findChild<QAction*>("applyEffectStack"),
+          "effect preset menu actions available");
+    CHECK(h.stackPreset(preset, true).isEmpty(), "save clip stack as a versioned preset");
+    h.effectScopeCombo()->setCurrentIndex(1);
+    CHECK(!h.stackPreset(preset, false).isEmpty() && tracks[0].layerEffects.size() == 1, "preset refuses wrong scope");
+    CHECK(h.stackPreset(layerPreset, true).isEmpty() && h.stackPreset(layerPreset, false).isEmpty() &&
+          tracks[0].layerEffects.size() == 2 && !tracks[0].layerEffects[1].enabled &&
+          tracks[0].layerEffects[1].instanceId != tracks[0].layerEffects[0].instanceId, "layer preset creates new bypassed instance");
+    h.effectScopeCombo()->setCurrentIndex(0);
+    h.scrub(4.0);
+    h.selectClip(0, 1);
+    h.pump(100);
+    const auto beforeLoad = projectJson();
+    const auto beforeSteps = state.undoStackSize();
+    const auto invalid = dir + "/bad.zfx";
+    QFile bad(invalid);
+    if (bad.open(QIODevice::WriteOnly)) {
+        bad.write(R"({"type":"Z.EffectStack","version":42})");
+        bad.close();
+    }
+    CHECK(!h.stackPreset(invalid, false).isEmpty() && state.undoStackSize() == beforeSteps && projectJson() == beforeLoad,
+          "unsupported preset cannot alter the project");
+    const auto loadError = h.stackPreset(preset, false);
+    CHECK(loadError.isEmpty(), qPrintable(loadError));
+    const auto& copy = tracks[0].clips[1];
+    CHECK(copy.effects.size() == 2 && !copy.effects[0].enabled && copy.effects[1].instanceId != solarId &&
+          copy.masks.size() == 1 && copy.masks[0].id != tracks[0].clips[0].masks[0].id &&
+          EffectMasks::findRef(copy.effects[1], copy.masks[0].id) && !copy.effects[1].parameters.empty() &&
+          std::abs(copy.effects[1].parameters[0].curve.evaluate(4.0) - 0.25) < 1e-6 &&
+          copy.timelineStart == 3.0 && copy.mediaId == "m_flash" && state.undoStackSize() == beforeSteps + 1,
+          "preset appends ordered effects, independent masks and shifted animation without changing destination footage");
+    h.undo()->trigger();
+    h.pump(90);
+    CHECK(projectJson() == beforeLoad, "one preset undo restores identical project data");
+    h.markSaved();
+    pass("Effect order, bypass, reset, duplicate, lock, undo, save and GL pixels");
+}
+
+static void testEffectWorkflow(EditorHarness& h, const QString& dir, const Media& media) {
+    auto& window = h.window();
+    auto low = track(1);
+    low.clips.push_back(clip(media.tone, "River", 0.0, 3.0, 0.0));
+    auto high = track(2);
+    high.clips.push_back(clip(media.flash, "Sky", 0.0, 3.0, 0.0));
+    CHECK(h.openProject(writeProjectFile(dir + "/effect_targets.json", {low, high})), "open two overlapping video clips");
+    auto& tracks = Project::instance().getTracks();
+    h.effectScopeCombo()->setCurrentIndex(0);
+    auto* fx = window.findChild<QDockWidget*>("panelEffects");
+    auto* inspector = window.findChild<QDockWidget*>("panelInspector");
+    auto* scope = window.findChild<QComboBox*>("libraryTarget");
+    auto* query = window.findChild<QLineEdit*>("effectSearch");
+    auto* apply = window.findChild<QPushButton*>("applyEffectButton");
+    auto* active = window.findChild<QPushButton*>("showActiveEffects");
+    auto* browse = window.findChild<QPushButton*>("browseEffects");
+    CHECK(fx && inspector && scope && query && apply && active && browse, "library and stack controls");
+    if (!fx || !inspector || !scope || !query || !apply || !active || !browse) return;
+    fx->show();
+    fx->raise();
+    inspector->hide();
+    h.scrub(1.0);
+    h.pump(100);
+    h.click(h.timeline(), h.clipPoint(0, 0, 1.0));
+    CHECK(scope->currentText().contains("River"), "library names the selected lower clip");
+    h.pump(120);
+    const auto topBefore = maskmodes::render(h, QSize(320, 180));
+    query->setText("thermal");
+    CHECK(apply->isEnabled(), "effect search has an actionable selection");
+    h.keyPress(query, Qt::Key_Return);
+    h.pump(80);
+    CHECK(tracks[0].clips[0].effects.size() == 1 && tracks[1].clips[0].effects.empty(), "Enter targets selection, not the top composited clip");
+    // Inspecting or changing an effect under opaque footage must not
+    // temporarily replace the front clip's stack until the next seek.
+    const auto topAfter = maskmodes::render(h, QSize(320, 180));
+    CHECK(topBefore.valid() && topAfter.valid() && topAfter.rgba == topBefore.rgba,
+          "the opaque upper clip keeps its own render when the lower clip is edited");
+    tracks[1].hidden = true;
+    h.scrub(1.0);
+    h.pump(150);
+    const auto lowerWithEffect = maskmodes::render(h, QSize(320, 180));
+    auto* toggle = inspector->findChild<QCheckBox*>();
+    CHECK(toggle && toggle->isChecked(), "Inspector displays the applied effect's enable switch");
+    if (toggle) {
+        const int history = AppState::instance().undoStackSize();
+        toggle->click();
+        h.pump(60);
+        const auto lowerPlain = maskmodes::render(h, QSize(320, 180));
+        CHECK(lowerWithEffect.valid() && lowerPlain.valid() && lowerPlain.rgba != lowerWithEffect.rgba,
+              "the lower clip's pixels actually change");
+        CHECK(AppState::instance().undoStackSize() == history + 1, "one Inspector gesture adds exactly one history step");
+        h.undoAction()->trigger();
+        h.pump(60);
+        const auto restored = maskmodes::render(h, QSize(320, 180));
+        CHECK(restored.valid() && lowerWithEffect.rgba == restored.rgba, "one undo restores the exact rendered signal");
+    }
+    auto* title = inspector->findChild<QLabel*>("inspectedEffectTitle");
+    CHECK(title && title->text() == "Thermal Vision" && !inspector->visibleRegion().isEmpty(), "applying reveals Inspector with a readable effect name");
+    const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    if (!shots.isEmpty()) {
+        QDir().mkpath(shots);
+        window.grab().save(shots + "/effects.png");
+    }
+    tracks[1].hidden = false;
+    h.scrub(1.0);
+    query->setText("no results aabbcc");
+    CHECK(!apply->isEnabled(), "a failed search has no apply action");
+    h.keyPress(query, Qt::Key_Return);
+    CHECK(tracks[0].clips[0].effects.size() == 1, "Enter never applies an invisible item");
+    query->setText("solarize");
+    scope->setCurrentIndex(1);
+    apply->click();
+    CHECK(tracks[0].layerEffects.size() == 1 && tracks[1].layerEffects.empty() && h.effectScopeCombo()->currentIndex() == 1,
+          "library and stack agree on the named layer target");
+    scope->setCurrentIndex(0);
+    tracks[0].locked = true;
+    h.refreshEffects();
+    CHECK(!apply->isEnabled(), "locked target is unavailable");
+    h.applyEffect("solarize");
+    CHECK(tracks[0].clips[0].effects.size() == 1, "locking also blocks direct apply");
+    tracks[0].locked = false;
+    h.refreshEffects();
+    h.timeline()->effectDropped(0, 1.0, "thermal_vision");
+    h.pump(100);
+    auto& stack = tracks[0].clips[0].effects;
+    CHECK(stack.size() == 2 && stack[0].instanceId != stack[1].instanceId, "explicit drop makes another instance");
+    if (stack.size() != 2) return;
+    const auto first = stack.front().instanceId;
+    const auto second = stack.back().instanceId;
+    active->click();
+    inspector->hide();
+    h.pump(60);
+    auto* list = h.effectsList();
+    const QRect secondRow = list->visualItemRect(list->item(1));
+    h.click(list->viewport(), QPoint(secondRow.left() + 15, secondRow.center().y()));
+    h.pump(60);
+    CHECK(list->currentRow() == 1 && !inspector->visibleRegion().isEmpty(), "a single stack click opens that instance in Inspector");
+    auto* toggleSecond = inspector->findChild<QCheckBox*>();
+    if (toggleSecond) toggleSecond->click();
+    const auto isEnabled = [](const AppliedEffect& effect) {
+        for (const auto& param : effect.parameters) {
+            if (param.name == "active") return param.currentVal > 0.5;
+        }
+        return false;
+    };
+    CHECK(toggleSecond && isEnabled(stack[0]) && !isEnabled(stack[1]), "the Inspector edits the selected copy, not the first copy");
+    auto* remove = inspector->findChild<QPushButton*>("removeInspectedEffect");
+    CHECK(remove && remove->isVisible(), "Inspector exposes removal");
+    if (remove) remove->click();
+    CHECK(stack.size() == 1 && stack.front().instanceId == first, "remove preserves the other copy of the plugin");
+    h.undoAction()->trigger();
+    CHECK(tracks[0].clips[0].effects.size() == 2 && tracks[0].clips[0].effects.back().instanceId == second, "one undo restores exactly the removed instance");
+    browse->click();
+    CHECK(!fx->visibleRegion().isEmpty() && query->selectedText() == query->text(), "Add effect returns to the searchable library");
+    h.editCommand("deselect");
+    CHECK(!apply->isEnabled() && !scope->currentText().contains("River"), "deselection clears the library target");
+    query->clear();
+    if (auto* project = window.findChild<QDockWidget*>("panelProject")) project->raise();
+    h.markSaved();
+    pass("effects: explicit clip and layer targets, search, lock, repeated plugins, remove and undo");
 }
 
 static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const Media& media) {
@@ -6611,6 +9494,296 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     pass("Track names and colours, clip labels, mask colours, effect names and markers");
 }
 
+static void testScanEstimates() {
+    const auto observed = [](double time, float x, int id) {
+        DetectionWorkerResult result;
+        result.sourceTime = time;
+        result.sourceClipId = "subject";
+        if (id <= 0) return result;
+        DetectionBox b;
+        b.trackId = id;
+        b.label = "person";
+        b.confidence = 0.9f;
+        b.x = x;
+        b.y = 0.2f;
+        b.w = 0.2f;
+        b.h = 0.45f;
+        b.outlineIsSemantic = true;
+        b.outline = {{x, 0.2f}, {x + 0.2f, 0.2f}, {x + 0.1f, 0.65f}};
+        result.detections.push_back(b);
+        return result;
+    };
+    std::deque<DetectionWorkerResult> samples{observed(0, 0.1f, 1), observed(0.04, 0.4f, 2),
+        observed(0.10, 0, 0), observed(0.20, 0.2f, 1)};
+    auto checkRejected = [&](auto changed, const char* why) {
+        DetectionWorker::bridgeShortGaps(changed);
+        CHECK(changed[2].detections.empty(), why);
+    };
+    auto lost = samples;
+    lost.back().detections.clear();
+    checkRejected(lost, "a disappeared person must not be held past the last observation");
+    lost.back() = observed(0.2, 0.2f, 3);
+    checkRejected(lost, "never bridge a new ID across a cut");
+    lost.back() = observed(0.5, 0.2f, 1);
+    checkRejected(lost, "long gaps are not bridged");
+    lost.back() = observed(0.2, 0.9f, 1);
+    checkRejected(lost, "implausible motion is not estimated");
+    DetectionWorker::bridgeShortGaps(samples);
+    CHECK(samples[1].detections.size() == 2 && samples[2].detections.size() == 1, "repair gaps without replacing other people");
+    if (samples[1].detections.size() != 2 || samples[2].detections.empty()) return;
+    const auto& b = samples[1].detections.back();
+    CHECK(b.trackId == 1 && b.interpolated && b.estimatedOutline && std::abs(b.x - 0.12f) < 0.0001f &&
+        std::abs(b.outline.front().x - b.x) < 0.0001f, "source time, not row index, determines the contour position");
+    ScanPages::Builder pages;
+    for (const auto& sample : samples) pages.append(EditorHarness::serializedScanSample(sample));
+    const QJsonObject saved{{"pages", pages.finish()}};
+    const ScanPages::View scan(saved);
+    const auto rows = ScanPages::subjects(scan, 0, 1);
+    CHECK(rows[1].count == 2 && rows[1].estimates == 2 && std::abs(rows[1].sum - 1.8) < 1e-5,
+          "estimates must not distort measured confidence");
+    const auto restored = EditorHarness::readScanBoxes(scan.at(1).toArray());
+    CHECK(restored.size() == 2 && !restored.front().interpolated && restored.back().interpolated &&
+        restored.back().estimatedOutline, "old and extended scan records coexist");
+    std::deque<DetectionWorkerResult> highRate{observed(0, 0.1f, 7)};
+    for (int i = 1; i < 24; ++i) highRate.push_back(observed(i / 60.0, 0, 0));
+    highRate[8] = observed(8.0 / 60, 0.135f, 8);
+    highRate[9] = observed(9.0 / 60, 0.14f, 7);
+    highRate[9].detections[0].recovered = true;
+    highRate.push_back(observed(0.4, 0.2f, 7));
+    DetectionWorker::bridgeShortGaps(highRate);
+    CHECK(highRate[8].detections.size() == 1 && highRate[8].detections.front().trackId == 8,
+          "do not paint a duplicate over a different measured person");
+    CHECK(highRate[9].detections.size() == 1 && highRate[9].detections.front().recovered,
+          "a weak measurement is not replaced or doubled");
+    CHECK(highRate[12].detections.size() == 1 && highRate[12].detections.front().trackId == 7 &&
+          highRate[12].detections.front().interpolated, "repair high-rate person gaps between strong anchors");
+    pass("scan gaps: bounded source-time estimates, contours, provenance, no trailing ghosts");
+}
+
+// Z_SCAN_REFERENCE: the Ultralytics bus test photo, 810 × 1080.
+static void testOccludedSubject(EditorHarness& h, const QString& dir, const QString& source) {
+    const QString video = dir + "/occluded.mp4";
+    CHECK(ffmpeg({"-loop", "1", "-framerate", "25", "-i", source,
+        "-vf", "scale=810:1080,drawbox=x=0:y=360:w=224:h=620:color=gray:t=fill:enable='between(n,8,10)'",
+        "-frames:v", "25", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", video}),
+        "create the three-frame occlusion");
+    auto v = track(1);
+    v.clips.push_back(clip(video, "occlusion", 0, 1, 0));
+    CHECK(h.openProject(writeProjectFile(dir + "/occlusion.json", {v})), "open occlusion clip");
+    auto* sampling = h.window().findChild<QComboBox*>("scanSampling");
+    auto* assist = h.window().findChild<QCheckBox*>("trackingAssist");
+    auto* start = h.window().findChild<QPushButton*>("scanEntireClip");
+    auto* pages = h.window().findChild<QTabWidget*>("analysisPages");
+    auto* activity = h.window().findChild<QWidget*>("scanActivity");
+    CHECK(sampling && assist && start && activity && pages, "tracking workflow available");
+    if (!sampling || !assist || !start || !activity || !pages) return;
+    auto* detail = h.window().findChild<QCheckBox*>("peopleDetail");
+    CHECK(detail && detail->isEnabled(), "person detail available with the loaded model");
+    sampling->setCurrentIndex(sampling->findData(0));
+    h.scrub(0.12);
+    h.pump(250);
+    const auto scan = [] { return Project::instance().getTracks().front().clips.front().detectionScan; };
+    for (const bool enabled : {false, true}) {
+        pages->setCurrentIndex(0);
+        assist->setChecked(enabled);
+        if (detail) detail->setChecked(qEnvironmentVariableIsSet("Z_TEST_DETAIL"));
+        start->click();
+        CHECK(!activity->isHidden() && !start->isEnabled(), "show progress, pause and cancel while scanning");
+        CHECK(h.waitUntil([&] { return start->isEnabled(); }, 90000), "occlusion scan finished");
+        CHECK(activity->isHidden(), "no idle progress bar");
+        const auto saved = scan();
+        const ScanPages::View samples(saved);
+        CHECK(samples.size() == 25 && saved.value("trackingAssist").toBool() == enabled, "all source PTS saved with tracking mode");
+        CHECK(saved.value("peopleDetail").toBool() == qEnvironmentVariableIsSet("Z_TEST_DETAIL"), "detail mode recorded");
+        if (samples.size() != 25) return;
+        int id = -1, measured = 0, estimates = 0, missed = 0, swaps = 0;
+        for (int i = 0; i < samples.size(); ++i) {
+            const auto boxes = EditorHarness::readScanBoxes(samples.at(i).toArray());
+            const auto subject = std::find_if(boxes.begin(), boxes.end(), [](const DetectionBox& b) {
+                const float x = b.x + b.w * 0.5f;
+                return b.label == "person" && x > 0.095f && x < 0.225f;
+            });
+            if (subject == boxes.end()) {
+                ++missed;
+                continue;
+            }
+            if (id < 0) id = subject->trackId;
+            if (id != subject->trackId) ++swaps;
+            if (subject->interpolated) ++estimates;
+            else ++measured;
+            CHECK(subject->outlineIsSemantic && !subject->outline.empty(), "person silhouette, not a rectangle");
+        }
+        std::printf("[ML] Assist %d: observed %d, estimated %d, missing %d, ID swaps %d\n",
+            enabled, measured, estimates, missed, swaps);
+        CHECK(measured == 22 && swaps == 0, "subject has one identity across the occlusion");
+        CHECK(estimates == (enabled ? 3 : 0) && missed == (enabled ? 0 : 3), "only fill the gap with assist on");
+        if (enabled) {
+            const auto file = dir + "/estimated.json";
+            CHECK(Project::instance().save(file.toStdString()) && h.openProject(file), "save and reopen estimate project");
+            CHECK(scan() == saved, "estimated and measured scans round-trip exactly");
+            h.scrub(0.36);
+            CHECK(h.waitUntil([&] {
+                const auto& subjects = h.trackedSubjects();
+                return std::any_of(subjects.begin(), subjects.end(), [id](const auto& b) {
+                    return b.trackId == id && b.interpolated && b.estimatedOutline;
+                });
+            }, 3000), "preview uses the saved estimate");
+            auto* people = h.window().findChild<QPushButton*>("peopleOnly");
+            auto* clear = h.window().findChild<QPushButton*>("clearClassFilter");
+            CHECK(people && people->isEnabled() && clear, "person class from the loaded model");
+            if (people && clear) {
+                people->click();
+                CHECK(scan().value("classFilter").toArray().contains("person"), "saved filter includes person");
+                CHECK(Project::instance().save(file.toStdString()) && h.openProject(file), "reopen filtered scan");
+                h.scrub(0.36);
+                CHECK(h.waitUntil([&] {
+                    const auto& visible = h.trackedSubjects();
+                    return !visible.empty() && std::all_of(visible.begin(), visible.end(),
+                        [](const auto& subject) { return subject.label == "person"; });
+                }, 3000), "people filter restored per scan");
+                clear->click();
+                CHECK(!scan().contains("classFilter") && h.rawDetectionCount() == h.trackedSubjects().size(),
+                      "clear filter recovers all cached detections");
+            }
+        }
+    }
+    sampling->setCurrentIndex(sampling->findData(100));
+    pass("YOLO occlusion, ID continuity and reopened contours");
+}
+
+static void testLiveMaskExport(EditorHarness& h, const QString& dir, const QString& source) {
+    const QString video = dir + "/live-mask.mp4";
+    CHECK(ffmpeg({"-loop", "1", "-framerate", "30", "-i", source,
+        "-vf", "scale=480:640,drawbox=0:0:iw:ih:black:fill:enable='mod(n,2)'", "-frames:v", "12",
+        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", video}), "create live mask source");
+    auto v = track(1);
+    v.clips.push_back(clip(video, "live", 0, 0.4, 0));
+    CHECK(h.openProject(writeProjectFile(dir + "/live.json", {v})), "open live mask source");
+    h.setMarks(-1, -1);
+    h.selectClip(0, 0);
+    h.scrub(0.0);
+    h.pump(200);
+    auto* live = h.window().findChild<QCheckBox*>("liveDetection");
+    auto* mask = h.window().findChild<QCheckBox*>("maskTrackedSubjects");
+    auto* people = h.window().findChild<QPushButton*>("peopleOnly");
+    CHECK(live && mask && people && people->isEnabled(), "live mask controls with person metadata");
+    if (!live || !mask || !people || !people->isEnabled()) return;
+    h.applyEffect("gpu_or");
+    h.parameterChanged("gpu_or", "maskR", 255);
+    people->click();
+    live->setChecked(true);
+    mask->setChecked(true);
+    CHECK(h.waitUntil([&] { return !h.trackedSubjects().empty() && h.trackedMaskCurrent(); }, 15000),
+          "live frame has a person mask");
+    ExportRequest req;
+    req.audio = false;
+    req.encoder = ExportEncoder::X264;
+    req.output = dir + "/masked-output.mp4";
+    const auto messages = runExport(h, req);
+    CHECK(QFileInfo::exists(req.output), qPrintable(messages.join(" | ")));
+    live->setChecked(false);
+    mask->setChecked(false);
+    h.markSaved();
+    if (!QFileInfo::exists(req.output)) return;
+    QByteArray pixels;
+    CHECK(ffmpeg({"-i", req.output, "-vf", "scale=120:160", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"}, &pixels),
+        "read live export");
+    constexpr int stride = 120 * 160 * 3;
+    CHECK(pixels.size() == 12 * stride, "every live frame exported");
+    if (pixels.size() != 12 * stride) return;
+    for (int i = 0; i < 12; ++i) {
+        int red = 0, visible = 0;
+        for (int p = i * stride; p < (i + 1) * stride; p += 3) {
+            const int r = uint8_t(pixels[p]), g = uint8_t(pixels[p+1]);
+            if (r > 185 && r > g + 60) ++red;
+            if (r > 48) ++visible;
+        }
+        std::printf("[LIVE] frame %d: visible %d red %d\n", i, visible, red);
+        if (i % 2) CHECK(visible < 10, "no stale mask on an empty frame");
+        else CHECK(red > 300 && red < 8000, "OR covers people, not the whole photo");
+    }
+    pass("live tracked bitwise export uses this frame, not the previous mask");
+}
+
+static void testModelPicker(EditorHarness& h, const QString& dir) {
+    auto& window = h.window();
+    auto* dock = window.findChild<QDockWidget*>("panelDetect");
+    auto* button = window.findChild<QPushButton*>("openModelPicker");
+    auto* advanced = window.findChild<QPushButton*>("advancedDetection");
+    auto* assist = window.findChild<QCheckBox*>("trackingAssist");
+    auto* sampling = window.findChild<QComboBox*>("scanSampling");
+    auto* interval = window.findChild<QSlider*>("scanIntervalMs");
+    auto* pages = window.findChild<QTabWidget*>("analysisPages");
+    CHECK(dock && button && advanced && assist && sampling && interval && pages, "detection controls");
+    if (!dock || !button || !advanced || !assist || !sampling || !interval || !pages) return;
+    const QSize oldSize = window.size();
+    window.resize(1100, 700);
+    pages->setCurrentIndex(0);
+    dock->show();
+    dock->raise();
+    h.pump(150);
+    CHECK(button->isVisible() && !advanced->isChecked() && assist->isChecked(), "compact scan defaults");
+    CHECK(sampling->currentData().toInt() == 100 && !interval->isVisible(), "moving subject preset");
+    sampling->setCurrentIndex(sampling->findData(-1));
+    CHECK(interval->isVisible(), "custom interval reveals its control");
+    sampling->setCurrentIndex(sampling->findData(100));
+    const auto shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    const QString folder = dir + "/model-test";
+    const QString path = folder + "/yolo26n-seg.onnx";
+    h.useTestModelFolder(folder);
+    bool pickerShown = false;
+    const bool online = qEnvironmentVariableIsSet("Z_TEST_HF_DOWNLOAD");
+    h.setDialogHandler([&](QWidget* widget) {
+        if (widget->objectName() != "modelPicker") return false;
+        auto* list = widget->findChild<QTreeWidget*>("huggingFaceModels");
+        auto* action = widget->findChild<QPushButton*>("modelInstall");
+        pickerShown = list && action && list->topLevelItemCount() == 10;
+        if (pickerShown) {
+            CHECK(list->topLevelItem(0)->data(0, Qt::UserRole).toString() == "yolo26n-seg.onnx", "Nano export");
+            for (int i = 0; i < list->topLevelItemCount(); ++i) {
+                const auto* row = list->topLevelItem(i);
+                const QString file = row->data(0, Qt::UserRole).toString();
+                CHECK(row->text(1) == (file.endsWith("-seg.onnx") ? "Outlines" : "Boxes"), "model output labelled");
+            }
+            CHECK(list->topLevelItem(9)->data(0, Qt::UserRole).toString() == "yolo26x.onnx", "X box export");
+            if (!shots.isEmpty()) widget->grab().save(shots + "/models.png");
+            if (online) {
+                list->setCurrentItem(list->topLevelItem(0));
+                action->click();
+                return true;
+            }
+        }
+        static_cast<QDialog*>(widget)->reject();
+        return true;
+    });
+    button->click();
+    CHECK(pickerShown, "Hugging Face choices in the model picker");
+    if (online && pickerShown) {
+        if (auto* progress = h.modelProgressDialog()) {
+            auto* cancel = progress->findChild<QPushButton*>();
+            if (cancel) cancel->click();
+        }
+        CHECK(h.waitUntil([&] { return !h.modelDownloadActive(); }, 3000) && !QFileInfo::exists(path),
+              "cancelled download leaves no installed file");
+        button->click();
+        const bool complete = h.waitUntil([&] { return !h.modelDownloadActive(); }, 75000);
+        std::printf("[ML] Download: %s · %lld bytes\n", qPrintable(h.detectionStatus()), (long long)QFileInfo(path).size());
+        CHECK(complete && QFileInfo(path).size() == 11218161, "pinned Nano download verified");
+        if (complete && QFileInfo(path).exists()) {
+            CHECK(h.waitUntil([&] { return h.activeModel() == path; }, 20000), "verified download loads");
+        }
+        QSettings().remove("Detection");
+    } else {
+        CHECK(!h.modelDownloadActive() && !QFileInfo::exists(path), "browsing never downloads weights");
+    }
+    h.setDialogHandler({});
+    h.pump(200);
+    if (!shots.isEmpty()) dock->grab().save(shots + "/scan.png");
+    window.resize(oldSize);
+    h.pump(100);
+    pass("Detection panel and model picker");
+}
+
 static void testModelClasses(EditorHarness& h, const QStringList& paths) {
     auto* dock = h.window().findChild<QDockWidget*>("panelDetect");
     auto* combo = h.window().findChild<QComboBox*>("yoloModelCombo");
@@ -6623,6 +9796,9 @@ static void testModelClasses(EditorHarness& h, const QStringList& paths) {
     auto* pages = h.window().findChild<QTabWidget*>("analysisPages");
     CHECK(pages && pages->tabText(1) == "Subjects", "subject review page exists");
     if (pages) pages->setCurrentIndex(1);
+    auto* subjectView = h.window().findChild<QComboBox*>("subjectView");
+    CHECK(subjectView && subjectView->count() == 3, "separate frame, range and class views");
+    if (subjectView) subjectView->setCurrentIndex(2);
     for (const auto& path : paths) {
         const auto tensorInfo = YoloModel::inspect(path.toStdString());
         std::printf("[TENSORS] %s\n", tensorInfo.tensorSummary().c_str());
@@ -6662,6 +9838,20 @@ static void testModelClasses(EditorHarness& h, const QStringList& paths) {
         for (int i = 0; i < classes->count(); ++i) {
             CHECK(classes->item(i)->text() == QString::fromStdString(expected[i]), "class name matches model ID");
             CHECK(classes->item(i)->checkState() == Qt::Checked, "new model starts with all classes selected");
+        }
+        auto* people = h.window().findChild<QPushButton*>("peopleOnly");
+        auto* all = h.window().findChild<QPushButton*>("allClasses");
+        auto* detail = h.window().findChild<QCheckBox*>("peopleDetail");
+        CHECK(people && detail && detail->isEnabled() == people->isEnabled() && !detail->isChecked(),
+              "extra passes are opt-in and require a named person class");
+        if (people && all && people->isEnabled()) {
+            people->click();
+            for (int i = 0; i < classes->count(); ++i) {
+                const auto name = classes->item(i)->text().trimmed().toLower();
+                const bool person = name == "person" || name == "people" || name == "human" || name == "pedestrian";
+                CHECK((classes->item(i)->checkState() == Qt::Checked) == person, "People only respects actual class names");
+            }
+            all->click();
         }
         classes->item(0)->setCheckState(Qt::Unchecked);
         search->setText(classes->item(0)->text().toUpper());
@@ -6762,22 +9952,26 @@ int main(int argc, char** argv) {
     AppLogging::install();
     qputenv("Z_AUDIO_MUTED", "1");
     qputenv("Z_AUTOSAVE_INTERVAL_MS", "200");
-    ThemeManager::instance().initialize(app);
+    const auto args = app.arguments();
+    const bool crashChild = args.size() >= 3 && args.at(1) == "--crash-child";
+    const auto tempRoot = crashChild ? QDir(args.at(2)) : QDir::temp();
+    QTemporaryDir temp(tempRoot.filePath("Z-EditorTest-XXXXXX"));
+    if (!temp.isValid()) return 2;
+    const QString dir = temp.path();
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir + "/settings");
+    qputenv("Z_MEDIA_CACHE_DIR", (dir + "/media-cache").toUtf8());
+    ThemeManager::instance().initialize(app, dir + "/themes");
 
     if (argc == 4 && QString(argv[1]) == "--bench-subjects") {
         return benchmarkSubjects(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
     }
-    if (argc >= 3 && QString(argv[1]) == "--crash-child") {
-        return runCrashChild(QString::fromLocal8Bit(argv[2]));
-    }
+    if (crashChild) return runCrashChild(args.at(2));
 
-    QTemporaryDir temp;
-    if (!temp.isValid()) return 2;
-    const QString dir = temp.path();
     Media media;
     if (!makeMedia(dir, media)) {
-        std::printf("[SKIP] Editor tests need the FFmpeg CLI (with libx264) on PATH\n");
-        return 0;
+        std::printf("[FAIL] Could not create the editor fixtures. Check free space and FFmpeg with libx264 on PATH.\n");
+        return 1;
     }
     // Start from an empty recovery folder (this test's own app data).
     QDir(RecoveryManager::defaultDirectory()).removeRecursively();
@@ -6823,8 +10017,16 @@ int main(int argc, char** argv) {
         if (crashed) testRecoveryAfterCrash(h, self, crashDir, crashProject, originalHash);
         h.setDialogPolicy(EditorHarness::DialogPolicy::Discard);
         if (wants("pages")) testScanPages();
+        if (wants("tracking")) testScanEstimates();
+        if (wants("intervals")) testPresentationIntervals(h, dir);
         if (wants("vfr")) testVariableRate(h, dir);
         if (wants("models") && !modelPaths.isEmpty()) testModelClasses(h, modelPaths);
+        if (only.contains("liveexport") && !modelPaths.isEmpty() && qEnvironmentVariableIsSet("Z_SCAN_REFERENCE")) {
+            testLiveMaskExport(h, dir, qEnvironmentVariable("Z_SCAN_REFERENCE"));
+        }
+        if (only.contains("occlusion") && !modelPaths.isEmpty() && qEnvironmentVariableIsSet("Z_SCAN_REFERENCE")) {
+            testOccludedSubject(h, dir, qEnvironmentVariable("Z_SCAN_REFERENCE"));
+        }
         if (wants("maskmodes")) {
             const QString footage = qEnvironmentVariable("Z_MASK_FOOTAGE");
             if (footage.isEmpty() || modelPaths.isEmpty() || !QFileInfo::exists(footage)) {
@@ -6845,10 +10047,22 @@ int main(int argc, char** argv) {
         if (wants("save")) testSaveFailureAndBackup(h, dir, media);
         if (wants("media")) testMissingAndCorruptMedia(h, dir, media);
         if (wants("undo")) testUndoRedo(h, dir, media);
+        if (wants("exportfaults")) testExportFaults(h, dir, media);
         if (wants("export")) testExportDialog(h, dir, media);
         if (wants("invalid")) testInvalidData(h, dir, media);
+        if (wants("gap")) testTransitionGap(h, dir, media);
+        if (wants("reloadquality")) testNewDecoderQuality(h, dir, media);
         if (wants("quality")) testQualitySwitchDuringDecode(h, dir);
+        if (wants("adaptive")) testAdaptivePreview(h, dir, media);
+        if (wants("proxy")) testProxyLifecycle(h, dir, media);
         if (wants("variants")) testEffectVariants(h, dir, media);
+        if (wants("splitstack")) testSplitStack(h, dir, media);
+        if (wants("targets")) testTrackTargets(h, dir, media);
+        if (wants("replace")) testReplaceAndGaps(h, dir, media);
+        if (wants("trackbands")) testTrackBands(h, dir, media);
+        if (wants("timelinestress")) testTimelineStress(h, dir, media);
+        if (wants("stackdrag")) testStackDrag(h, dir, media);
+        if (wants("longdrag")) testLongClipDrag(h, dir, media);
         if (wants("effectregions")) testActiveEffectRegions(h, dir, media);
         if (wants("names")) testNamesColorsMarkers(h, dir, media);
         if (wants("premiere")) testPremiereEditing(h, dir, media);
@@ -6856,6 +10070,10 @@ int main(int argc, char** argv) {
         if (wants("history")) testHistoryShuttleThumbnails(h, dir, media);
         if (wants("monitor")) testProgramMonitor(h, dir, media);
         if (wants("markers")) testMarkersPanel(h, dir, media);
+        if (wants("undermask")) testLayerSubjectMask(h, dir, media);
+        if (wants("frontlayer")) testFrontLayer(h, dir, media);
+        if (wants("alphastack")) testAlphaStack(h, dir);
+        if (wants("prerender")) testStackPreview(h, dir, media);
         if (wants("composite")) testCompositing(h, dir, media);
         if (wants("generators")) testGenerators(h, dir, media);
         if (wants("source")) testSourceMonitor(h, dir, media);
@@ -6882,16 +10100,87 @@ int main(int argc, char** argv) {
         if (wants("silence")) testRemoveSilence(h, dir, media);
         if (wants("denoise")) testDeNoiseEditor(h, dir, media);
         if (wants("keyinterp")) testKeyframeInterpolationEditor(h, dir, media);
+        if (wants("polish")) {
+            failures += testProductPolish(h, dir, media.tone, media.flash);
+            pass("Workspace, appearance, panel layout and project failure handling");
+        }
+        if (wants("workflow")) testEditingWorkflow(h, dir, media);
+        if (wants("interaction")) {
+            CHECK(h.openProject(writeProjectFile(dir + "/interaction.json", {})), "start interaction tests");
+            const int issues = testInteractionFlows(h, dir, media.tone, media.flash, media.corrupt);
+            failures += issues;
+            if (!issues) {
+                ExportRequest request;
+                request.compactSetup = true;
+                request.inspectControls = true;
+                request.output = dir + "/edited-project.mp4";
+                const auto before = projectJson();
+                CHECK(runExport(h, request).isEmpty() && projectJson() == before, "export after reopening is non-destructive");
+                int frames = -1;
+                double audio = -1;
+                for (const auto& stream : ffprobe(request.output)["streams"].toArray()) {
+                    const auto record = stream.toObject();
+                    if (record["codec_type"] == "video") frames = record["nb_read_frames"].toString().toInt();
+                    if (record["codec_type"] == "audio") audio = record["duration"].toString().toDouble();
+                }
+                const double length = Project::instance().getDuration();
+                std::printf("[UX] Reopened export: %d frames, %.3f s audio, %.3f s edit\n", frames, audio, length);
+                CHECK(frames > 0 && (frames - 1) / 30.0 < length - 1e-9 && frames / 30.0 >= length - 1e-9 &&
+                      std::abs(audio - length) < 0.04,
+                      "edited sequence frame count and audio duration match");
+            }
+            pass("Editor interaction workflows");
+        }
+        if (wants("fxworkflow")) testEffectWorkflow(h, dir, media);
+        if (wants("fxstack")) testEffectStack(h, dir, media);
+        if (only.contains("editbench")) benchmarkEditing(h, dir, media);
+        if (only.contains("clockbench")) benchmarkPlayhead(h, dir, media);
+        if (only.contains("enginebench")) benchmarkEngine(h, dir);
+        if (only.contains("coverbench")) benchmarkEngine(h, dir, true);
+        if (only.contains("sourcebench")) benchmarkSource(h, dir);
+        if (only.contains("pressurebench")) benchmarkEffectPressure(h, dir);
         if (only.contains("layersbench")) benchmarkLayerPlayback(h, dir);
         if (wants("timeline")) testTimelineLinkingAndSelection(h, dir, media);
+        if (wants("cutkeys")) {
+            auto picture = track(1);
+            auto sound = track(2, TimelineTrackType::Audio);
+            picture.clips.push_back(clip(media.tone, "video", 0, 6, 0));
+            sound.clips.push_back(clip(media.tone, "audio", 0, 6, 0));
+            picture.clips.front().linkId = sound.clips.front().linkId = "pair";
+            const auto path = writeProjectFile(dir + "/keyboard.json", {picture, sound});
+            if (h.openProject(path)) failures += testCutShortcuts(h, dir);
+            else CHECK(false, "open linked video and audio for keyboard edits");
+            pass("Keyboard routing: Split, Razor, selection and saved bindings");
+        }
+        if (wants("continuity")) {
+            failures += testCutContinuity(h, dir, media.tone, media.flash);
+            pass("Picture continuity, motion navigation and speed changes");
+        }
+        if (wants("reversemovie")) {
+            testReverseMovie(h, dir, media);
+            pass("Reversed linked cuts: decoded movie picture order and audio sync");
+        }
+        if (wants("footage")) {
+            const auto demo = qEnvironmentVariable("Z_EDITOR_DEMO");
+            if (demo.isEmpty()) {
+                std::printf("[SKIP] Repository demo: run via CTest or set Z_EDITOR_DEMO\n");
+            } else {
+                testDemoRoundTrip(h, dir, demo);
+                pass("Demo footage: linked cuts, ripple, invert, reopen, marked export and decoded frames");
+            }
+        }
         if (wants("shortcuts")) testShortcutTooltips(h);
         if (wants("audio")) testAudioPlaybackInEditor(h, dir, media);
         if (wants("audiotimeline")) testAudioTimelineEditing(h, dir, media);
         if (only.contains("audiodiag")) diagnoseAudioUnderruns(h, dir, media);
         if (wants("stress")) testStressAndMemory(h, dir, media);
+        if (wants("modelpicker")) testModelPicker(h, dir);
         if (wants("shutdown")) testShutdownDuringWork(h, dir, media);
     }
     if (!modelPaths.isEmpty()) QSettings().remove("Detection");
+    CHECK(ThumbnailCache::instance().waitIdle(5000) && WaveformCache::instance().waitIdle(5000),
+          "media workers become idle when the window closes");
+    CHECK(temp.remove(), "editor shutdown releases the temporary project and media");
     std::printf(failures == 0 ? "[PASS] Editor tests\n" : "[FAIL] Editor tests: %d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

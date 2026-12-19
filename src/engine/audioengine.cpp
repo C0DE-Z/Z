@@ -35,9 +35,7 @@ std::string hostApiName(PaHostApiIndex index) {
     return info && info->name ? info->name : "";
 }
 
-// Windows exposes every device through several host APIs. WASAPI (shared
-// mode, at the device's own rate) gives ~10-30 ms latency where MME adds
-// ~200 ms; other platforms use their default host API.
+// Prefer shared WASAPI on Windows to avoid MME latency.
 PaHostApiIndex preferredHostApi() {
 #ifdef _WIN32
     const PaHostApiIndex wasapi = Pa_HostApiTypeIdToHostApiIndex(paWASAPI);
@@ -191,7 +189,7 @@ bool AudioEngine::setOutputDevice(const std::string& deviceName) {
         requestedDevice = deviceName;
         return false;
     }
-    // Read the position before the stream (and possibly the rate) changes.
+    // Read the position before the stream changes.
     const double position = getPlayheadTime();
     bool ok = false;
     {
@@ -199,7 +197,7 @@ bool AudioEngine::setOutputDevice(const std::string& deviceName) {
         requestedDevice = deviceName;
         ok = openStreamLocked(deviceName) && (deviceName.empty() || openDeviceName == deviceName);
     }
-    // The device rate may have changed: restart production at the playhead.
+    // The device rate may have changed restart production at the playhead.
     seekTime.store(position, std::memory_order_release);
     generation.fetch_add(1, std::memory_order_acq_rel);
     wake.notify_all();
@@ -258,7 +256,7 @@ void AudioEngine::stop() {
 
 void AudioEngine::setPlayheadTime(double time) {
     time = std::max(0.0, time);
-    // Re-setting the same position (UI refreshes) keeps the pre-rolled audio.
+    // Re-setting the same position  keeps the  audio.
     if (std::abs(seekTime.load(std::memory_order_acquire) - time) < 1e-7 &&
         !activePlayback.load(std::memory_order_acquire)) {
         return;
@@ -271,7 +269,7 @@ void AudioEngine::setPlayheadTime(double time) {
 double AudioEngine::getPlayheadTime() const {
     const double floor = seekTime.load(std::memory_order_acquire);
     if (!activePlayback.load(std::memory_order_acquire)) return floor;
-    // Only trust the callback clock once it is playing this generation's audio.
+    // only trust the callback clock once it is playing this generation's audio.
     if (callbackGeneration.load(std::memory_order_acquire) != generation.load(std::memory_order_acquire) ||
         !callbackSawAudio.load(std::memory_order_acquire)) {
         return floor;
@@ -279,8 +277,7 @@ double AudioEngine::getPlayheadTime() const {
     const int rate = std::max(1, sampleRate.load(std::memory_order_acquire));
     const double atCallback = static_cast<double>(callbackTimelineFrame.load(std::memory_order_acquire)) / rate;
     const double since = (steadyNowNs() - callbackSteadyNs.load(std::memory_order_acquire)) / 1.0e9;
-    // If callbacks stop (device lost), stop advancing after 250 ms so the
-    // caller's stall detection takes over.
+
     const double audible = atCallback - outputLatency.load(std::memory_order_acquire) + std::clamp(since, 0.0, 0.25);
     return std::max(floor, audible);
 }
@@ -298,13 +295,23 @@ void AudioEngine::setTimeline(std::vector<AudioTimelineSegment> segments, bool f
         std::lock_guard<std::mutex> lock(timelineMutex);
         timeline = std::move(snapshot);
     }
+    scheduleTimelineUpdate(flush);
+}
+
+void AudioEngine::invalidateSources() {
+    {
+        std::lock_guard lock(timelineMutex);
+        reopenSources = true;
+    }
+    scheduleTimelineUpdate(true);
+}
+
+void AudioEngine::scheduleTimelineUpdate(bool flush) {
     timelineVersion.fetch_add(1, std::memory_order_acq_rel);
     if (flush) {
         if (activePlayback.load(std::memory_order_acquire)) {
-            // Playing: keep the next ~43 ms, re-render the rest (no gap).
             softFlush.store(true, std::memory_order_release);
         } else {
-            // Paused: restart the pre-roll at the playhead.
             seekTime.store(getPlayheadTime(), std::memory_order_release);
             generation.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -318,14 +325,7 @@ void AudioEngine::setBuses(AudioBusConfig buses) {
         std::lock_guard<std::mutex> lock(timelineMutex);
         busConfig = std::move(snapshot);
     }
-    timelineVersion.fetch_add(1, std::memory_order_acq_rel);
-    if (activePlayback.load(std::memory_order_acquire)) {
-        softFlush.store(true, std::memory_order_release);
-    } else {
-        seekTime.store(getPlayheadTime(), std::memory_order_release);
-        generation.fetch_add(1, std::memory_order_acq_rel);
-    }
-    wake.notify_all();
+    scheduleTimelineUpdate(true);
 }
 
 void AudioEngine::setMasterGain(float gain) {
@@ -433,12 +433,7 @@ void AudioEngine::mixerLoop() {
             produceFrame = static_cast<int64_t>(std::llround(seekTime.load(std::memory_order_acquire) * mixer.rate()));
             softFlush.store(false, std::memory_order_relaxed);
         } else if (softFlush.load(std::memory_order_relaxed) && softFlush.exchange(false, std::memory_order_acq_rel)) {
-            // The timeline changed while playing. Keep the blocks the device is
-            // about to play (at least one callback plus margin, ~43 ms) and
-            // re-render everything queued after them with the new timeline.
-            // Only the consumer advances ringRead; rewinding ringWrite is safe
-            // as long as the consumer cannot be inside the rewound blocks, which
-            // is re-checked after the store (the thread may be preempted).
+            // Recheck ringRead after rewinding ringWrite: the callback may have advanced.
             const uint64_t read = ringRead.load(std::memory_order_acquire);
             const uint64_t write = ringWrite.load(std::memory_order_relaxed);
             const int callbackLength = std::max(1, callbackFrames.load(std::memory_order_relaxed));
@@ -465,11 +460,15 @@ void AudioEngine::mixerLoop() {
         if (version != seenTimelineVersion) {
             seenTimelineVersion = version;
             std::shared_ptr<const AudioBusConfig> latestBuses;
+            bool discardReaders;
             {
                 std::lock_guard<std::mutex> lock(timelineMutex);
                 segments = timeline;
                 latestBuses = busConfig;
+                discardReaders = reopenSources;
+                reopenSources = false;
             }
+            if (discardReaders) mixer.prune({});
             if (latestBuses != buses) {
                 buses = std::move(latestBuses);
                 mixer.setBuses(*buses);
@@ -631,11 +630,7 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
             playingGeneration = 0;
         }
     } else if (playing && queuedOf(gen, startGateFrames(frames)) >= startGateFrames(frames)) {
-        // Start gate passed (play, seek, or recovery after starvation): two
-        // whole buffers plus a block of this generation are queued, so the
-        // stream never starts on a partial block or one hiccup away from
-        // starving. Crossfade from what was playing (its real continuation
-        // when queued, else its last sample) to it.
+        // Wait for a full start buffer before crossfading into the new generation.
         float* old = declickTail.data();
         int tail = 0;
         if (playingGeneration != 0) tail = pull(old, fade, playingGeneration);
@@ -718,7 +713,6 @@ void AudioEngine::processAudio(float* outputBuffer, unsigned long framesPerBuffe
         if (peakLeft >= 1.0f || peakRight >= 1.0f) meterClipped.store(true, std::memory_order_relaxed);
         peak = std::max(peak, std::max(peakLeft, peakRight));
 
-        // Test capture tap: exactly what goes to the device (before test muting).
         if (captureEnabled.load(std::memory_order_acquire)) {
             captureBusy.store(true, std::memory_order_seq_cst);
             if (captureEnabled.load(std::memory_order_seq_cst)) {
@@ -743,8 +737,7 @@ void AudioEngine::processAudio(float* outputBuffer, unsigned long framesPerBuffe
         done += static_cast<unsigned long>(frames);
     }
 
-    // Genuine underruns only: audio of this generation was flowing and ran out
-    // (waiting at the start gate after a seek or play is not an underrun).
+    // Waiting at the start gate is not an underrun.
     if (playing && stats.starved) underruns.fetch_add(1, std::memory_order_relaxed);
     if (!stats.clockSet && callbackGeneration.load(std::memory_order_relaxed) != gen) {
         callbackSawAudio.store(false, std::memory_order_release);

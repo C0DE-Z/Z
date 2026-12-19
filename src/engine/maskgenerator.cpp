@@ -158,8 +158,7 @@ uint64_t MaskGenerator::selectionSignature(
     mixValue(width);
     mixValue(height);
     mixValue(pixelScale);
-    // The raster depends only on which masks take part and how, not on which
-    // effect asks, so effects sharing the same masks share one cached raster.
+    // Share rasters across effects using the same mask set.
     for (const auto& use : uses) {
         const ClipMask& m = *use.mask;
         mix(m.id.data(), m.id.size());
@@ -199,9 +198,7 @@ std::vector<uint8_t> MaskGenerator::renderSelection(
 ) {
     if (width <= 0 || height <= 0 || uses.empty()) return {};
 
-    // "Keep" masks select where the effect/clip shows; "exclude" masks remove
-    // their area from that selection (or from everything when there are no
-    // keep masks). Each group combines with its own list order and modes.
+    // Exclusions subtract from the full frame if no keep masks apply.
     std::vector<const ClipMask*> keepMasks;
     std::vector<const ClipMask*> excludeMasks;
     for (const auto& use : uses) {
@@ -232,9 +229,7 @@ std::vector<uint8_t> MaskGenerator::renderSelection(
                 painter.drawPath(path);
             }
 
-            // QImage scanlines are padded to a 4-byte boundary for odd widths.
-            // Copy rows into packed storage before applying full-frame operations;
-            // treating constBits() as width*height contiguous bytes corrupts masks.
+            // Copy row by row: QImage scanlines can include padding.
             for (int y = 0; y < height; ++y) {
                 std::copy_n(layer.constScanLine(y), width,
                     layerData.begin() + static_cast<size_t>(y) * static_cast<size_t>(width));
@@ -457,9 +452,7 @@ void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float fea
     if (radius <= 0 || width <= 0 || height <= 0) return;
     radius = std::min(radius, std::min(width, height) / 2);
     const int count = 2 * radius + 1;
-    // Exact floor(sum / count) via a 64-bit reciprocal: sums never exceed
-    // 255 * count, far below the 2^40 / count bound where this stays exact.
-    // Integer division per pixel was the dominant cost of feathering.
+    // The reciprocal is exact for the bounded sum of byte values.
     const uint64_t reciprocal = ((uint64_t{1} << 40) + static_cast<uint64_t>(count) - 1) / static_cast<uint64_t>(count);
     const auto average = [reciprocal](int sum) {
         return static_cast<uint8_t>((static_cast<uint64_t>(sum) * reciprocal) >> 40);
@@ -481,10 +474,7 @@ void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float fea
         }
     });
 
-    // Vertical box pass. Running sums are kept per column and updated a whole
-    // row at a time, so memory is read sequentially (the column-by-column
-    // version thrashed the cache and dominated mask time). Same result.
-    // Column ranges are independent, so each thread keeps its own sums.
+    // Update column sums a row at a time for sequential reads.
     parallelRanges(width, static_cast<size_t>(height), [&](int firstColumn, int lastColumn) {
         const int span = lastColumn - firstColumn;
         std::vector<int> sums(static_cast<size_t>(span), 0);

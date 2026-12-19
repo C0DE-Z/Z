@@ -1,12 +1,6 @@
 #pragma once
 
-// Colour interpretation of decoded video, shared by the decoder, the export
-// path and the tests. Z works in display-referred 8-bit RGB (sRGB/BT.709
-// primaries): YUV sources are converted with the matrix and range they are
-// tagged with; untagged sources follow the same fallback as FFmpeg-based
-// players (HD -> BT.709, SD -> BT.601; limited range unless the pixel format
-// is a full-range "J" format). Primaries and transfer are not converted (see
-// describe() and the reliability report for the limitations this implies).
+// Convert YUV matrix and range only, not primaries or transfer functions.
 
 #include <string>
 
@@ -35,8 +29,7 @@ YuvInterpretation interpret(AVColorSpace colorspace, AVColorRange range, AVColor
 
 } // namespace ColourSpace
 
-// Matrix used when Z writes YUV (export). Output follows the HD/SD convention
-// and is tagged accordingly, so players decode exactly what the preview shows.
+// Tag exported YUV with the matrix used for conversion.
 enum class YuvMatrix {
     Bt601,
     Bt709

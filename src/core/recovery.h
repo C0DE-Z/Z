@@ -1,12 +1,6 @@
 #pragma once
 
-// Crash recovery: per-session lock files and autosave snapshots.
-//
-// Every running editor holds a lock file in the recovery folder. A clean exit
-// removes it together with the session's snapshots. A lock whose process is
-// gone means that session ended unexpectedly (crash, power loss, killed);
-// its snapshots are then offered for recovery on the next start. Snapshots
-// are written atomically (QSaveFile) and never touch the user's project file.
+// Recover only abandoned sessions. Snapshots never replace the project file.
 
 #include <QByteArray>
 #include <QDateTime>

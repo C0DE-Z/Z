@@ -12,6 +12,7 @@
 
 #include "core/cliptransform.h"
 
+class QBoxLayout;
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
@@ -19,14 +20,7 @@ class QLabel;
 class QToolButton;
 class MotionPanel;
 
-// One property's keyframes in Effect Controls, along the clip's length
-// (property -1: the time ruler above them). Click selects a keyframe (Ctrl
-// toggles, Shift adds), dragging moves the selected keyframes (snapping to
-// the playhead), right-click sets their temporal interpolation or deletes
-// them, Delete removes them, double-click goes to one; empty space moves the
-// playhead. Each half of a keyframe shows one side's interpolation: half
-// diamond linear, half hourglass Bezier (eased), half circle Auto Bezier,
-// half square hold.
+// Property -1 denotes the time ruler.
 class KeyframeLane : public QWidget {
 public:
     KeyframeLane(MotionPanel* panel, int property);
@@ -54,12 +48,7 @@ private:
     double pressedTime = 0.0;
 };
 
-// Premiere's fixed video effects in Effect Controls: Motion (Position, Scale,
-// Scale Width, Uniform Scale, Rotation, Anchor Point) and Opacity (with the
-// blend mode), each value with a stopwatch, keyframe navigation, an
-// add/remove keyframe button and its keyframes along the clip. Position is
-// shown in sequence pixels and the anchor point in the clip's own pixels;
-// the panel emits the stored units (fractions, percent, degrees).
+// Display positions in pixels but emit normalized coordinates.
 class MotionPanel : public QWidget {
     Q_OBJECT
 public:
@@ -67,11 +56,9 @@ public:
 
     explicit MotionPanel(QWidget* parent = nullptr);
 
-    // Shows `transform` at `contentTime` (no clip: disabled). contentSpan is
-    // the clip's length in content seconds (the lanes' width), frameSize the
-    // sequence frame, sourceSize the clip's own picture.
+    // Use content seconds for the playhead and lane width.
     void setClip(const ClipTransform* transform, double contentTime, double contentSpan, QSize frameSize,
-                 QSize sourceSize, const QString& clipName);
+                 QSize sourceSize, const QString& clipName, bool reversed = false);
     bool hasClip() const { return clipShown; }
     bool directManipulationOn() const;
     void setDirectManipulation(bool on);
@@ -100,9 +87,20 @@ signals:
     void keyframesDeleteRequested(const MotionPanel::KeyRefs& keys);
     void scrubRequested(double contentTime);
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+    void changeEvent(QEvent* event) override;
+
 private:
+    void arrangeRows();
+    enum class RowLayout { Unset, Inline, Wrapped, Stacked };
+    RowLayout rowLayout = RowLayout::Unset;
+    QBoxLayout* blendRow = nullptr;
     friend class KeyframeLane;
     struct Row {
+        int line = 0;
+        QWidget* caption = nullptr;
+        QWidget* navigation = nullptr;
         QLabel* label = nullptr;
         QToolButton* stopwatch = nullptr;
         QDoubleSpinBox* spin = nullptr;
@@ -113,6 +111,7 @@ private:
     };
     std::array<Row, ClipTransform::PropertyCount> rows;
     QLabel* title = nullptr;
+    QWidget* controls = nullptr;
     QCheckBox* uniformScale = nullptr;
     QComboBox* blendMode = nullptr;
     QToolButton* resetMotion = nullptr;
@@ -129,6 +128,7 @@ private:
     std::array<AnimationCurve, ClipTransform::PropertyCount> laneCurves;
     const ClipTransform* shownTransform = nullptr;
     double span = 0.0;
+    bool reversePlayback = false;
     double playhead = 0.0;
     std::set<std::pair<int, double>> selection;
     double dragDelta = 0.0;

@@ -1,15 +1,7 @@
 #ifndef EFFECTMASKS_H
 #define EFFECTMASKS_H
 
-// Which masks limit which effects. The relationship lives on the effect
-// (AppliedEffect::maskRefs, like After Effects' mask references); these
-// helpers keep it consistent when masks and effects are added, removed,
-// duplicated, renamed or moved. Header-only so every target that compiles
-// the project model gets it.
-//
-// Only effect masks (not clip cut-out masks) can limit effects. A reference
-// to a disabled or missing mask is kept but does nothing, so turning a mask
-// off and on again restores what it did.
+// Keep inactive mask references so re-enabling a mask restores its assignments.
 
 #include "core/project.h"
 
@@ -20,9 +12,7 @@
 
 namespace EffectMasks {
 
-// The clip's tracked-subject mask (Detect → Limit effects to tracked
-// subjects) is referenced like a mask with this id. It applies only while
-// that mask is on, and only to effects none of whose own masks apply.
+// Tracked subjects are a fallback only when no explicit mask applies.
 inline const std::string kTrackedSubjects = "@tracked";
 
 inline bool isEffectMask(const ClipMask& mask) {
@@ -81,17 +71,13 @@ inline Usage usage(const std::vector<AppliedEffect>& effects, const std::string&
     return inside > 0 ? Usage::Inside : Usage::Outside;
 }
 
-// True when every effect uses the mask (vacuously true without effects):
-// the Masks panel shows this as "All effects", and new effects inherit it.
+// With no effects yet, the first effect inherits the mask.
 inline bool usedByAll(const std::vector<AppliedEffect>& effects, const std::string& maskId) {
     return std::all_of(effects.begin(), effects.end(),
         [&maskId](const AppliedEffect& effect) { return findRef(effect, maskId) != nullptr; });
 }
 
-// The masks a newly added effect starts with: each effect mask that every
-// existing effect uses, with the polarity they share (the mask's default
-// when they differ). Without effects yet, every effect mask. This keeps an
-// "All effects" mask applying to effects added later.
+// Inherit masks shared by all effects, or all effect masks for the first effect.
 inline std::vector<EffectMaskRef> inheritedRefs(const std::vector<AppliedEffect>& effects, const std::vector<ClipMask>& masks) {
     std::vector<EffectMaskRef> refs;
     for (const ClipMask& mask : masks) {
@@ -103,9 +89,6 @@ inline std::vector<EffectMaskRef> inheritedRefs(const std::vector<AppliedEffect>
     return refs;
 }
 
-// Whether a newly added effect starts with the reference `maskId`: when every
-// existing effect has it (or, without effects, when `whenNone`), with the
-// polarity they share (`defaultOutside` when they differ or there are none).
 inline bool inherits(const std::vector<const AppliedEffect*>& effects, const std::string& maskId, bool whenNone,
     bool defaultOutside, bool* outside) {
     if (effects.empty()) {
@@ -163,9 +146,7 @@ inline void renameMasks(std::vector<AppliedEffect>& effects, const std::map<std:
     }
 }
 
-// Projects saved before references kept the targets on the mask: no targets
-// meant every effect, otherwise effect instance ids (or, in older files,
-// plugin ids), all with the mask's one polarity (excludeRegion).
+// Legacy files store targets on masks. Empty targets meant all effects.
 inline void migrateLegacyTargets(std::vector<AppliedEffect>& effects, const ClipMask& mask,
     const std::vector<std::string>& targets) {
     if (!isEffectMask(mask)) return;

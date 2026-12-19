@@ -5,21 +5,6 @@
 #include <functional>
 #include <string>
 
-// Genuine datamosh transitions, rendered at the codec level.
-//
-// 1. The tail of the outgoing clip (A) and the head of the incoming clip (B)
-//    are re-encoded together into one H.264 "bridge" stream with no B-frames,
-//    one reference frame and keyframes only where Z puts them: the first
-//    frame, B's first frame, and (optionally) a recovery frame later in B.
-// 2. The bridge's packets are fed to a software H.264 decoder with B's
-//    keyframe removed (Melt), optionally feeding one of B's P-frames many
-//    times (Bloom). B's motion vectors and residuals are therefore applied to
-//    A's last picture - real inter-frame prediction errors, not a shader.
-// 3. The decoded pictures are encoded into a cache file that preview and
-//    export both play, so they always match. Sources are only read.
-//
-// Rendering takes seconds, so callers run render() on a worker thread and
-// show a plain cut until the cached clip is ready.
 namespace DatamoshTransition {
 
 enum class Style { Melt, Bloom };
@@ -44,7 +29,6 @@ struct Request {
     int holdOutgoing = 0;        // Melt: extra frames A's last picture is held
 };
 
-// Frame layout derived from a request (shared by render() and tests).
 struct Plan {
     int framesA = 0;          // A frames, then B frames
     int framesB = 0;
@@ -56,7 +40,6 @@ struct Plan {
 };
 Plan plan(const Request& request);
 
-// Stable identity of the rendered result (sources, ranges, params, version).
 QString cacheKey(const Request& request);
 QString cachePath(const Request& request);
 QString cacheDir();
@@ -72,7 +55,7 @@ struct Result {
 };
 
 using ProgressCallback = std::function<void(double progress, const QString& stage)>;
-// Renders (or reuses) the cached clip. Blocking; safe on any thread.
+// Blocking. Call from a worker thread.
 Result render(const Request& request, const ProgressCallback& progress = {},
               const std::atomic_bool* cancel = nullptr);
 

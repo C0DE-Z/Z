@@ -1,18 +1,12 @@
-// Export / effect benchmark harness. Drives the same components the editor
-// uses (VideoEngine decode, GLWidget render + readback, FFmpeg pipe with the
-// exporter's arguments) and prints CSV rows with per-stage timings.
-//
-//   bench_export decode  <video> <frames> <startSec>
-//   bench_export encode  <frames> <w> <h> <outDir>
-//   bench_export export  <video> <frames> <startSec> <outDir> [audio] [effect ...]
-//   bench_export effects <video> <pluginsDir>
-//   bench_export cpufx   <video>
+// decode <video> <frames> <startSec> | encode <frames> <w> <h> <outDir> | cpufx <video>
+// export <video> <frames> <startSec> <outDir> [audio] [effects...] | effects <video> <pluginsDir>
 #include "engine/glwidget.h"
 #include "engine/videoengine.h"
 #include "engine/pluginmanager.h"
 #include "engine/cpueffects.h"
 #include "engine/compositing.h"
 #include "media/exportencoder.h"
+#include "media/ffmpegprocess.h"
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -21,6 +15,7 @@
 #include <QStringList>
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -39,29 +34,14 @@ struct Stats {
 };
 double msOf(const QElapsedTimer& t) { return t.nsecsElapsed() / 1.0e6; }
 
-QString ffmpegPath() {
-    const QString local = QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe");
-    return QFileInfo(local).isFile() ? local : QStringLiteral("ffmpeg");
-}
-
-// Identical to MediaExporter's opaque H.264 arguments (CRF 18 default).
-QStringList exportArgs(int w, int h, double fps, const QString& out, const QString& audioSource, double start, double duration) {
-    QStringList a;
-    a << "-y" << "-loglevel" << "error" << "-nostats" << "-f" << "rawvideo" << "-pix_fmt" << "rgba"
-      << "-s" << QString("%1x%2").arg(w).arg(h) << "-r" << QString::number(fps) << "-i" << "pipe:0";
-    if (!audioSource.isEmpty()) {
-        a << "-ss" << QString::number(start, 'f', 3) << "-t" << QString::number(duration, 'f', 3)
-          << "-i" << audioSource << "-map" << "0:v:0" << "-map" << "1:a:0?" << "-c:a" << "aac" << "-b:a" << "192k";
-    } else {
-        a << "-map" << "0:v:0";
-    }
+void startEncoder(QProcess& proc, const EncoderSpec& spec) {
+    QStringList args = ExportEncoding::buildArguments(spec);
     if (qEnvironmentVariableIsSet("Z_BENCH_NULL_ENCODER")) {
-        a << "-f" << "null" << "-"; // diagnostic: measure the pipeline without the encoder
-        return a;
+        args = args.mid(0, args.indexOf("-map"));
+        args << "-f" << "null" << "-";
     }
-    a << "-c:v" << "libx264" << "-preset" << "medium" << "-crf" << "18" << "-pix_fmt" << "yuv420p"
-      << "-threads" << "0" << "-movflags" << "+faststart" << out;
-    return a;
+    proc.setProcessEnvironment(FFmpegProcess::environment());
+    proc.start(FFmpegProcess::executable(), args);
 }
 
 bool writeAll(QProcess& proc, const std::vector<uint8_t>& frame) {
@@ -71,7 +51,11 @@ bool writeAll(QProcess& proc, const std::vector<uint8_t>& frame) {
         const qint64 accepted = proc.write(reinterpret_cast<const char*>(frame.data() + offset),
             std::min<qint64>(bytes - offset, 4 * 1024 * 1024));
         if (accepted < 0) return false;
-        if (accepted == 0) { proc.waitForBytesWritten(50); continue; }
+        if (accepted == 0) {
+            proc.waitForBytesWritten(50);
+            if (proc.state() == QProcess::NotRunning) return false;
+            continue;
+        }
         offset += accepted;
     }
     while (proc.bytesToWrite() > bytes * 3) {
@@ -99,19 +83,26 @@ AppliedEffect effectFor(const ShaderPlugin& plugin) {
     return e;
 }
 
+bool readFrame(VideoEngine& engine, double t, DecodedVideoFrame& frame) {
+    if (engine.getFrame("clip", t, frame) && frame.width > 0 && frame.height > 0 && !frame.rgbData.empty()) return true;
+    std::fprintf(stderr, "No decoded frame at %.6f s; check the benchmark range.\n", t);
+    return false;
+}
+
 int runDecode(const std::string& path, int frames, double start) {
+    if (frames <= 0 || start < 0 || !std::isfinite(start)) return 1;
     auto& engine = VideoEngine::instance();
     if (!engine.loadVideo("clip", path)) return 2;
     const double fps = engine.getFps("clip");
     DecodedVideoFrame frame;
-    engine.getFrame("clip", start, frame);
+    if (!readFrame(engine, start, frame)) return 2;
     Stats s;
     QElapsedTimer total;
     total.start();
     for (int i = 1; i <= frames; ++i) {
         QElapsedTimer t;
         t.start();
-        engine.getFrame("clip", start + i / fps, frame);
+        if (!readFrame(engine, start + i / fps, frame)) return 2;
         s.add(msOf(t));
     }
     const double sec = msOf(total) / 1000.0;
@@ -120,11 +111,18 @@ int runDecode(const std::string& path, int frames, double start) {
 }
 
 int runEncode(int frames, int w, int h, const QString& outDir) {
+    if (frames <= 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384) return 1;
     std::vector<uint8_t> frame(static_cast<size_t>(w) * h * 4);
     for (size_t i = 0; i < frame.size(); ++i) frame[i] = static_cast<uint8_t>((i * 7) ^ (i >> 11));
     QProcess proc;
     proc.setProcessChannelMode(QProcess::MergedChannels);
-    proc.start(ffmpegPath(), exportArgs(w, h, 30.0, outDir + "/encode_only.mp4", {}, 0, 0));
+    EncoderSpec spec;
+    spec.width = w;
+    spec.height = h;
+    spec.crf = 18;
+    spec.matrix = exportMatrixForSize(w, h);
+    spec.outputPath = outDir + "/encode_only.mp4";
+    startEncoder(proc, spec);
     if (!proc.waitForStarted()) return 3;
     QElapsedTimer total;
     total.start();
@@ -161,7 +159,7 @@ int runExport(QApplication& app, const std::string& path, int frames, double sta
     }
     widget.setActiveEffects(active);
     DecodedVideoFrame probe;
-    engine.getFrame("clip", start, probe);
+    if (frames <= 0 || !readFrame(engine, start, probe)) return 2;
     const int w = probe.width;
     const int h = probe.height;
 
@@ -185,12 +183,7 @@ int runExport(QApplication& app, const std::string& path, int frames, double sta
         spec.audioStart = start;
         spec.duration = frames / fps;
     }
-    QStringList args = ExportEncoding::buildArguments(spec);
-    if (qEnvironmentVariableIsSet("Z_BENCH_NULL_ENCODER")) {
-        args = args.mid(0, args.indexOf("-map"));
-        args << "-f" << "null" << "-";
-    }
-    proc.start(ExportEncoding::ffmpegExecutable(), args);
+    startEncoder(proc, spec);
     if (!proc.waitForStarted()) return 3;
     std::vector<uint8_t> yuv;
 
@@ -218,14 +211,14 @@ int runExport(QApplication& app, const std::string& path, int frames, double sta
             } else {
                 QElapsedTimer missTimer;
                 missTimer.start();
-                engine.getFrame("clip", t, frame);
+                if (!readFrame(engine, t, frame)) return 2;
                 if (qEnvironmentVariableIsSet("Z_BENCH_LOG_MISSES")) {
                     std::fprintf(stderr, "miss %d %.2f ms\n", i, msOf(missTimer));
                 }
             }
             engine.requestFrameAsync("clip", t);
         } else {
-            engine.getFrame("clip", t, frame);
+            if (!readFrame(engine, t, frame)) return 2;
         }
         decode.add(msOf(s));
         s.restart();
@@ -282,24 +275,24 @@ int runEffects(QApplication& app, const std::string& path) {
     auto& engine = VideoEngine::instance();
     if (!engine.loadVideo("clip", path)) return 2;
     DecodedVideoFrame frame;
-    engine.getFrame("clip", 120.0, frame);
+    const double sample = std::clamp(engine.getDuration("clip") * 0.5, 0.0, 120.0);
+    if (!readFrame(engine, sample, frame)) return 2;
     const int w = frame.width;
     const int h = frame.height;
     std::vector<uint8_t> rgba;
-    const auto timeRenders = [&](int reps) {
-        Stats s;
+    const auto timeRenders = [&](int reps, Stats& s) {
         for (int i = 0; i < reps; ++i) {
             QElapsedTimer t;
             t.start();
-            widget.renderExportFrame(w, h, rgba);
+            if (!widget.renderExportFrame(w, h, rgba)) return false;
             s.add(msOf(t));
         }
-        return s;
+        return true;
     };
     widget.setActiveEffects({});
     widget.updateFrame(frame);
-    timeRenders(10);
-    const Stats base = timeRenders(60);
+    Stats warmup, base;
+    if (!timeRenders(10, warmup) || !timeRenders(60, base)) return 6;
     std::printf("effect,none,0,%.4f,%.4f,%.4f\n", base.avg(), base.pct(0.5), 0.0);
     std::vector<ShaderPlugin> plugins = PluginManager::instance().getPlugins();
     std::sort(plugins.begin(), plugins.end(), [](const ShaderPlugin& a, const ShaderPlugin& b) { return a.id < b.id; });
@@ -309,10 +302,10 @@ int runEffects(QApplication& app, const std::string& path) {
         widget.updateFrame(frame);
         QElapsedTimer compile;
         compile.start();
-        widget.renderExportFrame(w, h, rgba);
+        if (!widget.renderExportFrame(w, h, rgba)) return 6;
         const double firstMs = msOf(compile);
-        timeRenders(5);
-        const Stats s = timeRenders(60);
+        Stats s;
+        if (!timeRenders(5, warmup) || !timeRenders(60, s)) return 6;
         const bool compiled = PluginManager::instance().findPlugin(plugin.id)->isCompiled;
         std::printf("effect,%s,%d,%.4f,%.4f,%.4f\n", plugin.id.c_str(), compiled ? 1 : 0, s.avg(), s.pct(0.5), firstMs);
     }
@@ -327,8 +320,14 @@ int runRenderLoop(QApplication& app, const std::string& path, int frames) {
     auto& engine = VideoEngine::instance();
     if (!engine.loadVideo("clip", path)) return 2;
     const double fps = engine.getFps("clip");
-    std::vector<DecodedVideoFrame> cache(120);
-    for (size_t i = 0; i < cache.size(); ++i) engine.getFrame("clip", 60.0 + i / fps, cache[i]);
+    if (frames <= 0 || !(fps > 0.0)) return 1;
+    const double duration = engine.getDuration("clip");
+    const double start = duration >= 60.0 + 120.0 / fps ? 60.0 : 0.0;
+    const auto count = static_cast<size_t>(std::clamp(std::floor(duration * fps), 1.0, 120.0));
+    std::vector<DecodedVideoFrame> cache(count);
+    for (size_t i = 0; i < cache.size(); ++i) {
+        if (!readFrame(engine, start + i / fps, cache[i])) return 2;
+    }
     const int w = cache[0].width;
     const int h = cache[0].height;
     std::vector<uint8_t> rgba;
@@ -339,7 +338,7 @@ int runRenderLoop(QApplication& app, const std::string& path, int frames) {
         widget.updateFrame(cache[static_cast<size_t>(i) % cache.size()]);
         upload.add(msOf(t));
         t.restart();
-        widget.renderExportFrame(w, h, rgba);
+        if (!widget.renderExportFrame(w, h, rgba)) return 6;
         render.add(msOf(t));
     }
     std::printf("renderloop,%dx%d,%d,%.3f,%.3f,%.3f\n", w, h, frames, upload.avg(), render.avg(), render.pct(0.95));
@@ -350,8 +349,14 @@ int runCpuEffects(const std::string& path) {
     auto& engine = VideoEngine::instance();
     if (!engine.loadVideo("clip", path)) return 2;
     DecodedVideoFrame a, b;
-    engine.getFrame("clip", 120.0, a);
-    engine.getFrame("clip", 120.5, b);
+    const double duration = engine.getDuration("clip");
+    const double start = duration > 120.5 ? 120.0 : 0.0;
+    const double step = std::clamp(duration * 0.5, 0.0, 0.5);
+    if (!readFrame(engine, start, a) || !readFrame(engine, start + step, b) ||
+        a.rgbData.size() != b.rgbData.size() || a.timestamp == b.timestamp) {
+        std::fprintf(stderr, "CPU effects require two distinct video frames of the same size.\n");
+        return 2;
+    }
     const auto bench = [&](const char* name, auto fn) {
         std::vector<uint8_t> work = a.rgbData;
         fn(work); // warm

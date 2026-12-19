@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <functional>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -13,6 +15,7 @@
 #endif
 
 struct DetectionBox {
+    bool operator==(const DetectionBox&) const = default;
     std::string label;
     float confidence = 0.0f;
     float x = 0.0f; // normalized 0-1 (left)
@@ -21,6 +24,7 @@ struct DetectionBox {
     float h = 0.0f; // normalized 0-1
     int trackId = -1;
     struct TrailPoint {
+        bool operator==(const TrailPoint&) const = default;
         float x = 0.0f; // normalized centre coordinate
         float y = 0.0f;
     };
@@ -28,6 +32,42 @@ struct DetectionBox {
     // Instance-segmentation contour from a -seg model; empty for plain boxes.
     std::vector<TrailPoint> outline;
     bool outlineIsSemantic = false;
+    bool recovered = false;
+    bool estimatedOutline = false;
+    bool interpolated = false;
+};
+
+class SubjectTracker {
+public:
+    static constexpr double maxGapSeconds = 0.35;
+    static constexpr int maxGapSamples = 5;
+    static constexpr double personBridgeSeconds = 0.45;
+    static constexpr int personBridgeSamples = 36;
+    static bool isPerson(const std::string& label);
+    void reset(bool keepNextId = false);
+    void update(std::vector<DetectionBox>& boxes, const DecodedVideoFrame& frame,
+                float confidence, bool assist);
+    bool hasTracks() const { return !tracks.empty(); }
+
+private:
+    struct Appearance {
+        std::array<float, 6> mean{};
+        std::array<float, 32> histogram{};
+        bool valid = false;
+        float distance(const Appearance& other) const;
+        void blend(const Appearance& other);
+    };
+    static Appearance sampleAppearance(const DetectionBox& box, const DecodedVideoFrame& frame);
+    struct Track {
+        DetectionBox last;
+        double time = 0, strongTime = 0, contourTime = 0;
+        float vx = 0, vy = 0;
+        bool moving = false;
+        int misses = 0, weakRun = 0, contourAge = 0;
+        Appearance appearance;
+    };
+    std::vector<Track> tracks;
+    int nextId = 1;
 };
 
 // CPU-defined geometry used by the detector overlay and generated mask.
@@ -40,21 +80,18 @@ enum class DetectionShape {
     EspLine       // box outline plus a tracer line from the frame bottom-centre
 };
 
-// Lightweight CPU region detector (motion / contrast blobs).
-// Pluggable foundation — replace detectFrame body later with ONNX YOLO/etc.
 class Detector {
 public:
     static Detector& instance();
 
     Detector() = default;
 
-    // Class names of the loaded model, index = class id, from the model's own
-    // metadata (see YoloModel::inspect) or numbered ("class 3") when the model
-    // carries none. Empty when no model is loaded.
+    // Indexed by class ID. Use numbered labels if metadata is missing.
     std::vector<std::string> classNames() const;
     // Where the names came from ("ONNX metadata (names)", "<model>.names"),
     // or empty when they are numbered placeholders.
     std::string classSource() const;
+    std::string modelTask() const;
     std::string modelPath() const;
 
     void setSensitivity(float sensitivity); // 0-1
@@ -65,10 +102,7 @@ public:
 
     void reset(bool keepNextId = false);
 
-    // YOLO is loaded lazily from an ONNX model. The recommended YOLOv5x6 COCO
-    // export is verified at a 640px automatic compatibility input with this
-    // OpenCV DNN backend; unsupported graphs return an actionable load error
-    // and detectFrame falls back to motion regions.
+    void setTrackingAssist(bool enabled);
     bool setYoloModel(const std::string& modelPath, std::string* error = nullptr);
     bool yoloReady() const;
     std::string status() const;
@@ -77,13 +111,7 @@ public:
     float yoloConfidence() const;
     void setYoloNmsThreshold(float threshold); // 0-1
     float yoloNmsThreshold() const;
-    // 0 restores the automatic input size. A model exported with a fixed
-    // input shape (for example images[1,3,640,640]) only runs at that size,
-    // so an explicit request for another size is not applied; the status
-    // says so. Dynamic-shape models accept 320-1536 px, rounded down to a
-    // multiple of 32. If inference fails at an explicit size, the detector
-    // retries once at the automatic size and keeps using it until another
-    // size is requested.
+    // Zero restores automatic sizing. Fixed-shape models ignore overrides.
     void setYoloInputSize(int pixels);
     int yoloInputSize() const;
     int yoloDefaultInputSize() const;
@@ -99,7 +127,9 @@ public:
 
     // Decoder textures are bottom-up. Synthetic and external images default
     // to top-down. Results are always returned in the caller's row order.
-    std::vector<DetectionBox> detectFrame(const DecodedVideoFrame& frame, bool bottomUp = false);
+    std::vector<DetectionBox> detectFrame(const DecodedVideoFrame& frame, bool bottomUp = false,
+        bool peopleDetail = false, const std::function<bool()>& cancelled = {});
+    static bool inferenceSucceeded(const std::string& status);
 
     // Build a single-channel (R) mask image from boxes: 255 inside, 0 outside.
     static std::vector<uint8_t> buildMaskFromBoxes(
@@ -122,6 +152,7 @@ private:
     std::string m_modelPath;
     std::vector<std::string> m_classNames;
     std::string m_classSource;
+    std::string m_modelTask;
     bool m_classCountKnown = false;
     std::string m_status = "Motion region fallback";
     bool m_preferOpenCL = true;
@@ -139,25 +170,14 @@ private:
     std::unordered_set<std::string> m_allowedClasses;
     bool m_includeMotionRegions = false;
 
-    struct TrackedObject {
-        int id = -1;
-        std::string label;
-        float x = 0.0f;
-        float y = 0.0f;
-        float w = 0.0f;
-        float h = 0.0f;
-        float confidence = 0.0f;
-        int missedUpdates = 0;
-        std::vector<DetectionBox::TrailPoint> trail;
-    };
-    std::vector<TrackedObject> m_tracks;
-    int m_nextTrackId = 1;
-
-    void updateTracksLocked(std::vector<DetectionBox>& detections);
-    void resetTracksLocked();
+    SubjectTracker tracker;
+    bool m_trackingAssist = true;
 
 #ifdef Z_HAS_OPENCV_DNN
-    std::vector<DetectionBox> detectYolo(const DecodedVideoFrame& frame, bool bottomUp = false);
+    std::vector<DetectionBox> detectYolo(const DecodedVideoFrame& frame, bool bottomUp = false,
+        const cv::Rect& crop = {});
+    bool refinePeople(const DecodedVideoFrame& frame, bool bottomUp, std::vector<DetectionBox>& results,
+        const std::function<bool()>& cancelled);
     cv::dnn::Net m_yoloNet;
     std::shared_ptr<class YoloDirectML> m_directML;
     bool m_directMLFailed = false;

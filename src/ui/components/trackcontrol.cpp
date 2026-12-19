@@ -1,106 +1,121 @@
 #include "trackcontrol.h"
 #include "ui/labelui.h"
-#include <QGridLayout>
-#include <QColor>
+#include "ui/thememanager.h"
+#include "ui/vector_icons.h"
+#include <QSignalBlocker>
+#include <QToolButton>
+#include <QSettings>
 #include <QMenu>
 #include <cmath>
 
 TrackControl::TrackControl(QWidget* parent) : QWidget(parent) {
-    this->setObjectName("tracksContainer");
-    this->setAttribute(Qt::WA_StyledBackground, true);
+    setObjectName("tracksContainer");
+    setAttribute(Qt::WA_StyledBackground, true);
     QVBoxLayout* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(8, 8, 8, 8);
-    layout->setSpacing(6);
+    layout->setContentsMargins(UiMetrics::gap, UiMetrics::gap, UiMetrics::gap, UiMetrics::gap);
+    layout->setSpacing(UiMetrics::gap);
 
-    QLabel* title = new QLabel("TRACKS", this);
-    title->setStyleSheet("font-weight: bold; color: #FF72AA; letter-spacing: 0.8px; font-size: 10px;");
-    layout->addWidget(title);
+    auto* header = new QHBoxLayout();
+    header->setSpacing(UiMetrics::tight);
+    expandButton = new QToolButton(this);
+    expandButton->setObjectName("trackDisclosure");
+    expandButton->setText("Tracks");
+    expandButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    expandButton->setCheckable(true);
+    expandButton->setChecked(QSettings().value("Interface/TrackList", true).toBool());
+    header->addWidget(expandButton, 1, Qt::AlignLeft);
+    newVideo = new QPushButton("+ Video", this);
+    newAudio = new QPushButton("+ Audio", this);
+    newVideo->setAccessibleName("Add video track");
+    newAudio->setAccessibleName("Add audio track");
+    header->addWidget(newVideo);
+    header->addWidget(newAudio);
+    layout->addLayout(header);
 
     trackList = new QListWidget(this);
-    trackList->setToolTip("Video tracks lower in this list (higher V number) are in front.\n"
-        "Preview shows the front-most visible clip at the playhead. Double-click to rename; right-click for its color.");
+    trackList->setAccessibleName("Sequence tracks, front to back");
+    trackList->setMinimumHeight(36);
+    trackList->setTextElideMode(Qt::ElideMiddle);
+    trackList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    trackList->setToolTip("Higher video tracks appear in front. Double-click to rename. Right-click for more actions.");
     trackList->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(trackList, &QListWidget::customContextMenuRequested, this, &TrackControl::showListMenu);
     layout->addWidget(trackList, 1);
 
-    QWidget* toolbar = new QWidget(this);
-    QGridLayout* toolbarLayout = new QGridLayout(toolbar);
-    toolbarLayout->setContentsMargins(0, 0, 0, 0);
-    toolbarLayout->setSpacing(4);
-
-    QPushButton* newVideoTrackButton = new QPushButton("+ Video", toolbar);
-    QPushButton* newAudioTrackButton = new QPushButton("+ Audio", toolbar);
-    QPushButton* upTrackButton = new QPushButton("Move Up", toolbar);
-    QPushButton* downTrackButton = new QPushButton("Move Down", toolbar);
-    QPushButton* deleteTrackButton = new QPushButton("Del Track", toolbar);
-    cutClipButton = new QPushButton("Cut Clip", toolbar);
-    deleteClipButton = new QPushButton("Del Clip", toolbar);
-    QPushButton* hideButton = new QPushButton("Hide", toolbar);
-    QPushButton* lockButton = new QPushButton("Lock", toolbar);
-    QPushButton* muteButton = new QPushButton("Mute", toolbar);
-    QPushButton* volumeButton = new QPushButton("Volume", toolbar);
-    QPushButton* renameButton = new QPushButton("Rename", toolbar);
-    QPushButton* duplicateButton = new QPushButton("Duplicate", toolbar);
-
-    newVideoTrackButton->setToolTip("Add a video track");
-    newAudioTrackButton->setToolTip("Add an audio track");
-    upTrackButton->setToolTip("Move selected track up");
-    downTrackButton->setToolTip("Move selected track down");
-    deleteTrackButton->setToolTip("Delete selected track");
-    setShortcutHints(QString(), QString());
-    muteButton->setToolTip("Mute/unmute the selected track's audio in playback and export");
-    volumeButton->setToolTip("Set the selected track's audio volume (dB)");
-    hideButton->setToolTip("Show/hide the selected video track in Preview and export");
-    lockButton->setToolTip("Lock/unlock the selected track against edits");
-    renameButton->setToolTip("Rename the selected track");
-    duplicateButton->setToolTip("Duplicate the selected track with its clips, effects and masks");
-
-    toolbarLayout->addWidget(newVideoTrackButton, 0, 0);
-    toolbarLayout->addWidget(newAudioTrackButton, 0, 1);
-    toolbarLayout->addWidget(upTrackButton, 0, 2);
-    toolbarLayout->addWidget(downTrackButton, 0, 3);
-    toolbarLayout->addWidget(deleteTrackButton, 0, 4);
-    toolbarLayout->addWidget(cutClipButton, 1, 0, 1, 2);
-    toolbarLayout->addWidget(deleteClipButton, 1, 2, 1, 2);
-    toolbarLayout->addWidget(muteButton, 1, 4);
-    toolbarLayout->addWidget(volumeButton, 3, 0, 1, 5);
-    toolbarLayout->addWidget(hideButton, 2, 0);
-    toolbarLayout->addWidget(lockButton, 2, 1);
-    toolbarLayout->addWidget(renameButton, 2, 2);
-    toolbarLayout->addWidget(duplicateButton, 2, 3, 1, 2);
-
-    layout->addWidget(toolbar);
-
-    connect(trackList, &QListWidget::currentRowChanged, this, &TrackControl::trackSelected);
-    connect(newVideoTrackButton, &QPushButton::clicked, this, &TrackControl::newVideoTrackRequested);
-    connect(newAudioTrackButton, &QPushButton::clicked, this, &TrackControl::newAudioTrackRequested);
+    tools = new QWidget(this);
+    auto* row = new QHBoxLayout(tools);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(UiMetrics::tight);
+    const auto moveButton = [this](VectorIcon::Type icon, const QString& id, const QString& label) {
+        auto* button = new QPushButton(VectorIcon::create(icon), {}, tools);
+        button->setObjectName(id);
+        button->setAccessibleName(label);
+        button->setToolTip(label + " within video or audio tracks");
+        button->setProperty("zRole", "key");
+        button->setFixedWidth(UiMetrics::control);
+        return button;
+    };
+    upTrackButton = moveButton(VectorIcon::Type::MoveUp, "moveTrackUp", "Move track up");
+    downTrackButton = moveButton(VectorIcon::Type::MoveDown, "moveTrackDown", "Move track down");
+    lockButton = new QPushButton("Lock", tools);
+    moreButton = new QPushButton("More…", tools);
+    moreButton->setObjectName("trackActions");
+    moreButton->setAccessibleName("More track actions");
+    for (auto* button : {upTrackButton, downTrackButton, lockButton, moreButton}) row->addWidget(button);
+    layout->addWidget(tools);
+    moreButton->setToolTip("Track settings, color, rename, duplicate or delete");
+    setShortcutHints({}, {});
+    connect(expandButton, &QToolButton::toggled, this, [this](bool show) {
+        QSettings().setValue("Interface/TrackList", show);
+        updateDisclosure();
+    });
+    connect(trackList, &QListWidget::currentRowChanged, this, [this] {
+        updateMoveButtons();
+        emit trackSelected(getSelectedTrack());
+    });
+    connect(newVideo, &QPushButton::clicked, this, &TrackControl::newVideoTrackRequested);
+    connect(newAudio, &QPushButton::clicked, this, &TrackControl::newAudioTrackRequested);
     connect(upTrackButton, &QPushButton::clicked, this, &TrackControl::moveUpRequested);
     connect(downTrackButton, &QPushButton::clicked, this, &TrackControl::moveDownRequested);
-    connect(deleteTrackButton, &QPushButton::clicked, this, &TrackControl::deleteTrackRequested);
-    connect(cutClipButton, &QPushButton::clicked, this, &TrackControl::cutClipRequested);
-    connect(deleteClipButton, &QPushButton::clicked, this, &TrackControl::deleteClipRequested);
-    connect(hideButton, &QPushButton::clicked, this, &TrackControl::hideToggleRequested);
     connect(lockButton, &QPushButton::clicked, this, &TrackControl::lockToggleRequested);
-    connect(muteButton, &QPushButton::clicked, this, &TrackControl::muteToggleRequested);
-    connect(volumeButton, &QPushButton::clicked, this, &TrackControl::volumeRequested);
-    connect(renameButton, &QPushButton::clicked, this, &TrackControl::renameRequested);
-    connect(duplicateButton, &QPushButton::clicked, this, &TrackControl::duplicateRequested);
+    connect(moreButton, &QPushButton::clicked, this, [this] {
+        if (!trackList->currentItem()) return;
+        trackList->scrollToItem(trackList->currentItem());
+        showListMenu(trackList->visualItemRect(trackList->currentItem()).center());
+    });
     connect(trackList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) { emit renameRequested(); });
+    updateDisclosure();
+}
+
+void TrackControl::updateDisclosure() {
+    const bool visible = expandButton->isChecked() && trackList->count() > 0;
+    const QString action = visible ? "Collapse track list" : "Show track list";
+    expandButton->setAccessibleName(action);
+    expandButton->setEnabled(trackList->count() > 0);
+    expandButton->setArrowType(visible ? Qt::DownArrow : Qt::RightArrow);
+    expandButton->setToolTip(trackList->count() ? QString("%1 (%2)").arg(action).arg(trackList->count())
+                                                : QStringLiteral("Add a video or audio track to start."));
+    trackList->setVisible(visible);
+    tools->setVisible(visible);
+    setMaximumHeight(visible ? QWIDGETSIZE_MAX : sizeHint().height());
 }
 
 void TrackControl::populateTracks(const std::vector<TimelineTrack>& tracks) {
-    bool oldState = trackList->signalsBlocked();
-    trackList->blockSignals(true);
+    // Refreshing labels after an edit must not silently switch subsequent
+    // track commands back to the first track.
+    const QVariant currentId = trackList->currentItem() ? trackList->currentItem()->data(Qt::UserRole) : QVariant();
+    const QSignalBlocker blocker(trackList);
     trackList->clear();
     trackColors.clear();
     trackTypes.clear();
-    int videoNumber = 0;
-    int audioNumber = 0;
-    for (const auto& track : tracks) {
+    videoRows = TrackLayout::videoCount(tracks);
+    for (int row = 0; row < static_cast<int>(tracks.size()); ++row) {
+        const int index = TrackLayout::flipVideoBand(row, videoRows);
+        const auto& track = tracks[index];
         trackColors.push_back(track.color);
         trackTypes.push_back(track.type);
         const bool isAudio = track.type == TimelineTrackType::Audio;
-        const int number = isAudio ? ++audioNumber : ++videoNumber;
+        const int number = isAudio ? index - videoRows + 1 : index + 1;
         const QString prefix = isAudio ? "A" : "V";
         const QString fallback = isAudio ? "Audio" : "Video";
         const QString name = track.name.empty() ? fallback : QString::fromStdString(track.name);
@@ -113,44 +128,79 @@ void TrackControl::populateTracks(const std::vector<TimelineTrack>& tracks) {
             text += QString("  · %1 dB").arg(track.volume > 0.0 ? 20.0 * std::log10(track.volume) : -60.0, 0, 'f', 1);
         }
         auto* item = new QListWidgetItem(text, trackList);
+        item->setData(Qt::UserRole, track.id);
+        item->setData(Qt::UserRole + 1, track.locked);
+        item->setData(Qt::UserRole + 2, track.hidden);
+        item->setData(Qt::UserRole + 3, track.muted);
+        item->setToolTip(text);
+        if (currentId.isValid() && currentId.toInt() == track.id) trackList->setCurrentItem(item);
         item->setIcon(LabelUi::swatch(LabelUi::color(track.color, isAudio ? Labels::kDefaultAudio : Labels::kDefaultVideo),
                                       track.hidden));
-        if (track.hidden) item->setForeground(QColor("#6E6870"));
+        if (track.hidden) {
+            auto font = item->font();
+            font.setItalic(true);
+            item->setFont(font);
+        }
     }
-    trackList->blockSignals(oldState);
+    updateMoveButtons();
+    updateDisclosure();
+}
+
+void TrackControl::updateMoveButtons() {
+    const int row = trackList->currentRow();
+    const bool locked = row >= 0 && trackList->item(row)->data(Qt::UserRole + 1).toBool();
+    moreButton->setEnabled(row >= 0);
+    lockButton->setEnabled(row >= 0);
+    lockButton->setText(locked ? "Unlock" : "Lock");
+    lockButton->setToolTip(locked ? "Allow edits on this track" : "Prevent edits on this track");
+    const auto canMove = [&](int to) {
+        return row >= 0 && to >= 0 && to < trackList->count() && trackTypes[row] == trackTypes[to] &&
+               !trackList->item(row)->data(Qt::UserRole + 1).toBool() && !trackList->item(to)->data(Qt::UserRole + 1).toBool();
+    };
+    upTrackButton->setEnabled(canMove(row - 1));
+    downTrackButton->setEnabled(canMove(row + 1));
 }
 
 void TrackControl::selectTrack(int index) {
     if (index >= 0 && index < trackList->count()) {
-        bool oldState = trackList->signalsBlocked();
-        trackList->blockSignals(true);
-        trackList->setCurrentRow(index);
-        trackList->blockSignals(oldState);
+        const QSignalBlocker blocker(trackList);
+        trackList->setCurrentRow(TrackLayout::flipVideoBand(index, videoRows));
+        updateMoveButtons();
     }
 }
 
 int TrackControl::getSelectedTrack() const {
-    return trackList->currentRow();
+    return TrackLayout::flipVideoBand(trackList->currentRow(), videoRows);
 }
 
-void TrackControl::setShortcutHints(const QString& cutClipKey, const QString& deleteClipKey) {
+void TrackControl::setShortcutHints(const QString& videoKey, const QString& audioKey) {
     const auto hint = [](const QString& text, const QString& key) {
         return key.isEmpty() ? text : QString("%1 (%2)").arg(text, key);
     };
-    if (cutClipButton) cutClipButton->setToolTip(hint("Cut the selected clip (and its linked clips) at the playhead", cutClipKey));
-    if (deleteClipButton) deleteClipButton->setToolTip(hint("Delete the selected clips", deleteClipKey));
+    newVideo->setToolTip(hint("Add video track", videoKey));
+    newAudio->setToolTip(hint("Add audio track", audioKey));
 }
 
 void TrackControl::showListMenu(const QPoint& pos) {
     QListWidgetItem* item = trackList->itemAt(pos);
     if (!item) return;
     const int row = trackList->row(item);
-    trackList->setCurrentRow(row); // selects the track (trackSelected)
+    trackList->setCurrentRow(row);
+    item = trackList->currentItem();
+    if (!item) return;
     if (row < 0 || row >= static_cast<int>(trackColors.size())) return;
     const std::string current = trackColors[static_cast<size_t>(row)];
     const bool audio = trackTypes[static_cast<size_t>(row)] == TimelineTrackType::Audio;
+    const bool locked = item->data(Qt::UserRole + 1).toBool();
     QMenu menu(this);
+    menu.setObjectName("trackMenu");
+    auto* visibility = audio ? nullptr : menu.addAction(item->data(Qt::UserRole + 2).toBool() ? "Show Video" : "Hide Video");
+    auto* mute = menu.addAction(item->data(Qt::UserRole + 3).toBool() ? "Unmute Audio" : "Mute Audio");
+    auto* volume = menu.addAction("Track Volume…");
+    volume->setEnabled(!locked);
+    menu.addSeparator();
     QAction* rename = menu.addAction("Rename…");
+    rename->setEnabled(!locked);
     QMenu* colorMenu = menu.addMenu(LabelUi::swatch(LabelUi::color(current, audio ? Labels::kDefaultAudio : Labels::kDefaultVideo)),
                                     "Track Color");
     const auto colors = LabelUi::addColorActions(colorMenu, current, audio ? "Default (Teal)" : "Default (Pink)",
@@ -158,9 +208,17 @@ void TrackControl::showListMenu(const QPoint& pos) {
     menu.addSeparator();
     QAction* duplicate = menu.addAction("Duplicate");
     QAction* remove = menu.addAction("Delete Track");
+    remove->setEnabled(!locked);
+    colorMenu->setEnabled(!locked);
     QAction* chosen = menu.exec(trackList->viewport()->mapToGlobal(pos));
     if (!chosen) return;
-    if (chosen == rename) {
+    if (chosen == visibility) {
+        emit hideToggleRequested();
+    } else if (chosen == mute) {
+        emit muteToggleRequested();
+    } else if (chosen == volume) {
+        emit volumeRequested();
+    } else if (chosen == rename) {
         emit renameRequested();
     } else if (chosen == duplicate) {
         emit duplicateRequested();

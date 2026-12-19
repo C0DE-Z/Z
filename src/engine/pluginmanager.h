@@ -9,10 +9,10 @@
 struct ShaderParameter {
     std::string name;
     std::string label;
-    double minVal;
-    double maxVal;
-    double defaultVal;
-    double currentVal;
+    double minVal = 0.0;
+    double maxVal = 1.0;
+    double defaultVal = 0.0;
+    double currentVal = 0.0;
     bool isBool = false;
     AnimationCurve curve; 
 };
@@ -46,6 +46,7 @@ public:
     }
 
     void scanPluginsDir(const std::string& path);
+    bool reload();
     const std::vector<ShaderPlugin>& getPlugins() const { return plugins; }
     std::vector<ShaderPlugin>& getPlugins() { return plugins; }
 
@@ -56,7 +57,7 @@ public:
 private:
     PluginManager() = default;
     std::vector<ShaderPlugin> plugins;
-    bool loadPluginFromDir(const std::string& dirPath, const std::string& filename);
+    std::string libraryDirectory;
 };
 
 #endif 

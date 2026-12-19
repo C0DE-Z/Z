@@ -6,24 +6,7 @@
 
 namespace CpuEffects {
 
-// Performance notes (see reports/PROJECT_Z_PERFORMANCE_OPTIMIZATION_REPORT.md).
-//
-// Every function here must produce byte-identical output to the original
-// single-threaded double-precision loops; the benchmark records output hashes
-// so any drift is caught.
-//
-// * The bitwise effects compute out = trunc(c * (1 - mix) + v * mix) with c the
-//   current byte and v = op(c, previous byte). For a given mix that is a pure
-//   function of two bytes, so a 256x256 table built with the *same* double
-//   expression reproduces it exactly and turns the hot loop into two table
-//   reads per byte. Full intensity is the bare bitwise op, and mixes whose
-//   table an 8-bit fixed-point blend matches entry for entry use that
-//   vectorisable form instead.
-// * Optical smear depends on three previous-frame channels, so it keeps its
-//   double arithmetic; only the per-pixel alpha (a function of the integer sum
-//   of the previous pixel, 0..765) is tabulated, again with the original
-//   expression.
-// * Rows are independent, so both run on the shared Qt thread pool.
+// Fast paths must match the scalar double-precision result byte for byte.
 
 namespace {
 
@@ -47,11 +30,7 @@ struct MixPlan {
     double mix = -1.0;
     // Table of the exact double result, indexed [c * 256 + v].
     MixTable table{};
-    // When an 8-bit fixed-point blend (c * (256 - w) + v * w) >> 8 reproduces
-    // every one of the 65536 table entries, the loop can use it instead: it
-    // vectorises (16-bit lanes) where the table needs a scattered load per
-    // byte. This holds for mixes such as 0.5 or 0.25; most others fall back
-    // to the table. Equality is verified, never assumed.
+    // Use fixed point only if every input pair matches the lookup table.
     bool useFixedPoint = false;
     uint16_t weight = 0;
 };
@@ -98,9 +77,7 @@ void applyBitwise(std::vector<uint8_t>& current, const std::vector<uint8_t>& pre
         // c * 0.0 + v * 1.0 == v exactly, so full intensity is the bare
         // operation: a straight byte loop the compiler vectorises.
         Parallel::forRanges(blocks, kBlockBytes, [&](size_t firstBlock, size_t lastBlock) {
-            // Local copies: stores through uint8_t* may alias anything, so
-            // captured-by-reference pointers (and the op's captured mask)
-            // would be reloaded every byte and block vectorisation.
+            // Copy constants locally: byte stores may alias captured references and block vectorization.
             uint8_t* const out = cur;
             const uint8_t* const before = prev;
             const Op localOp = op;
@@ -171,9 +148,7 @@ void blendWithPreviousFrame(std::vector<uint8_t>& current, const std::vector<uin
     const double smearFactor = 1.0 - smear * 0.35;
     const double lumaScale = lumaBias * 0.65;
 
-    // alpha depends only on the integer channel sum of the previous pixel.
-    // The sum of three small integers is exact in double, so this table is
-    // bit-identical to evaluating the expression per pixel.
+    // Index by the integer channel sum to preserve exact alpha values.
     std::array<double, 766> alphaForSum{};
     for (int sum = 0; sum <= 765; ++sum) {
         const double prevLuma = static_cast<double>(sum) * (1.0 / (3.0 * 255.0));

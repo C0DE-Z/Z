@@ -29,12 +29,11 @@ h2 { font-size: clamp(21px, 4vw, 30px); letter-spacing: .02em; }
 p { margin: 0; }
 header, nav, footer { display: flex; align-items: center; }
 header {
-  justify-content: space-between;
+  justify-content: center;
   min-height: 64px;
   padding: 0 clamp(14px, 4vw, 54px);
   border-bottom: 1px solid var(--line);
 }
-.brand { font-size: 18px; font-weight: 650; color: var(--ink); padding-right: 12px; }
 nav { gap: clamp(12px, 2.8vw, 32px); font-size: 12px; }
 header a, .actions a, footer a, .history { display: inline-flex; align-items: center; min-height: 44px; }
 main { width: min(100% - 32px, 1000px); margin-inline: auto; }

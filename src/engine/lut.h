@@ -1,10 +1,6 @@
 #ifndef LUT_H
 #define LUT_H
 
-// 3D look-up tables in the .cube format (Adobe / Resolve), as Lumetri Color's
-// Input LUT and Creative Look use them. Parsed here; GLWidget uploads them
-// as 3D textures for effects that declare `// @lut` (Apply LUT).
-
 #include <QByteArray>
 #include <QString>
 

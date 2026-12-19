@@ -1,6 +1,8 @@
 #include "ui/components/sourcemonitor.h"
+#include "ui/thememanager.h"
 
 #include "core/timecode.h"
+#include "ui/vector_icons.h"
 
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -12,8 +14,6 @@
 
 #include <cmath>
 
-// ------------------------------------------------------------ picture
-
 class SourceMonitor::FrameView : public QWidget {
 public:
     explicit FrameView(QWidget* parent) : QWidget(parent) {
@@ -24,6 +24,7 @@ public:
     void setImage(const QImage& picture, const QString& emptyText) {
         image = picture;
         placeholder = emptyText;
+        setAccessibleDescription(image.isNull() ? placeholder : QString());
         update();
     }
 
@@ -48,8 +49,6 @@ private:
     QString placeholder;
 };
 
-// ------------------------------------------------------------ scrub bar
-
 class SourceMonitor::ScrubBar : public QWidget {
 public:
     explicit ScrubBar(SourceMonitor* owner) : QWidget(owner), monitor(owner) {
@@ -72,24 +71,27 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const QRect track(kMargin, height() / 2 - 3, width() - 2 * kMargin, 6);
-        painter.fillRect(track, QColor(40, 38, 46));
+        const auto& colors = ThemeManager::instance().palette();
+        painter.fillRect(track, colors.lineStrong);
         if (monitor->duration() <= 0.0) return;
         // In to Out.
         if (monitor->markIn() >= 0.0 || monitor->markOut() >= 0.0) {
             const int x0 = xAt(monitor->rangeStart());
             const int x1 = xAt(monitor->rangeEnd());
-            painter.fillRect(QRect(x0, track.top() - 2, std::max(1, x1 - x0), track.height() + 4), QColor(255, 79, 145, 110));
-            painter.setPen(QPen(QColor("#FF4F91"), 2));
+            auto fill = colors.accent;
+            fill.setAlpha(110);
+            painter.fillRect(QRect(x0, track.top() - 2, std::max(1, x1 - x0), track.height() + 4), fill);
+            painter.setPen(QPen(colors.accent, 2));
             if (monitor->markIn() >= 0.0) painter.drawLine(x0, 2, x0, height() - 3);
             if (monitor->markOut() >= 0.0) painter.drawLine(x1, 2, x1, height() - 3);
         }
         // Playhead.
         const int x = xAt(monitor->position());
         painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor("#4FB3FF"));
+        painter.setBrush(colors.ink);
         const QPointF head[3] = {QPointF(x - 5, 1), QPointF(x + 5, 1), QPointF(x, 8)};
         painter.drawPolygon(head, 3);
-        painter.fillRect(QRect(x, 6, 1, height() - 8), QColor("#4FB3FF"));
+        painter.fillRect(QRect(x, 6, 1, height() - 8), colors.ink);
     }
     void mousePressEvent(QMouseEvent* event) override {
         if (event->button() != Qt::LeftButton) return;
@@ -105,8 +107,6 @@ private:
     SourceMonitor* monitor;
 };
 
-// ------------------------------------------------------------ monitor
-
 namespace {
 
 QToolButton* transportButton(QWidget* parent, const QString& name, const QString& text, const QString& tip) {
@@ -116,8 +116,9 @@ QToolButton* transportButton(QWidget* parent, const QString& name, const QString
     button->setToolTip(tip);
     button->setAutoRaise(true);
     button->setMinimumSize(28, 24);
-    button->setStyleSheet("QToolButton { padding: 0 4px; }");
-    button->setFocusPolicy(Qt::NoFocus);
+    button->setProperty("zRole", "icon");
+    button->setFocusPolicy(Qt::StrongFocus);
+    button->setAccessibleName(tip);
     return button;
 }
 
@@ -131,8 +132,10 @@ SourceMonitor::SourceMonitor(QWidget* parent) : QWidget(parent) {
     layout->setSpacing(4);
 
     title = new QLabel(this);
+    title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    title->setTextFormat(Qt::PlainText);
     title->setObjectName("sourceMonitorTitle");
-    title->setStyleSheet("color: #FFB8D2; font-weight: bold;");
+    title->setProperty("zRole", "heading");
     layout->addWidget(title);
 
     view = new FrameView(this);
@@ -141,31 +144,39 @@ SourceMonitor::SourceMonitor(QWidget* parent) : QWidget(parent) {
     bar = new ScrubBar(this);
     layout->addWidget(bar);
 
-    auto* times = new QHBoxLayout();
+    auto* times = new QVBoxLayout();
+    times->setSpacing(1);
     timecode = new QLabel(this);
     timecode->setObjectName("sourceMonitorTimecode");
-    timecode->setStyleSheet("color: #4FB3FF; font-family: Consolas, monospace;");
+    timecode->setProperty("zRole", "value");
     rangeLabel = new QLabel(this);
     rangeLabel->setObjectName("sourceMonitorRange");
-    rangeLabel->setStyleSheet("color: #918B92; font-family: Consolas, monospace;");
-    rangeLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    rangeLabel->setProperty("zRole", "meta");
+    timecode->setAlignment(Qt::AlignCenter);
+    rangeLabel->setAlignment(Qt::AlignCenter);
     times->addWidget(timecode);
-    times->addStretch();
     times->addWidget(rangeLabel);
     layout->addLayout(times);
 
     auto* transport = new QHBoxLayout();
     transport->setSpacing(2);
-    auto* markInButton = transportButton(this, "sourceMarkIn", "{", "Mark In");
-    auto* markOutButton = transportButton(this, "sourceMarkOut", "}", "Mark Out");
-    auto* clearButton = transportButton(this, "sourceClearMarks", "Clear", "Clear In and Out");
-    auto* backButton = transportButton(this, "sourceStepBack", "<|", "Step back one frame");
-    playButton = transportButton(this, "sourcePlay", "Play", "Play / Pause the source");
-    auto* forwardButton = transportButton(this, "sourceStepForward", "|>", "Step forward one frame");
+    auto iconButton = [this](const QString& name, VectorIcon::Type icon, const QString& tip) {
+        auto* button = transportButton(this, name, {}, tip);
+        button->setIconSize(QSize(UiMetrics::icon, UiMetrics::icon));
+        button->setIcon(VectorIcon::create(icon));
+        return button;
+    };
+    using VectorIcon::Type;
+    auto* markInButton = iconButton("sourceMarkIn", Type::MarkIn, "Mark In");
+    auto* markOutButton = iconButton("sourceMarkOut", Type::MarkOut, "Mark Out");
+    auto* clearButton = iconButton("sourceClearMarks", Type::Clear, "Clear In and Out");
+    auto* backButton = iconButton("sourceStepBack", Type::StepBackward, "Step back one frame");
+    playButton = iconButton("sourcePlay", Type::Play, "Play or pause the source");
+    auto* forwardButton = iconButton("sourceStepForward", Type::StepForward, "Step forward one frame");
     insertButton = transportButton(this, "sourceInsert", "Insert", "Insert In to Out at the timeline playhead (later clips move right)");
     overwriteButton = transportButton(this, "sourceOverwrite", "Overwrite", "Overwrite the timeline from the playhead with In to Out");
     connect(markInButton, &QToolButton::clicked, this, [this] { setMarkIn(playhead); });
-    // Out includes the frame under the playhead (as in Premiere).
+    // Out includes the frame under the playhead.
     connect(markOutButton, &QToolButton::clicked, this, [this] { setMarkOut(playhead + frameStep()); });
     connect(clearButton, &QToolButton::clicked, this, [this] { clearMarks(); });
     connect(backButton, &QToolButton::clicked, this, [this] { step(-1); });
@@ -184,19 +195,32 @@ SourceMonitor::SourceMonitor(QWidget* parent) : QWidget(parent) {
     transport->addWidget(backButton);
     transport->addWidget(playButton);
     transport->addWidget(forwardButton);
-    transport->addStretch();
-    transport->addWidget(insertButton);
-    transport->addWidget(overwriteButton);
     layout->addLayout(transport);
+    auto* edits = new QHBoxLayout();
+    for (auto* edit : {insertButton, overwriteButton}) {
+        edit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        edits->addWidget(edit);
+    }
+    layout->addLayout(edits);
 
+    reader.setMaxThreadCount(1);
     playTimer.setTimerType(Qt::PreciseTimer);
     connect(&playTimer, &QTimer::timeout, this, &SourceMonitor::onPlayTick);
     setMedia(std::string(), QString(), 0.0, 30.0, -1.0, -1.0, false);
 }
 
+SourceMonitor::~SourceMonitor() {
+    ++generation;
+    reader.clear();
+    reader.waitForDone();
+}
+
 void SourceMonitor::setMedia(const std::string& id, const QString& mediaName, double mediaDuration, double mediaFps,
-                             double markInTime, double markOutTime, bool hasAudio) {
+                             double markInTime, double markOutTime, bool hasAudio, FrameProvider provider) {
     if (isPlaying()) togglePlayback();
+    frameProvider = std::move(provider);
+    image = {};
+    view->setImage(image, "Loading source…");
     media = id;
     name = mediaName;
     length = std::isfinite(mediaDuration) ? std::max(0.0, mediaDuration) : 0.0;
@@ -205,10 +229,13 @@ void SourceMonitor::setMedia(const std::string& id, const QString& mediaName, do
     inPoint = markInTime >= 0.0 && markInTime <= length ? markInTime : -1.0;
     outPoint = markOutTime >= 0.0 && markOutTime <= length + 1e-9 && (inPoint < 0.0 || markOutTime > inPoint) ? markOutTime : -1.0;
     playhead = inPoint >= 0.0 ? inPoint : 0.0;
-    insertButton->setEnabled(hasMedia());
-    overwriteButton->setEnabled(hasMedia());
-    playButton->setEnabled(hasMedia());
-    title->setText(hasMedia() ? name : QString("Source: (no clip)"));
+    for (auto* button : findChildren<QToolButton*>(QString(), Qt::FindDirectChildrenOnly)) {
+        button->setEnabled(hasMedia());
+    }
+    bar->setEnabled(hasMedia());
+    title->setToolTip(name);
+    title->setAccessibleName(hasMedia() ? name : "No source selected");
+    updateTitle();
     refreshFrame();
     updateLabels();
 }
@@ -222,13 +249,18 @@ double SourceMonitor::rangeEnd() const {
 }
 
 void SourceMonitor::setPosition(double time) {
+    seek(time, false);
+}
+
+void SourceMonitor::seek(double time, bool clockTick) {
     if (!hasMedia()) return;
     // The last frame starts one frame before the end.
     const double last = std::max(0.0, length - frameStep());
     const double clamped = std::clamp(std::isfinite(time) ? time : 0.0, 0.0, last);
     if (std::abs(clamped - playhead) < 1e-9 && !image.isNull()) return;
     playhead = clamped;
-    refreshFrame();
+    // Clock ticks coalesce behind a slow decode. Explicit seeks supersede it.
+    if (!clockTick || !frameBusy) refreshFrame();
     updateLabels();
     emit positionChanged(playhead);
 }
@@ -266,7 +298,8 @@ void SourceMonitor::togglePlayback() {
         playTimer.stop();
         if (audioActive && audioStop) audioStop();
         audioActive = false;
-        playButton->setText("Play");
+        playButton->setIcon(VectorIcon::create(VectorIcon::Type::Play));
+        playButton->setAccessibleName("Play source");
         return;
     }
     if (!hasMedia()) return;
@@ -275,7 +308,8 @@ void SourceMonitor::togglePlayback() {
     playClock.start();
     audioActive = audio && audioStart && audioStart(playhead);
     playTimer.start(static_cast<int>(std::max(4.0, 1000.0 / rate / 2.0)));
-    playButton->setText("Pause");
+    playButton->setIcon(VectorIcon::create(VectorIcon::Type::Pause));
+    playButton->setAccessibleName("Pause source");
 }
 
 void SourceMonitor::onPlayTick() {
@@ -288,7 +322,7 @@ void SourceMonitor::onPlayTick() {
     }
     // Whole frames only: a new picture when the frame changes.
     const double frame = std::floor(next * rate + 1e-6) / rate;
-    if (std::abs(frame - playhead) > 1e-9) setPosition(frame);
+    if (std::abs(frame - playhead) > 1e-9) seek(frame, true);
 }
 
 void SourceMonitor::setTimecodeStyle(int style) {
@@ -326,8 +360,7 @@ int SourceMonitor::keyAction(const QKeyEvent* event) const {
 }
 
 bool SourceMonitor::event(QEvent* event) {
-    // While the monitor has focus its keys beat the window's shortcuts
-    // (I and O mark the source, Space plays it, "," inserts).
+    // Source shortcuts override window actions while the monitor has focus.
     if (event->type() == QEvent::ShortcutOverride && hasMedia()) {
         if (keyAction(static_cast<QKeyEvent*>(event)) >= 0) {
             event->accept();
@@ -353,6 +386,7 @@ void SourceMonitor::keyPressEvent(QKeyEvent* event) {
 
 void SourceMonitor::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
+    updateTitle();
     // A larger monitor wants a sharper picture.
     if (hasMedia() && !image.isNull() && (view->width() > image.width() * 1.25 || view->height() > image.height() * 1.25)) {
         refreshFrame();
@@ -360,18 +394,39 @@ void SourceMonitor::resizeEvent(QResizeEvent* event) {
 }
 
 void SourceMonitor::refreshFrame() {
+    const quint64 ticket = ++generation;
+    reader.clear();
+    frameBusy = false;
     if (!hasMedia()) {
         image = QImage();
-        view->setImage(image, "Double-click a clip in the Project panel to open it here.\n\nMark In (I) and Out (O), then "
-                              "Insert (,) or Overwrite (.) it into the sequence at the playhead.");
+        view->setImage(image, "Open a clip from Project, then mark In and Out to insert a range.");
         bar->update();
         return;
     }
     const QSize want = view->size().expandedTo(QSize(320, 180)) * devicePixelRatioF();
-    QImage picture = frameProvider ? frameProvider(media, playhead, want) : QImage();
-    if (!picture.isNull()) image = picture;
-    view->setImage(image, "No picture at this time.");
+    frameBusy = true;
+    reader.start([this, ticket, want, time = playhead, provider = frameProvider] {
+        const auto cancelled = [this, ticket] { return generation.load() != ticket; };
+        if (cancelled()) return;
+        const QImage result = provider ? provider(time, want, cancelled) : QImage();
+        if (cancelled()) return;
+        QMetaObject::invokeMethod(this, [this, ticket, time, result] {
+            if (generation.load() != ticket) return;
+            frameBusy = false;
+            const bool advanced = std::abs(playhead - time) > 1e-9;
+            if (!advanced || isPlaying()) {
+                image = result;
+                view->setImage(image, "No picture at this time. Try another frame or check the source file.");
+            }
+            if (advanced) refreshFrame();
+        }, Qt::QueuedConnection);
+    });
     bar->update();
+}
+
+void SourceMonitor::updateTitle() {
+    const auto fullTitle = hasMedia() ? name : QString("No source selected");
+    title->setText(title->fontMetrics().elidedText(fullTitle, Qt::ElideMiddle, qMax(0, width() - 14)));
 }
 
 void SourceMonitor::updateLabels() {

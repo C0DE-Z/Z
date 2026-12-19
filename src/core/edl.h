@@ -1,19 +1,7 @@
 #ifndef EDL_H
 #define EDL_H
 
-// CMX 3600 edit decision list export (Premiere's File > Export > EDL), the
-// interchange format most finishing, grading and audio tools read.
-//
-//  * One video track ("V") and up to four audio tracks ("A", "A2", "A3",
-//    "A4"), each clip one cut event; reel "AX" with "* FROM CLIP NAME" and
-//    "* SOURCE FILE" comments naming the media.
-//  * Source timecode is media time from 00:00:00:00; record timecode is the
-//    sequence time. Non-drop-frame timecode at the rounded frame rate.
-//  * Constant speed (and reverse) is written as an M2 motion line. Speed
-//    ramps and frame holds are written as their average speed or a still,
-//    with a note. Transitions are listed as comments (events stay cuts).
-//  * Generated clips (titles, mattes, shapes) have no media: black video is
-//    written as reel "BL", the others are left out with a note.
+// CMX 3600: export ramps at average speed and transitions as cuts with notes.
 
 #include <QString>
 #include <QStringList>
