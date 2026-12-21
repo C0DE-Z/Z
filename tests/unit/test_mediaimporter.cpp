@@ -19,15 +19,15 @@ int main() {
     Z_REQUIRE(datamoshPath != path);
     Z_REQUIRE(!MediaImporter::isDatamoshDirectSourceEligible(source));
 
-    // Neutral settings must not switch decoders.
+    // neutral settings must not switch decoders
     Z_REQUIRE(!VideoDecoder::hasEffectiveDatamoshSettings(true, 0.0, 0.0, 1, 0.0));
     Z_REQUIRE(!VideoDecoder::hasEffectiveDatamoshSettings(true, 0.0, 1.0, 1, 0.0));
     Z_REQUIRE(VideoDecoder::hasEffectiveDatamoshSettings(true, 0.0, 1.0, 2, 0.0));
     Z_REQUIRE(VideoDecoder::hasEffectiveDatamoshSettings(true, 1.0, 0.0, 1, 0.0));
     Z_REQUIRE(VideoDecoder::hasEffectiveDatamoshSettings(true, 0.0, 0.0, 1, 0.01));
 
-    // Normal imports retain their own validated source format rather than
-    // creating an opaque video-only cache or a YUVA ProRes intermediate.
+    // normal imports retain their own validated source format rather than
+    // creating an opaque video-only cache or a yuva ProRes intermediate
     Z_REQUIRE(MediaImporter::transcodeToStandardMov(source).isEmpty());
 
     QTemporaryFile incompleteMedia;

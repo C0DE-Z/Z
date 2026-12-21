@@ -26,8 +26,8 @@ namespace {
 
 struct Event {
     double recordIn = 0.0;
-    int channelOrder = 0;      // V before A, A2, ...
-    QStringList lines;         // the event line, then M2 and comment lines
+    int channelOrder = 0;      // V before A, a2, ...
+    QStringList lines;         // the event line, then m2 and comment lines
 };
 
 // "001  AX       V     C        00:00:01:00 00:00:03:00 00:00:00:00 00:00:02:00"
@@ -41,7 +41,7 @@ QString eventLine(const QString& reel, const QString& channel, double srcIn, dou
         .arg(timecode(srcIn, fps), timecode(srcOut, fps), timecode(recIn, fps), timecode(recOut, fps));
 }
 
-// "M2   AX       060.0                00:00:01:00": speed in frames per second.
+// "M2   AX       060.0                00:00:01:00": speed in frames per second
 QString motionLine(const QString& reel, double framesPerSecond, double entry, int fps) {
     QString speed = QString::number(std::abs(framesPerSecond), 'f', 1).rightJustified(5, '0');
     if (framesPerSecond < 0.0) speed = "-" + QString::number(std::abs(framesPerSecond), 'f', 1).rightJustified(4, '0');
@@ -64,7 +64,7 @@ Result exportCmx3600(const std::vector<TimelineTrack>& tracks, const Options& op
     if (options.fps > 0.0 && std::abs(options.fps - fps) > 1e-3) {
         result.notes << QString("%1 fps is written as %2 fps non-drop-frame timecode.").arg(options.fps, 0, 'f', 3).arg(fps);
     }
-    // The tracks: one video, up to four audio.
+    // the tracks: one video, up to four audio
     int video = options.videoTrack;
     if (video < 0 || video >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(video)].type != TimelineTrackType::Video) {
         video = -1;
@@ -121,8 +121,8 @@ Result exportCmx3600(const std::vector<TimelineTrack>& tracks, const Options& op
             }
             const ClipTimeMap map = clip.timeMap();
             const double entry = map.sourceAt(0.0); // the first frame shown
-            // Motion events keep the record length on the source side; the
-            // M2 line says how fast the source plays.
+            // motion events keep the record length on the source side; the
+            // m2 line says how fast the source plays
             event.lines << eventLine("AX", channel, entry, entry + clip.sourceDuration, recIn, recOut, fps);
             if (!map.identity()) {
                 double speed = map.hold() ? 0.0 : map.sourceSpan() / clip.sourceDuration;

@@ -15,7 +15,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// BT.709 luma and colour difference (full range, 0..1 in, Cb/Cr -0.5..0.5).
+// bt.709 luma and colour difference (full range, 0..1 in, cb/cr -0.5..0.5)
 struct Yuv {
     double y;
     double cb;
@@ -26,7 +26,7 @@ Yuv toYuv(double r, double g, double b) {
     return {y, (b - y) / 1.8556, (r - y) / 1.5748};
 }
 
-// The frame's pixels over black, as 0..1 RGB.
+// the frame's pixels over black, as 0..1 rgb
 template <typename Visit>
 void forEachPixel(const QImage& image, Visit visit) {
     const QImage rgba = image.format() == QImage::Format_RGBA8888 ? image : image.convertToFormat(QImage::Format_RGBA8888);
@@ -45,7 +45,7 @@ QColor traceColor(double intensity, const QColor& tint) {
                   static_cast<int>(tint.blue() * intensity));
 }
 
-// A waveform trace: columns of the frame across, levels up (0 at the bottom).
+// a waveform trace: columns of the frame across, levels up (0 at the bottom)
 QImage waveformTrace(const QImage& frame, int channel, const QColor& tint, int levels = 256) {
     const int columns = std::max(1, frame.width());
     std::vector<int> counts(static_cast<size_t>(columns) * levels, 0);
@@ -56,7 +56,7 @@ QImage waveformTrace(const QImage& frame, int channel, const QColor& tint, int l
     });
     QImage trace(columns, levels, QImage::Format_RGB32);
     trace.fill(Qt::black);
-    // A bin holding a quarter of a column's samples is at full brightness.
+    // a bin holding a quarter of a column's samples is at full brightness
     const double scale = 4.0 / std::max(1, frame.height());
     for (int level = 0; level < levels; ++level) {
         QRgb* row = reinterpret_cast<QRgb*>(trace.scanLine(levels - 1 - level));
@@ -219,18 +219,18 @@ QImage ScopesPanel::render(QSize size) const {
     } else if (current == Vectorscope) {
         const double radius = std::min(area.width(), area.height()) / 2.0 - 4.0;
         const QPointF center = area.center();
-        // ±0.5 Cb/Cr at the edge; +Cb to the right, +Cr up.
+        // ±0.5 cb/cr at the edge; +cb to the right, +cr up
         const auto toScreen = [&](double cb, double cr) { return center + QPointF(cb, -cr) * (radius / 0.5); };
         painter.setPen(QPen(QColor(90, 86, 96, 200), 1.0));
         painter.setBrush(Qt::NoBrush);
         painter.drawEllipse(center, radius, radius);
         painter.drawLine(center - QPointF(radius, 0), center + QPointF(radius, 0));
         painter.drawLine(center - QPointF(0, radius), center + QPointF(0, radius));
-        // Skin-tone line (about 123 degrees).
+        // skin-tone line (about 123 degrees)
         painter.setPen(QPen(QColor(230, 170, 120, 150), 1.0, Qt::DashLine));
         const double skin = 123.0 * kPi / 180.0;
         painter.drawLine(center, center + QPointF(std::cos(skin), -std::sin(skin)) * radius);
-        // 75% colour targets.
+        // 75% colour targets
         struct Target {
             const char* name;
             double r, g, b;
@@ -245,10 +245,10 @@ QImage ScopesPanel::render(QSize size) const {
             painter.drawRect(QRectF(at.x() - 4, at.y() - 4, 8, 8));
             painter.drawText(at + QPointF(6, -5), t.name);
         }
-        // The trace over the graticule.
+        // the trace over the graticule
         if (!frame.isNull()) {
-            // At screen resolution, each sample spread over 3x3 bins so a
-            // flat colour (one point) still reads.
+            // at screen resolution, each sample spread over 3x3 bins so a
+            // flat colour (one point) still reads
             const int bins = std::max(64, static_cast<int>(radius * 2.0));
             std::vector<int> counts(static_cast<size_t>(bins) * bins, 0);
             forEachPixel(frame, [&](int, double r, double g, double b) {
@@ -275,8 +275,8 @@ QImage ScopesPanel::render(QSize size) const {
             painter.drawImage(QRectF(center.x() - radius, center.y() - radius, radius * 2.0, radius * 2.0), trace);
         }
     } else {
-        // Histogram: R, G, B (and luma) counts across, normalised to the
-        // tallest bin away from the extremes.
+        // histogram: R, G, B (and luma) counts across, normalised to the
+        // tallest bin away from the extremes
         int maxCount = 1;
         for (int i = 1; i < 255; ++i) {
             maxCount = std::max({maxCount, measured.red[static_cast<size_t>(i)], measured.green[static_cast<size_t>(i)],

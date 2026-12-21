@@ -1,7 +1,7 @@
 #ifndef AUDIOEFFECTS_H
 #define AUDIOEFFECTS_H
 
-// Project files depend on these effect IDs and parameter keys.
+// project files depend on these effect IDs and parameter keys
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -100,7 +100,7 @@ inline const Descriptor* find(const std::string& id) {
     return nullptr;
 }
 
-// A new effect with its default parameters.
+// a new effect with its default parameters
 inline AudioEffect make(const std::string& id) {
     AudioEffect effect;
     effect.type = id;
@@ -110,7 +110,7 @@ inline AudioEffect make(const std::string& id) {
     return effect;
 }
 
-// A parameter's value, clamped to its range (the default when missing).
+// a parameter's value, clamped to its range (the default when missing)
 inline double value(const AudioEffect& effect, const char* key) {
     const Descriptor* descriptor = find(effect.type);
     if (!descriptor) return 0.0;
@@ -137,7 +137,7 @@ inline QJsonArray toJson(const std::vector<AudioEffect>& effects) {
     return array;
 }
 
-// Unknown effect types are kept (a newer Z may know them) but not processed.
+// unknown effect types are kept (a newer Z may know them) but not processed
 inline std::vector<AudioEffect> fromJson(const QJsonArray& array) {
     std::vector<AudioEffect> effects;
     for (const auto& item : array) {

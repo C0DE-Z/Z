@@ -1,26 +1,44 @@
-name: Multi-Platform Build CI (Windows, Linux, macOS)
+name: Build and Test (Windows, Linux, macOS)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, dev ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main, master, dev ]
   workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: Build on ${{ matrix.os }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - name: Windows (MSYS2 UCRT64, GCC)
+            os: windows-latest
             platform: windows
-          - os: ubuntu-latest
+          - name: Linux (GCC)
+            os: ubuntu-latest
             platform: linux
-          - os: macos-latest
+            cxx: g++
+          - name: Linux (Clang)
+            os: ubuntu-latest
+            platform: linux
+            cxx: clang++
+          - name: macOS (Apple Clang)
+            os: macos-latest
             platform: macos
+            cxx: clang++
+
+    env:
+      # the unit tests build widgets but never need a real display or speakers
+      QT_QPA_PLATFORM: offscreen
+      Z_AUDIO_MUTED: 1
 
     steps:
       - name: Checkout Repository
@@ -31,21 +49,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential \
-            cmake \
-            ninja-build \
-            qt6-base-dev \
-            qt6-declarative-dev \
-            libgl1-mesa-dev \
-            libavformat-dev \
-            libavcodec-dev \
-            libavutil-dev \
-            libswscale-dev \
-            libswresample-dev \
-            portaudio19-dev \
-            libsqlite3-dev \
-            libopencv-dev \
-            pkg-config
+            build-essential clang cmake ninja-build pkg-config \
+            qt6-base-dev qt6-declarative-dev libgl1-mesa-dev \
+            libavformat-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libswresample-dev ffmpeg \
+            portaudio19-dev libsqlite3-dev libopencv-dev
 
       - name: Install macOS Dependencies (Homebrew)
         if: matrix.platform == 'macos'
@@ -69,27 +77,80 @@ jobs:
             mingw-w64-ucrt-x86_64-portaudio
             mingw-w64-ucrt-x86_64-sqlite3
 
-      - name: Configure CMake (Linux / macOS)
+      - name: Configure and Build (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake --build build
 
-      - name: Build Executable (Linux / macOS)
-        if: matrix.platform != 'windows'
-        run: |
-          cmake --build build --config Release
-
-      - name: Build Executable (Windows MSYS2)
+      - name: Configure and Build (Windows MSYS2)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release
+          cmake --build build
+
+      # the gpu label covers the suites that need a real OpenGL 3.3 context
+      - name: Run Unit Tests (Linux / macOS)
+        if: matrix.platform != 'windows'
+        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu
+
+      - name: Run Unit Tests (Windows MSYS2)
+        if: matrix.platform == 'windows'
+        shell: msys2 {0}
+        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu
+
+      - name: Check the Install Layout (Linux / macOS)
+        if: matrix.platform != 'windows'
+        run: |
+          cmake --install build --prefix staged
+          if [[ "${{ matrix.platform }}" == "macos" ]]; then
+            app=staged/z.app/Contents
+            test -x "$app/MacOS/z" && test -d "$app/Resources/plugins"
+            "$app/MacOS/z" --package-smoke-test
+          else
+            test -x staged/bin/z && test -d staged/share/z/plugins
+            staged/bin/z --package-smoke-test
+          fi
 
       - name: Upload Build Output Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: z-editor-${{ matrix.platform }}
+          name: z-editor-${{ matrix.platform }}-${{ strategy.job-index }}
           path: |
-            build/bin/*
-            build/*.app
+            build/bin/z
+            build/bin/z.exe
+            build/bin/z.app
+          if-no-files-found: error
+  # address and undefined behaviour sanitizers over the unit tests. this job
+  # reports without failing the run until its findings have been triaged
+  sanitizers:
+    name: Sanitizers (Linux, Clang)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      QT_QPA_PLATFORM: offscreen
+      Z_AUDIO_MUTED: 1
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: print_stacktrace=1
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang cmake ninja-build pkg-config \
+            qt6-base-dev qt6-declarative-dev libgl1-mesa-dev \
+            libavformat-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libswresample-dev ffmpeg \
+            portaudio19-dev libsqlite3-dev libopencv-dev
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ -DZ_SANITIZE=address,undefined
+          cmake --build build --target z_tests
+
+      - name: Run Unit Tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu

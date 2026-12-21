@@ -51,8 +51,8 @@ void testDefaultPluginsPreserveEdits() {
     auto& pm = PluginManager::instance();
     pm.createDefaultPlugins(tempDir.path().toStdString());
 
-    // Transitions are no longer generated (they ship in plugins/Transitions);
-    // use any generated default shader.
+    // transitions are no longer generated (they ship in plugins/transitions);
+    // use any generated default shader
     QString generated;
     QDirIterator it(tempDir.path(), {"*.frag"}, QDir::Files, QDirIterator::Subdirectories);
     if (it.hasNext()) generated = it.next();
@@ -101,8 +101,8 @@ void testProjectSerialization() {
     mask.posXCurve.insertKeyframe(1.0, 0.4);
     mask.points.push_back({0.2f, 0.3f, -0.02f, 0.0f, 0.03f, 0.01f});
     c1.masks.push_back(mask);
-    // The effect runs outside the person; it also references the clip's
-    // tracked-subject mask.
+    // the effect runs outside the person; it also references the clip's
+    // tracked-subject mask
     c1.effects.front().maskRefs = {{"mask_person", true}, {"@tracked", false}};
     t1.clips.push_back(c1);
 
@@ -207,7 +207,7 @@ void testAudioTrackAndLegacyCompatibility() {
     Z_REQUIRE(loadedLegacyClip.useClipEffects);
     Z_REQUIRE(loadedLegacyClip.effects[0].instanceId == "clip_old_effect_0");
     Z_REQUIRE(loadedLegacyClip.effects[1].instanceId == "clip_old_effect_1");
-    // A legacy plugin-id target becomes a reference on every matching instance.
+    // a legacy plugin-id target becomes a reference on every matching instance
     for (const auto& effect : loadedLegacyClip.effects) {
         Z_REQUIRE(effect.maskRefs.size() == 1 && effect.maskRefs[0].maskId == "legacy_mask" && !effect.maskRefs[0].outside);
     }
@@ -216,7 +216,7 @@ void testAudioTrackAndLegacyCompatibility() {
 }
 
 void testCutPrecisionMath() {
-    // Test 30 FPS cutting: playhead pausing anywhere inside frame 60 [2.000s, 2.0333s)
+    // test 30 fps cutting: playhead pausing anywhere inside frame 60 [2.000s, 2.0333s)
     const double fps = 30.0;
     const double clipTimelineStart = 0.0;
     const double clipSourceStart = 0.0;
@@ -236,7 +236,7 @@ void testCutPrecisionMath() {
         return std::make_tuple(cutFrame, cutTime, leftDuration, rightSourceStart, rightDuration);
     };
 
-    // Paused at beginning of frame 60 (2.000s)
+    // paused at beginning of frame 60 (2.000s)
     {
         auto [frame, cutTime, leftDur, rightSrc, rightDur] = simulateCut(2.000, clipTimelineStart, clipSourceStart, clipSourceDuration, fps);
         Z_REQUIRE(frame == 60);
@@ -246,7 +246,7 @@ void testCutPrecisionMath() {
         Z_REQUIRE(std::abs(rightDur - 8.000) < 1e-5);
     }
 
-    // Paused in the middle of frame 60 (2.015s) - must still cut exactly at frame 60 (2.000s) without advancing to frame 61!
+    // paused in the middle of frame 60 (2.015s) - must still cut exactly at frame 60 (2.000s) without advancing to frame 61!
     {
         auto [frame, cutTime, leftDur, rightSrc, rightDur] = simulateCut(2.015, clipTimelineStart, clipSourceStart, clipSourceDuration, fps);
         Z_REQUIRE(frame == 60);
@@ -256,7 +256,7 @@ void testCutPrecisionMath() {
         Z_REQUIRE(std::abs(rightDur - 8.000) < 1e-5);
     }
 
-    // Paused near the end of frame 60 (2.030s) - must still cut exactly at frame 60 (2.000s)
+    // paused near the end of frame 60 (2.030s) - must still cut exactly at frame 60 (2.000s)
     {
         auto [frame, cutTime, leftDur, rightSrc, rightDur] = simulateCut(2.030, clipTimelineStart, clipSourceStart, clipSourceDuration, fps);
         Z_REQUIRE(frame == 60);
@@ -265,7 +265,7 @@ void testCutPrecisionMath() {
         Z_REQUIRE(std::abs(rightSrc - 2.000) < 1e-5);
     }
 
-    // Stepped forward to frame 61 (2.0334s) - now cuts at frame 61
+    // stepped forward to frame 61 (2.0334s) - now cuts at frame 61
     {
         auto [frame, cutTime, leftDur, rightSrc, rightDur] = simulateCut(2.0334, clipTimelineStart, clipSourceStart, clipSourceDuration, fps);
         Z_REQUIRE(frame == 61);
@@ -273,13 +273,13 @@ void testCutPrecisionMath() {
         Z_REQUIRE(std::abs(rightSrc - (61.0 / 30.0)) < 1e-5);
     }
 
-    // Second cut on an already cut clip with sourceStart > 0
+    // second cut on an already cut clip with sourceStart > 0
     {
         const double cut1RightSrc = 2.000;
         const double cut1TimelineStart = 2.000;
         const double cut1SourceDuration = 8.000;
 
-        // Cut at 5.000s on timeline (frame 90 relative to source start 2.000s = 3.0s rel)
+        // cut at 5.000s on timeline (frame 90 relative to source start 2.000s = 3.0s rel)
         auto [frame, cutTime, leftDur, rightSrc, rightDur] = simulateCut(5.000, cut1TimelineStart, cut1RightSrc, cut1SourceDuration, fps);
         Z_REQUIRE(frame == 90);
         Z_REQUIRE(std::abs(cutTime - 5.000) < 1e-5);
@@ -352,7 +352,7 @@ void testLinkedClipSplitAndPersistence() {
     v.sourceStart = 1.0; v.sourceDuration = 10.0; v.timelineStart = 5.0;
     ProjectClip a = v;
     a.id = "m_audio";
-    // Audio component trimmed differently: same timeline span, different source offset.
+    // audio component trimmed differently: same timeline span, different source offset
     a.sourceStart = 3.0;
     ProjectClip other;
     other.id = "other"; other.sourceDuration = 10.0; other.timelineStart = 5.0;
@@ -371,7 +371,7 @@ void testLinkedClipSplitAndPersistence() {
     Z_REQUIRE(vc[0].id == "m" && vc[1].id != "m");
     Z_REQUIRE(vc[0].sourceDuration == 3.0 && vc[0].sourceStart == 1.0);
     Z_REQUIRE(vc[1].timelineStart == 8.0 && vc[1].sourceStart == 4.0 && vc[1].sourceDuration == 7.0);
-    // Audio (sorted by start, id): m_audio, m_audio_cut, other share/shift correctly.
+    // audio (sorted by start, id): m_audio, m_audio_cut, other share/shift correctly
     const ProjectClip* aLeft = nullptr; const ProjectClip* aRight = nullptr; const ProjectClip* unlinked = nullptr;
     for (const auto& c : ac) {
         if (c.id == "m_audio") aLeft = &c;
@@ -383,12 +383,12 @@ void testLinkedClipSplitAndPersistence() {
     Z_REQUIRE(aRight->timelineStart == 8.0 && aRight->sourceStart == 6.0 && aRight->sourceDuration == 7.0);
     Z_REQUIRE(unlinked->sourceDuration == 10.0);
 
-    // Left pair keeps the original link; right pair gets a distinct shared link.
+    // left pair keeps the original link; right pair gets a distinct shared link
     Z_REQUIRE(vc[0].linkId == "m_link" && aLeft->linkId == "m_link");
     Z_REQUIRE(!vc[1].linkId.empty() && vc[1].linkId != "m_link" && vc[1].linkId == aRight->linkId);
     Z_REQUIRE(vc[1].id != aRight->id);
 
-    // Persistence round trip, and legacy projects default to no link.
+    // persistence round trip, and legacy projects default to no link
     proj.getTracks() = tracks;
     const QJsonObject json = proj.toJson();
     proj.clear();
@@ -450,7 +450,7 @@ void testMaskAndTrackPersistence() {
     Z_REQUIRE(loaded.featherCurve.getKeyframes().size() == 1);
     Z_REQUIRE(loaded.excludeRegion);
 
-    // Old projects have no flags or path keys; corrupt enums fall back safely.
+    // old projects have no flags or path keys; corrupt enums fall back safely
     QJsonObject legacyMask;
     legacyMask["id"] = "legacy";
     legacyMask["shapeType"] = 42;
@@ -487,13 +487,13 @@ void testEffectMaskReferences() {
     cut.maskSourceClip = true;
     const std::vector<ClipMask> masks = {a, b, cut};
 
-    // Without effects, a new effect starts with every effect mask (never a
-    // clip cut-out), each with its default.
+    // without effects, a new effect starts with every effect mask (never a
+    // clip cut-out), each with its default
     std::vector<AppliedEffect> effects;
     auto refs = inheritedRefs(effects, masks);
     Z_REQUIRE(refs.size() == 2 && refs[0] == (EffectMaskRef{"a", false}) && refs[1] == (EffectMaskRef{"b", true}));
 
-    // New masks limit every effect; usage and "All effects" follow.
+    // new masks limit every effect; usage and "All effects" follow
     effects.resize(2);
     effects[0].instanceId = "fx1";
     effects[1].instanceId = "fx2";
@@ -503,21 +503,21 @@ void testEffectMaskReferences() {
     Z_REQUIRE(usage(effects, "cut") == Usage::None);
     setRef(effects[1], "a", true, true);
     Z_REQUIRE(usage(effects, "a") == Usage::Mixed);
-    // Inherit only what every effect uses; mixed polarity falls back to the default.
+    // inherit only what every effect uses; mixed polarity falls back to the default
     refs = inheritedRefs(effects, masks);
     Z_REQUIRE(refs.size() == 1 && refs[0] == (EffectMaskRef{"a", false}));
     setPolarity(effects, "a", true);
     Z_REQUIRE(usage(effects, "a") == Usage::Outside);
     Z_REQUIRE(inheritedRefs(effects, masks) == (std::vector<EffectMaskRef>{{"a", true}}));
 
-    // Only enabled effect masks that exist are active, in mask order.
+    // only enabled effect masks that exist are active, in mask order
     setRef(effects[0], "b", true, false);
     setRef(effects[0], "missing", true, false);
     std::vector<ClipMask> offB = masks;
     offB[1].enabled = false;
     Z_REQUIRE(activeRefs(effects[0], masks).size() == 2 && activeRefs(effects[0], offB).size() == 1);
 
-    // Duplicate, rename and remove keep the references consistent.
+    // duplicate, rename and remove keep the references consistent
     copyMask(effects, "a", "a2");
     Z_REQUIRE(findRef(effects[0], "a2") && findRef(effects[0], "a2")->outside);
     renameMasks(effects, {{"a", "a_dup"}});
@@ -525,8 +525,8 @@ void testEffectMaskReferences() {
     removeMask(effects, "a_dup");
     Z_REQUIRE(usage(effects, "a_dup") == Usage::None);
 
-    // The tracked-subject reference: inherited when every shader effect has
-    // it, or, without effects, when the clip's subject mask is on.
+    // the tracked-subject reference: inherited when every shader effect has
+    // it, or, without effects, when the clip's subject mask is on
     std::vector<const AppliedEffect*> none;
     bool outside = true;
     Z_REQUIRE(inherits(none, kTrackedSubjects, true, false, &outside) && !outside);
@@ -537,7 +537,7 @@ void testEffectMaskReferences() {
     Z_REQUIRE(inherits({&tracked}, kTrackedSubjects, false, false, &outside) && outside);
     Z_REQUIRE(!inherits({&tracked, &plain}, kTrackedSubjects, true, false, &outside));
 
-    // Legacy targets: empty = every effect; ids match instances or plugins.
+    // legacy targets: empty = every effect; ids match instances or plugins
     std::vector<AppliedEffect> legacy(3);
     legacy[0].instanceId = "i0";
     legacy[0].pluginId = "blur";
@@ -556,8 +556,8 @@ void testEffectMaskReferences() {
 }
 
 void testLegacyTrackedSubjectMaskMigrates() {
-    // Before references, a clip's tracked-subject mask limited every effect
-    // whenever it was on. Old files keep that; new files keep what is saved.
+    // before references, a clip's tracked-subject mask limited every effect
+    // whenever it was on. old files keep that; new files keep what is saved
     auto& proj = Project::instance();
     QJsonObject effect;
     effect["pluginId"] = "gaussian_blur";
@@ -586,7 +586,7 @@ void testLegacyTrackedSubjectMaskMigrates() {
 }
 
 void testNamesColorsAndMarkers() {
-    // Label colours: normalised hex, names, cycling mask colours.
+    // label colours: normalised hex, names, cycling mask colours
     Z_REQUIRE(Labels::normalized("#a690e0") == "#A690E0");
     Z_REQUIRE(Labels::normalized("a690e0") == "#A690E0");
     Z_REQUIRE(Labels::normalized("#12345").empty() && Labels::normalized("#GG0000").empty() && Labels::normalized("").empty());
@@ -646,14 +646,14 @@ void testNamesColorsAndMarkers() {
     Z_REQUIRE(markers[0].id == "mk1" && markers[0].time == 1.25 && markers[0].name == "Intro" &&
            markers[0].comment == "Start the cold open here" && markers[0].color.empty());
     Z_REQUIRE(markers[1].id == "mk2" && markers[1].color == "#EDA63B" && markers[1].comment.empty());
-    // A range marker keeps its duration; a point marker writes none.
+    // a range marker keeps its duration; a point marker writes none
     Z_REQUIRE(markers[1].duration == 2.0 && markers[0].duration == 0.0);
     for (const QJsonValue& value : json.value("markers").toArray()) {
         const QJsonObject markerObj = value.toObject();
         Z_REQUIRE(markerObj.contains("duration") == (markerObj.value("id").toString() == "mk2"));
     }
 
-    // Unset values stay out of the file; bad colours load as the default.
+    // unset values stay out of the file; bad colours load as the default
     QJsonObject root = json;
     QJsonArray tracks = root.value("tracks").toArray();
     QJsonObject trackObj = tracks[0].toObject();
@@ -702,7 +702,7 @@ void testCutRetimesMaskAnimation() {
     const double localOnRight = timelineSample - right.timelineStart;
     Z_REQUIRE(std::abs(rightMask.posXCurve.evaluate(localOnRight) - expectedPos) < 1e-9);
     Z_REQUIRE(std::abs(rightMask.evalPoints(localOnRight)[0].x - expectedPathX) < 1e-5);
-    // The left half keeps its original timing.
+    // the left half keeps its original timing
     Z_REQUIRE(std::abs(tracks[0].clips[0].masks[0].posXCurve.evaluate(1.0) - (0.2 + 0.06)) < 1e-9);
     std::cout << "[PASS] testCutRetimesMaskAnimation\n";
 }
@@ -735,7 +735,7 @@ void testLayerEffectsAndMasksPersist() {
     Z_REQUIRE(loaded.layerMasks[0].posXCurve.getKeyframes().front().time == 12.0);
     Z_REQUIRE(loaded.effects.empty()); // legacy template list stays separate
 
-    // Projects without layer data load with empty layers.
+    // projects without layer data load with empty layers
     QJsonObject legacyTrack;
     legacyTrack["id"] = 1;
     QJsonObject root;
@@ -772,31 +772,31 @@ void testClipTransformModel() {
     const ClipTransform::Sample s = t.sample(1.0);
     Z_REQUIRE(std::abs(s.opacity - 0.5) < 1e-6 && std::abs(s.scaleX - 0.5) < 1e-9 && std::abs(s.scaleY - 0.5) < 1e-9);
     Z_REQUIRE(s.blend == BlendMode::Screen && std::abs(s.rotation - 30.0) < 1e-9 && !s.isIdentity());
-    // Non-uniform scale uses Scale Width for x.
+    // non-uniform scale uses scale width for x
     t.uniformScale = false;
     t.values[ClipTransform::ScaleWidth] = 200.0;
     Z_REQUIRE(std::abs(t.sample(0.0).scaleX - 2.0) < 1e-9 && std::abs(t.sample(0.0).scaleY - 0.5) < 1e-9);
-    // Values are clamped to the property range.
+    // values are clamped to the property range
     ClipTransform wild;
     wild.values[ClipTransform::Opacity] = 400.0;
     Z_REQUIRE(wild.at(ClipTransform::Opacity, 0.0) == 100.0);
 
-    // JSON keeps only what differs from the defaults.
+    // json keeps only what differs from the defaults
     const QJsonObject json = t.toJson();
     Z_REQUIRE(json.contains("scale") && json.contains("rotation") && json.contains("opacityKeys") && !json.contains("positionX"));
     Z_REQUIRE(json.value("blend").toString() == "screen" && json.value("uniformScale").toBool(true) == false);
     const ClipTransform back = ClipTransform::fromJson(json);
     Z_REQUIRE(back.values[ClipTransform::Scale] == 50.0 && back.blend == BlendMode::Screen && !back.uniformScale);
     Z_REQUIRE(back.curves[ClipTransform::Opacity].getKeyframes().size() == 2 && std::abs(back.at(ClipTransform::Opacity, 1.0) - 50.0) < 1e-6);
-    // Unknown blend names load as Normal; non-finite values as defaults.
+    // unknown blend names load as normal; non-finite values as defaults
     QJsonObject odd;
     odd["blend"] = "nonsense";
     odd["scale"] = QJsonValue(std::nan(""));
     const ClipTransform oddBack = ClipTransform::fromJson(odd);
     Z_REQUIRE(oddBack.blend == BlendMode::Normal);
 
-    // A split: the right half's content time starts at the cut, so its keys
-    // move back (the picture keeps its animation).
+    // a split: the right half's content time starts at the cut, so its keys
+    // move back (the picture keeps its animation)
     ProjectClip clip;
     clip.id = "c";
     clip.mediaId = "m";
@@ -816,7 +816,7 @@ void testClipTransformModel() {
     Z_REQUIRE(std::abs(right.transform.at(ClipTransform::Opacity, 0.0) - 50.0) < 1e-6);
     Z_REQUIRE(std::abs(right.transform.at(ClipTransform::Opacity, 1.0) - 0.0) < 1e-6);
 
-    // Projects keep the transform and the sequence settings.
+    // projects keep the transform and the sequence settings
     Project& proj = Project::instance();
     proj.clear();
     proj.getTracks() = tracks;

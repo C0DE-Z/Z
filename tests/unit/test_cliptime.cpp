@@ -38,7 +38,7 @@ TimelineTrack makeTrack(int id, TimelineTrackType type) {
     return t;
 }
 
-// Source time and gain heard at timeline time t from whichever clip covers it.
+// source time and gain heard at timeline time t from whichever clip covers it
 struct Heard {
     bool covered = false;
     double source = 0.0;
@@ -71,7 +71,7 @@ void testMapping() {
     quarter.speed = 0.25;
     check(near(ClipTime::durationForSpan(0.0, 2.0, quarter), 8.0), "0.25x: 2 s of footage lasts 8 s");
 
-    // Linear ramp 1x -> 2x across source 10..20 s: U(20) = ln(2) / 0.1.
+    // linear ramp 1x -> 2x across source 10..20 s: U(20) = ln(2) / 0.1
     ClipSpeed ramp;
     ramp.points = {{10.0, 1.0}, {20.0, 2.0}};
     const double rampDuration = ClipTime::durationForSpan(10.0, 10.0, ramp);
@@ -93,7 +93,7 @@ void testMapping() {
     check(near(rampMap.speedAt(0.0), 1.0, 1e-9) && near(rampMap.speedAt(rampDuration), 2.0, 1e-9),
           "ramp: speed at the ends equals the points");
 
-    // Slow into a moment, hold slow motion, ramp back up: continuous mapping.
+    // slow into a moment, hold slow motion, ramp back up: continuous mapping
     ClipSpeed curve;
     curve.points = {{0.0, 1.0}, {2.0, 0.25}, {3.0, 0.25}, {4.0, 1.0}, {6.0, 3.0}};
     const double curveDuration = ClipTime::durationForSpan(0.0, 8.0, curve);
@@ -107,11 +107,11 @@ void testMapping() {
     }
     check(continuous, "multi-point curve: no discontinuities, speed within its points");
     check(near(curveMap.sourceAt(curveDuration), 8.0, 1e-9), "multi-point curve covers the whole range");
-    // The hold: one timeline second covers a quarter second of footage.
+    // the hold: one timeline second covers a quarter second of footage
     const double holdStart = curveMap.localAt(2.0);
     check(near(curveMap.sourceAt(holdStart + 1.0) - 2.0, 0.25, 1e-9), "hold section plays at 0.25x");
 
-    // Reverse: same footage backwards.
+    // reverse: same footage backwards
     ClipSpeed back;
     back.reverse = true;
     const ClipTimeMap reversed(5.0, 4.0, back);
@@ -143,7 +143,7 @@ void testEnvelope() {
     k.gainKeys[0].smooth = true;
     check(near(k.envelope().levelDb(2.0), -6.0, 1e-12) && k.envelope().levelDb(1.5) > -3.0 + 1e-6,
           "smooth keys ease (slower start than a straight line)");
-    // Keys are pinned to footage: at 2x the same dB value arrives twice as early.
+    // keys are pinned to footage: at 2x the same dB value arrives twice as early
     k.speed.speed = 2.0;
     k.sourceDuration = 2.0;
     check(near(k.envelope().levelDb(1.0), -6.0), "keys follow the footage under a speed change");
@@ -174,7 +174,7 @@ void testSplitPreservesSound() {
         check(same, reverse ? "reversed split: same footage and gain everywhere"
                             : "ramped split inside a fade: same footage and gain everywhere");
     }
-    // A cut inside the fade out keeps the left half's remnant.
+    // a cut inside the fade out keeps the left half's remnant
     ProjectClip f = makeClip("f", 0.0, 0.0, 4.0);
     f.fadeOut = 2.0;
     std::vector<TimelineTrack> tracks{makeTrack(1, TimelineTrackType::Audio)};
@@ -324,7 +324,7 @@ void testTrim() {
           "2x left trim: 0.5 s on the timeline removes 1 s of footage");
     check(near(trimmed.masks[0].posXCurve.getKeyframes().back().time, 3.0, 1e-9), "mask key stays on its footage");
     check(near(trimmed.sourceAtTimeline(2.0), c.sourceAtTimeline(2.0), 1e-12), "trim keeps the timeline->source mapping");
-    // Extending the right edge is limited by the media (20 s): 2x from source 5 => 7.5 s on the timeline.
+    // extending the right edge is limited by the media (20 s): 2x from source 5 => 7.5 s on the timeline
     TimelineEdit::trimClips(tracks, {"c"}, TimelineEdit::TrimEdge::Right, 100.0, media20);
     check(near(tracks[0].clips[0].sourceDuration, 7.5, 1e-9), "right trim stops at the end of the media (speed aware)");
 
@@ -369,7 +369,7 @@ void testRetime() {
     check(near(TimelineEdit::clipById(tracks, "v")->effects[0].parameters[0].curve.getKeyframes()[0].time, 4.0),
           "effect key stays on its footage (2 s of footage now plays at 4 s)");
 
-    // Keep audio at its original speed: the video speeds up, nothing overlaps.
+    // keep audio at its original speed: the video speeds up, nothing overlaps
     ClipSpeed twice;
     twice.speed = 2.0;
     result = TimelineEdit::setClipSpeeds(tracks, {{"v", twice}}, true);
@@ -378,7 +378,7 @@ void testRetime() {
           near(TimelineEdit::clipById(tracks, "v2")->timelineStart, 8.0),
           "video alone at 2x: audio keeps its length, later clips stay (no overlap)");
 
-    // Without ripple a slower clip may not run into the next one.
+    // without ripple a slower clip may not run into the next one
     result = TimelineEdit::setClipSpeeds(tracks, {{"v2", ClipSpeed{0.25, {}, false}}}, false);
     check(result.ok, "slowing the last clip needs no room");
     result = TimelineEdit::setClipSpeeds(tracks, {{"v", ClipSpeed{0.1, {}, false}}}, false);

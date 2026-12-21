@@ -1,7 +1,7 @@
 #ifndef LOUDNESS_H
 #define LOUDNESS_H
 
-// Stereo BS.1770-4 / EBU R128. Peaks are sample peaks, not true peaks.
+// stereo bs.1770-4 / ebu r128. peaks are sample peaks, not true peaks
 
 #include <cstdint>
 #include <functional>
@@ -20,13 +20,13 @@ class Meter {
 public:
     explicit Meter(int sampleRate);
 
-    // Interleaved stereo samples (L, R).
+    // interleaved stereo samples (L, R)
     void add(const float* stereo, int frames);
     void reset();
 
-    double integrated() const;    // LUFS; kSilent when nothing passes the gates
-    double momentary() const;     // LUFS over the last 400 ms
-    double shortTerm() const;     // LUFS over the last 3 s
+    double integrated() const;    // lufs; kSilent when nothing passes the gates
+    double momentary() const;     // lufs over the last 400 ms
+    double shortTerm() const;     // lufs over the last 3 s
     double maxMomentary() const { return maxMomentaryValue; }
     double maxShortTerm() const { return maxShortTermValue; }
     double loudnessRange() const; // LU
@@ -42,7 +42,7 @@ private:
         double x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0;
     };
     static double run(const Biquad& f, State& s, double x);
-    // Loudness of the last `count` complete 100 ms sub-blocks (kSilent if fewer).
+    // loudness of the last `count` complete 100 ms sub-blocks (kSilent if fewer)
     double windowLoudness(int count) const;
     void closeSubBlock();
 
@@ -54,14 +54,14 @@ private:
     int subBlockFilled = 0;
     double subBlockEnergy = 0.0;      // sum over samples of (zL^2 + zR^2)
     std::vector<double> subBlocks;    // energy sum per complete 100 ms sub-block
-    std::vector<double> shortTermValues; // LUFS every 100 ms once 3 s are in
+    std::vector<double> shortTermValues; // lufs every 100 ms once 3 s are in
     double peak = 0.0;
     int64_t frames = 0;
     double maxMomentaryValue = kSilent;
     double maxShortTermValue = kSilent;
 };
 
-// Block loudness: -0.691 + 10 log10(mean square sum over channels).
+// block loudness: -0.691 + 10 log10(mean square sum over channels)
 double loudnessOf(double meanSquareSum);
 
 struct Result {
@@ -76,11 +76,11 @@ struct Result {
     double seconds = 0.0;
 };
 
-// Return false from progress to cancel measurement.
+// return false from progress to cancel measurement
 Result measure(const std::vector<AudioTimelineSegment>& segments, double start, double duration, float masterGain,
                const std::function<bool(double)>& progress = {}, const AudioBusConfig* buses = nullptr);
 
-// Text such as "-23.0 LUFS" ("-inf LUFS" when silent).
+// text such as "-23.0 LUFS" ("-inf LUFS" when silent)
 std::string format(double lufs, const char* unit = "LUFS");
 
 } // namespace Loudness

@@ -31,11 +31,11 @@ public:
     void resetToDefaults();
 
     QKeySequence getShortcut(const QString& id) const;
-    // Use the active native binding for labels. Unbound actions return an empty string.
+    // use the active native binding for labels. unbound actions return an empty string
     QString displayText(const QString& id) const;
-    // "text (key)" when bound, otherwise just "text".
+    // "text (key)" when bound, otherwise just "text"
     QString withShortcut(const QString& text, const QString& id) const;
-    // Pairs of action names that share one key sequence.
+    // pairs of action names that share one key sequence
     QStringList conflicts() const;
     void setShortcut(const QString& id, const QKeySequence& sequence);
 

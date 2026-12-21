@@ -5,9 +5,9 @@
 #include <QDebug>
 
 struct VideoEngine::PreviewBatch {
-    // One cursor per additional visible position of a source. Consecutive
+    // one cursor per additional visible position of a source. consecutive
     // batches share only the lanes still needed for this overlap, never an
-    // entire previous batch or its pictures. Limit extra FFmpeg buffers.
+    // entire previous batch or its pictures. limit extra FFmpeg buffers
     static constexpr size_t maxShadows = 3;
     using LaneKey = std::pair<std::string, size_t>;
     struct Shadow {
@@ -19,10 +19,10 @@ struct VideoEngine::PreviewBatch {
 
         bool decode(VideoEngine& engine, const VideoDecoder& original, double time,
                     DecodedVideoFrame& frame, const std::function<bool()>& cancelled, bool warmup = false) {
-            // A superseded scrub can still be opening this same reader. Only
-            // workers take this lock; the GUI never waits for FFmpeg to open.
+            // a superseded scrub can still be opening this same reader. only
+            // workers take this lock; the gui never waits for FFmpeg to open
             std::lock_guard lock(mutex);
-            // The live worker may have reached this lane before the warmup.
+            // the live worker may have reached this lane before the warmup
             if (cancelled() || failed || (warmup && reader)) return false;
             if (primed) {
                 auto picture = std::move(primed);
@@ -46,7 +46,7 @@ struct VideoEngine::PreviewBatch {
                 return true;
             }
             if (!cancelled()) {
-                // Retry through the original reader, not a new open per frame.
+                // retry through the original reader, not a new open per frame
                 failed = true;
                 reader.reset();
             }
@@ -67,8 +67,8 @@ struct VideoEngine::PreviewBatch {
     std::atomic<size_t> remaining{0};
 };
 
-// Only one of the forward cursor's warmup and a live preview batch owns
-// the lane. A matching batch takes it over without cancelling its first seek.
+// only one of the forward cursor's warmup and a live preview batch owns
+// the lane. a matching batch takes it over without cancelling its first seek
 struct VideoEngine::ShadowWarmup {
     FrameKey target;
     uint64_t epoch;
@@ -76,7 +76,7 @@ struct VideoEngine::ShadowWarmup {
 };
 
 bool VideoEngine::allowsShadowLocked(const std::string& id, const VideoDecoder& decoder) const {
-    // A plain reader cannot reproduce packet effects or decoder history.
+    // a plain reader cannot reproduce packet effects or decoder history
     return decoder.canUseAsyncFrameCache() &&
            !(datamoshActive.contains(id) && datamoshActive.at(id)) &&
            !(captureBaseClips.contains(id) && captureBaseClips.at(id));
@@ -168,7 +168,7 @@ VideoEngine::PreviewState VideoEngine::requestPreview(const std::vector<FrameKey
             previewWorkers.clear();
         }
         if (!previewBatch) {
-            // Retire the forward-only cursor while several source clocks share the cache.
+            // retire the forward-only cursor while several source clocks share the cache
             stopPreviewCursor();
         }
         auto batch = std::make_shared<PreviewBatch>();
@@ -176,10 +176,10 @@ VideoEngine::PreviewState VideoEngine::requestPreview(const std::vector<FrameKey
         batch->epoch = epoch;
         batch->sources = sources;
         batch->results.resize(sources.size());
-        // The compositor lists distinct (media, time) requests front to
-        // back. Keep the back layer on its original cursor. Assign the
-        // other positions BEFORE cache lookup: a hit on one layer must not
-        // move a different layer onto that cursor for a single frame.
+        // the compositor lists distinct (media, time) requests front to
+        // back. keep the back layer on its original cursor. assign the
+        // other positions before cache lookup: a hit on one layer must not
+        // move a different layer onto that cursor for a single frame
         std::map<std::string, size_t> remaining;
         if (sources.size() > 1) {
             for (const auto& key : sources) ++remaining[key.first];
@@ -261,7 +261,7 @@ void VideoEngine::decodePreview(const std::shared_ptr<PreviewBatch>& batch) {
             previewDecodeUs += std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - started).count();
         }
-        // Each worker owns its slot. Only publish after all results are visible.
+        // each worker owns its slot. only publish after all results are visible
         if (batch->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1 && previewSerial == batch->serial) {
             std::lock_guard lock(listenerMutex);
             if (frameReadyListener) frameReadyListener({}, 0.0);

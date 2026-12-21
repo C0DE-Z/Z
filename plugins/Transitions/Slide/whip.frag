@@ -15,8 +15,8 @@ uniform float time;
 uniform float direction;
 uniform float motionBlur;
 
-// Weight of B for a reveal driven by `value` (0..1 over the frame): B where
-// value is below the moving edge. Exactly A at progress 0, B at progress 1.
+// weight of B for a reveal driven by `value` (0..1 over the frame): B where
+// value is below the moving edge. exactly A at progress 0, B at progress 1
 float reveal(float value, float soft) {
     float s = max(soft, 1e-4);
     float edge = mix(-s, 1.0 + s, progress);
@@ -39,7 +39,7 @@ vec2 dirVector(int d) {
 }
 
 vec4 strip(vec2 p) {
-    // A followed by B along the pan: p in A's frame, beyond it B's.
+    // a followed by B along the pan: p in A's frame, beyond it B's
     if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) {
         vec2 q = p - floor(p);
         return sampleB(vec2(q.x, 1.0 - q.y));

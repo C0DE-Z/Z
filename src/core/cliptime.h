@@ -1,8 +1,8 @@
 #ifndef CLIPTIME_H
 #define CLIPTIME_H
 
-// Speed ramps are linear in source time. Integrate reciprocal speed for timeline time.
-// Reverse mirrors the timeline offset. A frame hold spans no source time.
+// speed ramps are linear in source time. integrate reciprocal speed for timeline time.
+// reverse mirrors the timeline offset. a frame hold spans no source time
 
 #include <algorithm>
 #include <cmath>
@@ -31,8 +31,8 @@ struct ClipSpeed {
 
 namespace ClipTime {
 
-// The timeline out-point belongs to the next clip. On reversed footage
-// it corresponds to content time zero, not the end of the source span.
+// the timeline out-point belongs to the next clip. on reversed footage
+// it corresponds to content time zero, not the end of the source span
 inline bool visibleKey(double content, double span, bool reversed) {
     constexpr double epsilon = 1e-9;
     if (span <= epsilon) return std::abs(content) <= epsilon;
@@ -45,7 +45,7 @@ inline double clampSpeed(double speed) {
     return std::clamp(speed, kMinClipSpeed, kMaxClipSpeed);
 }
 
-// Sorted points with clamped speeds; points closer than 1 µs are merged.
+// sorted points with clamped speeds; points closer than 1 µs are merged
 inline ClipSpeed sanitized(const ClipSpeed& input) {
     ClipSpeed out;
     out.reverse = input.reverse;
@@ -74,7 +74,7 @@ inline ClipSpeed sanitized(const ClipSpeed& input) {
 class ClipTimeMap {
 public:
     ClipTimeMap() = default;
-    // `duration` is the clip's length on the timeline.
+    // `duration` is the clip's length on the timeline
     ClipTimeMap(double sourceStart, double duration, const ClipSpeed& speed)
         : start_(sourceStart), duration_(std::max(0.0, duration)) {
         const ClipSpeed clean = ClipTime::sanitized(speed);
@@ -105,24 +105,24 @@ public:
     bool hold() const { return hold_; }
     double constantSpeed() const { return constant_; }
 
-    // Extrapolate past clip edges for trims.
+    // extrapolate past clip edges for trims
     double sourceAt(double local) const {
         if (hold_) return start_;
         return reverse_ ? forwardSource(duration_ - local) : forwardSource(local);
     }
-    // Local timeline seconds at which `sourceTime` plays (inverse of sourceAt).
+    // local timeline seconds at which `sourceTime` plays (inverse of sourceAt)
     double localAt(double sourceTime) const {
         if (hold_) return 0.0;
         const double forward = forwardOffset(sourceTime);
         return reverse_ ? duration_ - forward : forward;
     }
-    // Speed at `local`, negative when reversed.
+    // speed at `local`, negative when reversed
     double speedAt(double local) const {
         if (hold_) return 0.0;
         const double v = speedAtSource(sourceAt(local));
         return reverse_ ? -v : v;
     }
-    // Speed (> 0) of the curve at a source time.
+    // speed (> 0) of the curve at a source time
     double speedAtSource(double sourceTime) const {
         if (hold_) return 0.0;
         if (points_.empty()) return constant_;
@@ -136,15 +136,15 @@ public:
         return a.speed + (b.speed - a.speed) * f;
     }
 
-    // U(s): timeline seconds from sourceStart to s, played forwards (signed).
+    // U(s): timeline seconds from sourceStart to s, played forwards (signed)
     double forwardOffset(double sourceTime) const { return integral(start_, sourceTime); }
-    // U^-1(u): source time reached `offset` timeline seconds after sourceStart.
+    // U^-1(u): source time reached `offset` timeline seconds after sourceStart
     double forwardSource(double offset) const { return advance(start_, offset); }
 
-    // Timeline seconds needed to play source [a, b] (signed if b < a).
+    // timeline seconds needed to play source [a, b] (signed if b < a)
     double integral(double a, double b) const {
         if (hold_) {
-            // Any length plays no footage: reaching other footage takes forever.
+            // any length plays no footage: reaching other footage takes forever
             if (b > a) return std::numeric_limits<double>::infinity();
             return b < a ? -std::numeric_limits<double>::infinity() : 0.0;
         }
@@ -162,7 +162,7 @@ public:
         return total;
     }
 
-    // Source time reached after `offset` timeline seconds from source `from`.
+    // source time reached after `offset` timeline seconds from source `from`
     double advance(double from, double offset) const {
         if (hold_) return from;
         if (points_.empty()) return from + offset * constant_;
@@ -189,8 +189,8 @@ private:
         double end = std::numeric_limits<double>::infinity();
     };
 
-    // The constant or linear piece containing x. At a breakpoint, `forward`
-    // picks the piece on the side being walked into.
+    // the constant or linear piece containing x. at a breakpoint, `forward`
+    // picks the piece on the side being walked into
     Region regionAt(double x, bool forward) const {
         Region region;
         if (points_.empty()) return region;
@@ -212,7 +212,7 @@ private:
         return region;
     }
 
-    // Exact integral of 1/v over [x0, x1] inside one region (signed).
+    // exact integral of 1/v over [x0, x1] inside one region (signed)
     double segmentIntegral(double x0, double x1) const {
         const double v0 = speedAtSource(x0);
         const double v1 = speedAtSource(x1);
@@ -221,7 +221,7 @@ private:
         return (x1 - x0) * std::log1p(dv / v0) / dv;
     }
 
-    // Source position after `offset` timeline seconds from x, within x's region.
+    // source position after `offset` timeline seconds from x, within x's region
     double solveInSegment(double x, double offset) const {
         const double v0 = speedAtSource(x);
         const double k = slopeAt(x, offset >= 0.0);
@@ -229,7 +229,7 @@ private:
         return x + v0 * std::expm1(k * offset) / k;
     }
 
-    // dv/ds of the region entered from x in the given direction.
+    // dv/ds of the region entered from x in the given direction
     double slopeAt(double x, bool forward) const {
         const Region region = regionAt(x, forward);
         if (!std::isfinite(region.begin) || !std::isfinite(region.end)) return 0.0;
@@ -249,7 +249,7 @@ private:
 
 namespace ClipTime {
 
-// Timeline duration that plays `span` source seconds from `sourceStart`.
+// timeline duration that plays `span` source seconds from `sourceStart`
 inline double durationForSpan(double sourceStart, double span, const ClipSpeed& speed) {
     const ClipTimeMap probe(sourceStart, 0.0, speed);
     return probe.integral(sourceStart, sourceStart + std::max(0.0, span));

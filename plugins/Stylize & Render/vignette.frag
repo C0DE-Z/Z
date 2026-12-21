@@ -21,7 +21,7 @@ void main() {
     vec4 src = texture(videoTexture, TexCoord);
     vec2 p = (TexCoord - 0.5) * 2.0;
     float aspect = resolution.x / resolution.y;
-    // Roundness: 100 a circle, 0 the frame's own shape, -100 a rounded rectangle.
+    // roundness: 100 a circle, 0 the frame's own shape, -100 a rounded rectangle
     if (roundness > 0.0) p.x *= mix(1.0, aspect, roundness / 100.0);
     float power = roundness < 0.0 ? mix(2.0, 8.0, -roundness / 100.0) : 2.0;
     float d = pow(pow(abs(p.x), power) + pow(abs(p.y), power), 1.0 / power);

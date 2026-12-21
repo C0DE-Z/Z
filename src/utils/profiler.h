@@ -3,7 +3,7 @@
 #include <array>
 #include <cstddef>
 
-// Written and read on the render thread. No locks or allocations per frame.
+// written and read on the render thread. no locks or allocations per frame
 template<std::size_t Frames>
 class FrameTimeWindow {
     static_assert(Frames > 0);

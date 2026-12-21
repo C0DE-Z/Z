@@ -1,7 +1,7 @@
 #ifndef SCENEDETECT_H
 #define SCENEDETECT_H
 
-// The minimum gap prevents flashes from triggering two cuts.
+// the minimum gap prevents flashes from triggering two cuts
 
 #include <functional>
 #include <string>
@@ -22,12 +22,12 @@ struct Result {
     int framesAnalysed = 0;
 };
 
-// Analyses [start, end) of `filePath` (source seconds). `progress` gets
-// 0..1 and returns false to cancel. Runs on the calling thread.
+// analyses [start, end) of `filePath` (source seconds). `progress` gets
+// 0..1 and returns false to cancel. runs on the calling thread
 Result detect(const std::string& filePath, double start, double end, const Options& options,
               const std::function<bool(double)>& progress = {});
 
-// The change between two frames' signatures (exposed for the tests).
+// the change between two frames' signatures (exposed for the tests)
 struct Signature {
     float histogram[3][16] = {};
     unsigned char luma[18][32] = {};

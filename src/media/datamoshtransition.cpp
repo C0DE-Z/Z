@@ -104,7 +104,7 @@ Plan plan(const Request& request) {
     p.recoveryKeyframe = moshFrames < p.framesB ? p.keyframeB + moshFrames : -1;
     if (request.style == Style::Bloom) {
         p.bloomFrames = std::clamp(static_cast<int>(std::lround(std::clamp(request.bloomLength, 0.0, 1.0) * p.framesB)), 1, moshFrames);
-        // The bloom must leave at least one regular P-frame before recovery.
+        // the bloom must leave at least one regular p-frame before recovery
         p.bloomFrames = std::min(p.bloomFrames, std::max(1, moshFrames - 1));
     } else {
         p.holdFrames = std::clamp(request.holdOutgoing, 0, std::max(0, moshFrames - 1));
@@ -126,7 +126,7 @@ QString cacheKey(const Request& r) {
         .arg(fileFingerprint(r.rightPath)).arg(number(r.rightSourceStart)).arg(number(r.rightDuration))
         .arg(number(r.fps)).arg(r.width).arg(r.height)
         .arg(number(r.moshLength)).arg(number(r.bloomLength)).arg(r.holdOutgoing);
-    // Preserve cache keys for forward clips at normal speed.
+    // preserve cache keys for forward clips at normal speed
     if (std::abs(r.leftSpeed - 1.0) > 1e-9 || r.leftReverse || std::abs(r.rightSpeed - 1.0) > 1e-9 || r.rightReverse) {
         identity += QString("|speed %1 %2 %3 %4").arg(number(r.leftSpeed)).arg(r.leftReverse)
                         .arg(number(r.rightSpeed)).arg(r.rightReverse);
@@ -167,7 +167,7 @@ Result render(const Request& request, const ProgressCallback& progress, const st
     const QString fit = QString("fps=%1,scale=%2:%3:force_original_aspect_ratio=decrease:flags=bicubic,"
                                 "pad=%2:%3:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p")
                             .arg(number(fps)).arg(width).arg(height);
-    // Retime before resampling. Pad short sources with the last frame, not black.
+    // retime before resampling. pad short sources with the last frame, not black
     const double leftSpeed = std::clamp(request.leftSpeed, 0.05, 20.0);
     const double rightSpeed = std::clamp(request.rightSpeed, 0.05, 20.0);
     const auto retime = [](double duration, double speed, bool reverse) {
@@ -185,7 +185,7 @@ Result render(const Request& request, const ProgressCallback& progress, const st
         .arg(number(request.rightDuration + 1.0)).arg(p.framesB)
         .arg(retime(request.leftDuration, leftSpeed, request.leftReverse))
         .arg(retime(request.rightDuration, rightSpeed, request.rightReverse));
-    // End A at frame_num 0 so B's first P-frame follows it after the keyframe drop.
+    // end A at frame_num 0 so b's first p-frame follows it after the keyframe drop
     QString keyframes = QString("expr:eq(n,%1)+eq(n,%2)").arg(p.keyframeB - 1).arg(p.keyframeB);
     if (p.recoveryKeyframe > 0) keyframes += QString("+eq(n,%1)").arg(p.recoveryKeyframe);
     QStringList bridgeArgs;
@@ -228,7 +228,7 @@ Result render(const Request& request, const ProgressCallback& progress, const st
     }
     decoder.codec = avcodec_alloc_context3(codec);
     avcodec_parameters_to_context(decoder.codec, decoder.format->streams[decoder.stream]->codecpar);
-    // Output one picture per packet, without concealing prediction errors.
+    // output one picture per packet, without concealing prediction errors
     decoder.codec->thread_count = 1;
     decoder.codec->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT | AV_CODEC_FLAG_LOW_DELAY;
     decoder.codec->flags2 |= AV_CODEC_FLAG2_SHOW_ALL;
@@ -263,15 +263,15 @@ Result render(const Request& request, const ProgressCallback& progress, const st
         return result;
     }
 
-    // A null slot repeats the previous picture.
+    // a null slot repeats the previous picture
     const int total = std::min(p.totalFrames(), static_cast<int>(packets.size()));
     std::vector<AVPacket*> schedule(static_cast<size_t>(total), nullptr);
     for (int slot = 0; slot < total; ++slot) schedule[static_cast<size_t>(slot)] = packets[static_cast<size_t>(slot)];
-    schedule[static_cast<size_t>(p.keyframeB)] = nullptr;           // the datamosh: B's keyframe is gone
+    schedule[static_cast<size_t>(p.keyframeB)] = nullptr;           // the datamosh: b's keyframe is gone
     result.droppedPackets = 1;
     const int moshEnd = p.recoveryKeyframe >= 0 ? p.recoveryKeyframe : total;
     if (request.style == Style::Melt && p.holdFrames > 0) {
-        // Repeat the last keyframe of A so the delayed P-frames keep valid numbering.
+        // repeat the last keyframe of A so the delayed p-frames keep valid numbering
         AVPacket* outgoingKey = packets[static_cast<size_t>(p.keyframeB - 1)];
         for (int slot = p.keyframeB + 1; slot < moshEnd; ++slot) {
             const int k = slot - p.keyframeB;
@@ -279,7 +279,7 @@ Result render(const Request& request, const ProgressCallback& progress, const st
                 ? outgoingKey : packets[static_cast<size_t>(p.keyframeB + k - p.holdFrames)];
             if (k <= p.holdFrames) ++result.repeatedPackets;
         }
-        result.droppedPackets += p.holdFrames; // B's last P-frames before recovery
+        result.droppedPackets += p.holdFrames; // b's last p-frames before recovery
     } else if (request.style == Style::Bloom && p.keyframeB + 1 < total) {
         AVPacket* bloom = packets[static_cast<size_t>(p.keyframeB + 1)];
         for (int k = 1; k <= p.bloomFrames && p.keyframeB + k < moshEnd; ++k) {

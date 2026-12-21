@@ -35,7 +35,7 @@ void MainWindow::enableEffectReordering() {
         for (int i = 0; i < list->count(); ++i) {
             order.emplace(list->item(i)->data(Qt::UserRole + 1).toString().toStdString(), i);
         }
-        // Keep legacy entries not shown by the list in their original slots.
+        // keep legacy entries not shown by the list in their original slots
         std::vector<size_t> visible;
         std::vector<size_t> indices(order.size(), stack->size());
         for (size_t i = 0; i < stack->size(); ++i) {
@@ -55,7 +55,7 @@ void MainWindow::enableEffectReordering() {
         for (size_t i = 0; i < visible.size(); ++i) reordered[visible[i]] = (*stack)[indices[i]];
         AppState::instance().pushUndoState("Reorder effects");
         *stack = std::move(reordered);
-        // Rebuilding item widgets during Qt's drop would destroy the drag source.
+        // rebuilding item widgets during qt's drop would destroy the drag source
         QTimer::singleShot(0, this, [this, moved, owner = currentMaskOwner().idBase] {
             if (currentMaskOwner().idBase == owner) refreshStackEdit(moved);
             else onTimelineScrubbed(currentPlayhead);

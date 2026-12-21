@@ -143,9 +143,9 @@ void ShortcutManager::loadFromSettings() {
     }
     settings.endGroup();
 
-    // Older profiles used C for Split before Razor existed. Qt dispatches
-    // neither action on collision. Never displace a third shortcut or write
-    // preferences during startup, even if both Cs were saved explicitly.
+    // older profiles used C for split before razor existed. qt dispatches
+    // neither action on collision. never displace a third shortcut or write
+    // preferences during startup, even if both cs were saved explicitly
     const QKeySequence c(Qt::Key_C);
     if (getShortcut("edit.cut_clip") == c && getShortcut("tool.razor") == c) {
         const QKeySequence fallback(definitions[idToIndex.value("edit.cut_clip")].defaultKey);

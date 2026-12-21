@@ -15,8 +15,8 @@ uniform float time;
 uniform float cells;
 uniform float softness;
 
-// Weight of B for a reveal driven by `value` (0..1 over the frame): B where
-// value is below the moving edge. Exactly A at progress 0, B at progress 1.
+// weight of B for a reveal driven by `value` (0..1 over the frame): B where
+// value is below the moving edge. exactly A at progress 0, B at progress 1
 float reveal(float value, float soft) {
     float s = max(soft, 1e-4);
     float edge = mix(-s, 1.0 + s, progress);
@@ -38,7 +38,7 @@ void main() {
     vec2 cell = floor(grid);
     float parity = mod(cell.x + cell.y, 2.0);
     float local = fract(grid.x);
-    // Two waves: the first squares during the first half, the others after.
+    // two waves: the first squares during the first half, the others after
     float staged = (local + parity) * 0.5;
     FragColor = mix(sampleA(TexCoord), sampleB(TexCoord), reveal(staged, softness));
 }

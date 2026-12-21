@@ -56,7 +56,7 @@ bool parseCube(const QByteArray& text, Cube& out, QString* error) {
             }
             if (out.rgb.size() > expected * 3) return fail("More values than LUT_3D_SIZE allows.");
         }
-        // Other keywords (LUT_IN_VIDEO_RANGE, comments...) are ignored.
+        // other keywords (LUT_IN_VIDEO_RANGE, comments...) are ignored
     }
     if (out.size == 0) return fail("Not a 3D .cube LUT (no LUT_3D_SIZE).");
     if (out.rgb.size() != expected * 3) {

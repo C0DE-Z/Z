@@ -44,7 +44,7 @@ void testBezierHandlesChangeTheRenderedContour() {
 }
 
 void testMasksCanTargetIndividualEffects() {
-    // An effect is limited only by the masks it references.
+    // an effect is limited only by the masks it references
     ClipMask rectangle = MaskGenerator::createRectangleMask("targeted");
     rectangle.feather = 0.0;
     const std::vector<ClipMask> masks = {rectangle};
@@ -57,8 +57,8 @@ void testMasksCanTargetIndividualEffects() {
 }
 
 void testMaskAssignmentsDistinguishEffectInstances() {
-    // Two instances of one effect each have their own references: the same
-    // mask can keep one inside and the other outside.
+    // two instances of one effect each have their own references: the same
+    // mask can keep one inside and the other outside
     ClipMask mask = MaskGenerator::createRectangleMask("shared");
     mask.feather = 0.0;
     const std::vector<ClipMask> masks = {mask};
@@ -76,7 +76,7 @@ void testMaskAssignmentsDistinguishEffectInstances() {
     Z_REQUIRE(inside[0] == 0 && outside[0] == 255);
     Z_REQUIRE(MaskGenerator::selectionSignature(9, 7, MaskGenerator::effectUses(masks, first.maskRefs), 0.0) !=
         MaskGenerator::selectionSignature(9, 7, MaskGenerator::effectUses(masks, second.maskRefs), 0.0));
-    // Disabled masks and clip masks never limit effects.
+    // disabled masks and clip masks never limit effects
     std::vector<ClipMask> off = masks;
     off[0].enabled = false;
     Z_REQUIRE(MaskGenerator::effectUses(off, first.maskRefs).empty());
@@ -95,7 +95,7 @@ void testMaskBlendModesUseAlphaCompositing() {
         return MaskGenerator::renderMask(32, 24, {first, second}, 0.0);
     };
     const size_t center = 12 * 32 + 16;
-    // Both masks are 127/255. Expected values include integer rounding.
+    // both masks are 127/255. expected values include integer rounding
     Z_REQUIRE(compositeWith(MaskMode::Add)[center] == 191);
     Z_REQUIRE(compositeWith(MaskMode::Subtract)[center] == 64);
     Z_REQUIRE(compositeWith(MaskMode::Intersect)[center] == 63);
@@ -194,8 +194,8 @@ void testCombinationModesAndOrder() {
     const auto difference = run(MaskMode::Difference);
     Z_REQUIRE(difference[leftOnly] == 255 && difference[overlap] == 0 && difference[rightOnly] == 255);
 
-    // Order matters for non-commutative modes: subtracting the left mask
-    // from the right one keeps the right-only region instead.
+    // order matters for non-commutative modes: subtracting the left mask
+    // from the right one keeps the right-only region instead
     ClipMask first = right;
     ClipMask second = left;
     second.mode = MaskMode::Subtract;
@@ -222,7 +222,7 @@ void testOpenAndDegeneratePathsSelectNothing() {
     Z_REQUIRE(pixels.size() == 1600 && coverage(pixels) == 0);
     ClipMask line = MaskGenerator::createPolygonMask("line", {{0.2f, 0.2f}, {0.8f, 0.8f}});
     Z_REQUIRE(coverage(MaskGenerator::renderMask(40, 40, {line}, 0.0)) == 0);
-    // An inverted empty mask selects everything.
+    // an inverted empty mask selects everything
     line.inverted = true;
     line.feather = 0.0;
     Z_REQUIRE(coverage(MaskGenerator::renderMask(40, 40, {line}, 0.0)) == 1600);
@@ -240,7 +240,7 @@ void testFeatherAndExpansionAreResolutionIndependent() {
     const double small = fractionAt(320, 180);
     const double large = fractionAt(1280, 720);
     Z_REQUIRE(std::abs(small - large) < 0.01);
-    // Without scaling, a fixed pixel expansion would grow the small render far more.
+    // without scaling, a fixed pixel expansion would grow the small render far more
     const auto unscaled = MaskGenerator::renderMask(320, 180, {mask}, 0.0);
     Z_REQUIRE(static_cast<double>(coverage(unscaled)) / (320.0 * 180.0) > small + 0.05);
 }
@@ -268,7 +268,7 @@ void testAnimatedPathRendersBetweenKeys() {
     const auto atStart = MaskGenerator::renderMask(100, 100, {mask}, 0.0);
     const auto atMiddle = MaskGenerator::renderMask(100, 100, {mask}, 1.0);
     const auto atEnd = MaskGenerator::renderMask(100, 100, {mask}, 2.0);
-    // Column 70 is inside at the start, column 10 only at the end.
+    // column 70 is inside at the start, column 10 only at the end
     Z_REQUIRE(atStart[50 * 100 + 70] == 255 && atStart[50 * 100 + 10] == 0);
     Z_REQUIRE(atEnd[50 * 100 + 10] == 255 && atEnd[50 * 100 + 70] == 0);
     Z_REQUIRE(atMiddle[50 * 100 + 60] == 255 && atMiddle[50 * 100 + 70] == 0);
@@ -316,13 +316,13 @@ void testExcludeMasksBlockEffectsAndPunchHoles() {
     ClipMask hole = MaskGenerator::createRectangleMask("hole");
     hole.feather = 0.0;
     hole.excludeRegion = true;
-    // Effects off inside the mask: the effect runs everywhere except there.
+    // effects off inside the mask: the effect runs everywhere except there
     const auto blocked = MaskGenerator::renderMask(40, 40, {hole}, 0.0);
     const std::vector<ClipMask> holeOnly = {hole};
     Z_REQUIRE(MaskGenerator::renderSelection(40, 40, MaskGenerator::effectUses(holeOnly, {{"hole", true}}), 0.0) == blocked);
     Z_REQUIRE(blocked.size() == 1600 && blocked[20 * 40 + 20] == 0 && blocked[1 * 40 + 1] == 255);
 
-    // Clip "remove inside" is the exact opposite of "cut out".
+    // clip "remove inside" is the exact opposite of "cut out"
     hole.maskSourceClip = true;
     ClipMask keep = hole;
     keep.excludeRegion = false;
@@ -330,8 +330,8 @@ void testExcludeMasksBlockEffectsAndPunchHoles() {
     const auto cutOut = MaskGenerator::renderMask(40, 40, {keep}, 0.0, true);
     for (size_t i = 0; i < removed.size(); ++i) Z_REQUIRE(removed[i] == 255 - cutOut[i]);
 
-    // Keep + exclude: the excluded area is removed from the kept area,
-    // regardless of list order.
+    // keep + exclude: the excluded area is removed from the kept area,
+    // regardless of list order
     ClipMask big = MaskGenerator::createRectangleMask("big");
     big.feather = 0.0;
     big.scaleX = big.scaleY = 1.8;
@@ -345,7 +345,7 @@ void testExcludeMasksBlockEffectsAndPunchHoles() {
         Z_REQUIRE(ring[50 * 100 + 20] == 255); // inside the big mask
         Z_REQUIRE(ring[2 * 100 + 2] == 0);     // outside every mask
     }
-    // Changing the setting changes the cached signature.
+    // changing the setting changes the cached signature
     Z_REQUIRE(MaskGenerator::signature(40, 40, {hole}, 0.0, true) !=
         MaskGenerator::signature(40, 40, {keep}, 0.0, true));
 }

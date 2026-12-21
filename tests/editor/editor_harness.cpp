@@ -66,7 +66,7 @@ qint64 EditorHarness::waitForPaint(qint64 sinceNs, const std::function<bool(cons
     waitUntil([&] {
         for (auto it = paintLog.rbegin(); it != paintLog.rend() && it->ns >= sinceNs; ++it) {
             if (match(*it)) {
-                // Earliest matching paint after sinceNs.
+                // earliest matching paint after sinceNs
                 found = it->ns;
             }
         }
@@ -138,7 +138,7 @@ QAction* EditorHarness::action(const QString& text) const {
     return nullptr;
 }
 
-// Avoid the trim, fade and automation hit areas.
+// avoid the trim, fade and automation hit areas
 int EditorHarness::clipBodyY(int trackIndex, const ProjectClip& clip) const {
     const QRect rect = w.timelinePanel->clipRect(trackIndex, clip);
     const bool audio = Project::instance().getTracks()[trackIndex].type == TimelineTrackType::Audio;
@@ -279,7 +279,7 @@ void EditorHarness::drag(QWidget* target, const QPoint& from, const QPoint& to, 
 }
 
 QString EditorHarness::activeEffectsText() const {
-    // "Name → applies to" for each row, e.g. "Glow → Inside “Rect 1”".
+    // "Name → applies to" for each row, e.g. "Glow → Inside “Rect 1”"
     QStringList names;
     if (w.activeEffectsList) {
         for (int row = 0; row < w.activeEffectsList->count(); ++row) {
@@ -319,7 +319,7 @@ bool EditorHarness::chooseEffectRegion(int row, const QString& key) {
     if (!combo) return false;
     const int index = combo->findData(key);
     if (index < 0) return false;
-    // As a user pick: activated, then the queued apply.
+    // as a user pick: activated, then the queued apply
     combo->setCurrentIndex(index);
     emit combo->activated(index);
     QApplication::processEvents();

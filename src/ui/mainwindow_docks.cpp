@@ -42,8 +42,8 @@
 #include <functional>
 
 namespace {
-// Paint guidance instead of inserting a dummy row. Selection and drag indices
-// must still address only real effects, masks or detections.
+// paint guidance instead of inserting a dummy row. selection and drag indices
+// must still address only real effects, masks or detections
 class GuidedList final : public QListWidget {
 public:
     GuidedList(QWidget* parent, const QString& name, const QString& hint) : QListWidget(parent) {
@@ -154,8 +154,8 @@ void MainWindow::createDocks() {
         return combo;
     };
     auto* effectScopeRow = new QHBoxLayout();
-    // Which stack is listed (and gets new effects); each row's own dropdown
-    // says where that effect applies.
+    // which stack is listed (and gets new effects); each row's own dropdown
+    // says where that effect applies
     effectScopeRow->addWidget(new QLabel("Effects on", activeContainer));
     effectScopeCombo = makeScopeCombo(activeContainer);
     effectScopeRow->addWidget(effectScopeCombo, 1);
@@ -237,8 +237,8 @@ void MainWindow::createDocks() {
     customMaskList->setTextElideMode(Qt::ElideMiddle);
     connect(customMaskList, &QListWidget::customContextMenuRequested, this, &MainWindow::showMaskListMenu);
 
-    // Keep creation and subject detection available without displaying the
-    // previous mask's values when there is no selected mask to edit.
+    // keep creation and subject detection available without displaying the
+    // previous mask's values when there is no selected mask to edit
     auto* masksTab = new QWidget(maskPage);
     maskSelectionTools = masksTab;
     masksTab->setObjectName("maskSelectionTools");
@@ -275,7 +275,7 @@ void MainWindow::createDocks() {
     connect(removeMaskButton, &QPushButton::clicked, this, &MainWindow::removeSelectedCustomMask);
 
     // "Edit in Preview" only controls the editing overlay; "Enabled" controls
-    // whether the mask affects the rendered image.
+    // whether the mask affects the rendered image
     customMaskEditCheck = new QCheckBox("Edit in Preview", masksTab);
     customMaskEditCheck->setToolTip("Show the outline and handles. Does not change the render.");
     customMaskEnabledCheck = new QCheckBox("Enabled", masksTab);
@@ -449,7 +449,7 @@ void MainWindow::createDocks() {
     }
     for (QSlider* slider : { customMaskFeatherSlider, customMaskOpacitySlider, customMaskExpansionSlider }) {
         connect(slider, &QSlider::valueChanged, this, [this](int) { updateSelectedCustomMask(); });
-        // One undo step per drag; keyboard/page steps get their own.
+        // one undo step per drag; keyboard/page steps get their own
         connect(slider, &QSlider::sliderPressed, this, [this] {
             if (!syncingCustomMaskControls && canEditMasks()) AppState::instance().pushUndoState();
         });
@@ -836,8 +836,8 @@ void MainWindow::createDocks() {
     addCombo("Track movement", detectionTrackMotionCombo);
     connect(detectionTrackMotionCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
         clearStackPreviews();
-        // Re-resolve the timeline position to the active clip's source time
-        // before choosing the cached scan geometry.
+        // re-resolve the timeline position to the active clip's source time
+        // before choosing the cached scan geometry
         onTimelineScrubbed(currentPlayhead);
     });
 
@@ -888,8 +888,8 @@ void MainWindow::createDocks() {
             return;
         }
         if (ProjectClip* clip = currentClip(); on && clip) {
-            // Nothing uses the subject mask yet: limit the clip's shader
-            // effects, as "Apply to all" did. Each is changeable in Active Effects.
+            // nothing uses the subject mask yet: limit the clip's shader
+            // effects, as "Apply to all" did. each is changeable in active effects
             const bool anyTracked = std::any_of(clip->effects.begin(), clip->effects.end(), [](const AppliedEffect& e) {
                 return EffectMasks::findRef(e, EffectMasks::kTrackedSubjects) != nullptr;
             });
@@ -1130,7 +1130,7 @@ void MainWindow::createDocks() {
     effectMaskLayout->addStretch();
     auto* detectDock = makePanel("Detect", "panelDetect", detectTab, Qt::LeftDockWidgetArea);
     leftPanels << detectDock;
-    // A tabified dock can be visible behind another tab. Load only when raised.
+    // a tabified dock can be visible behind another tab. load only when raised
     connect(detectDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
         detectPanelVisible = visible;
         if (visible) autoLoadSelectedYoloModel();
@@ -1167,7 +1167,7 @@ void MainWindow::createDocks() {
             if (curve.getKeyframes().empty()) base = value;
             else curve.insertKeyframe(localTime, value);
         };
-        // Only touch the values that changed so a move does not key rotation.
+        // only touch the values that changed so a move does not key rotation
         const MaskGenerator::Sample current = MaskGenerator::sample(*mask, localTime);
         if (std::abs(current.posX - posX) > 1e-9) applyTransformValue(mask->posXCurve, mask->posX, posX);
         if (std::abs(current.posY - posY) > 1e-9) applyTransformValue(mask->posYCurve, mask->posY, posY);
@@ -1197,7 +1197,7 @@ void MainWindow::createDocks() {
     connect(inspectorPanel, &Inspector::browseRequested, this, &MainWindow::showEffectsLibrary);
     connect(inspectorPanel, &Inspector::stackRequested, this, [this] { revealPanel("panelActiveEffects"); });
     connect(inspectorPanel, &Inspector::parameterEditStarted, this, [this](const QString&, const QString&) {
-        // One undo entry per gesture, starting with its first value change.
+        // one undo entry per gesture, starting with its first value change
         lastParameterUndoClock.invalidate();
     });
     connect(inspectorPanel, &Inspector::scrubRequested, this, &MainWindow::onTimelineScrubbed);
@@ -1316,7 +1316,7 @@ void MainWindow::createDocks() {
     connect(timelinePanel, &Timeline::speedEditFinished, this, [this]() { finishSpeedEdit(); });
     connect(timelinePanel, &Timeline::markerAddRequested, this, [this](double time) { addMarkerAt(time); });
     connect(timelinePanel, &Timeline::markerEditRequested, this, [this](const QString& id) { editMarker(id); });
-    // Live meters: peaks the device actually played, ~30 times a second.
+    // live meters: peaks the device actually played, ~30 times a second
     auto* meterTimer = new QTimer(this);
     meterTimer->setInterval(33);
     connect(meterTimer, &QTimer::timeout, this, [this]() {
@@ -1347,7 +1347,7 @@ void MainWindow::createDocks() {
         if (rejectIfTrackLocked(trackIndex)) return;
         importMediaFiles(paths, trackIndex, dropTime);
     });
-    // From the Project panel: the media's In to Out (all of it without marks).
+    // from the project panel: the media's in to out (all of it without marks)
     connect(timelinePanel, &Timeline::mediaDropped, this, [this](int trackIndex, double dropTime, const QString& mediaId, bool insert) {
         if (rejectIfTrackLocked(trackIndex)) return;
         const MediaItem* item = Project::instance().findMedia(mediaId.toStdString());
@@ -1409,8 +1409,8 @@ void MainWindow::createDocks() {
     });
 
     connect(timelinePanel, &Timeline::selectionMoveRequested, this, &MainWindow::commitSelectionMove);
-    // Edge trims: the clip and its linked partners by one shared delta,
-    // applied to the pre-trim state, limited by the media length.
+    // edge trims: the clip and its linked partners by one shared delta,
+    // applied to the pre-trim state, limited by the media length
     connect(timelinePanel, &Timeline::trimStarted, this, [this](const QString& clipId, bool leftEdge, int mode) {
         trimDragMode = mode;
         dragBaseTracks = Project::instance().getTracks();
@@ -1499,7 +1499,7 @@ void MainWindow::createDocks() {
 
     QScrollArea* timelineScroll = new QScrollArea(this);
     timelineScroll->setWidget(timelinePanel);
-    // Horizontal scrolling must repaint the fixed track headers too.
+    // horizontal scrolling must repaint the fixed track headers too
     connect(timelineScroll->horizontalScrollBar(), &QScrollBar::valueChanged, timelinePanel, [this](int) { timelinePanel->update(); });
     timelineScroll->setWidgetResizable(true);
     timelineScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -1610,8 +1610,8 @@ void MainWindow::createAudioMixerPanel(QDockWidget* tabWith) {
         tabWith->raise();
     }
     audioMixerDock = dock;
-    // The mixer edits the tracks directly, like the timeline's track headers:
-    // one undo step per gesture, heard at once while playing.
+    // the mixer edits the tracks directly, like the timeline's track headers:
+    // one undo step per gesture, heard at once while playing
     connect(audioMixerPanel, &AudioMixerPanel::editStarted, this, [this](const QString& description) {
         AppState::instance().pushUndoState(description);
         if (statusBar()) statusBar()->showMessage(description, 1500);
@@ -1707,7 +1707,7 @@ void MainWindow::editAudioEffects(int trackIndex) {
     right->addWidget(buttons);
     layout->addLayout(right, 1);
 
-    // Changes are heard at once; Cancel puts the original effects back.
+    // changes are heard at once; cancel puts the original effects back
     const auto changed = [this]() {
         syncAudioTimeline();
         if (audioMixerPanel) audioMixerPanel->refresh();
@@ -1815,7 +1815,7 @@ void MainWindow::editAudioEffects(int trackIndex) {
     auto* effects = target();
     if (!effects) return;
     const std::vector<AudioEffect> edited = *effects;
-    // One undo step holding the effects from before the dialog.
+    // one undo step holding the effects from before the dialog
     *effects = original;
     if (accepted && !(edited == original)) {
         AppState::instance().pushUndoState(master ? QString("Master effects") : QString("Track effects"));

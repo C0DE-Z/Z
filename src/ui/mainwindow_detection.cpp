@@ -76,8 +76,8 @@ void MainWindow::onDetectionSettingsChanged() {
 DetectionWorkerSettings MainWindow::currentDetectionSettings() const {
     DetectionWorkerSettings settings = detectionWorkerSettings;
     settings.peopleDetail = peopleDetailCheck && peopleDetailCheck->isEnabled() && settings.peopleDetail;
-    // The GUI owns class filtering so existing manual and whole-clip results
-    // can be toggled instantly without another heavyweight model pass.
+    // the gui owns class filtering so existing manual and whole-clip results
+    // can be toggled instantly without another heavyweight model pass
     settings.classFilterEnabled = false;
     settings.allowedClasses.clear();
     return settings;
@@ -99,7 +99,7 @@ void MainWindow::applyDetectionOverlayOptions() {
     else if (shape == DetectionShape::Segmentation) options.style = DetectionOverlayStyle::Silhouette;
     else if (shape == DetectionShape::Ellipse) options.style = DetectionOverlayStyle::Ellipse;
     else options.style = DetectionOverlayStyle::Rectangle;
-    // "Match mask" draws boxes where the padded effect mask is.
+    // "Match mask" draws boxes where the padded effect mask is
     if (style < 0 && maskPaddingSlider && currentDetectionFrameWidth > 0 && currentDetectionFrameHeight > 0) {
         const float padding = static_cast<float>(maskPaddingSlider->value()) * trackedMaskScale();
         options.padX = padding / static_cast<float>(currentDetectionFrameWidth);
@@ -154,7 +154,7 @@ void MainWindow::restoreAutomaticMask(const ProjectClip& clip) {
     if (!applyMaskCheck) return;
     const auto settings = clip.detectionScan.value("effectMask").toObject();
     const QSignalBlocker a(applyMaskCheck), b(detectionShapeCombo), c(invertMaskCheck);
-    // Leave slider signals connected to the numeric readouts, not to project edits.
+    // leave slider signals connected to the numeric readouts, not to project edits
     const QScopedValueRollback<bool> restoring(restoringAutomaticMask, true);
     applyMaskCheck->setChecked(settings.value("enabled").toBool(false));
     const int shape = settings.value("shape").toInt(int(DetectionShape::Segmentation));
@@ -205,8 +205,8 @@ void MainWindow::refreshDetectionMask() {
 }
 
 void MainWindow::refreshDetectionMaskTargets() {
-    // Which shader effects of the selected clip the tracked-subject mask
-    // limits: the same references as their "applies to" in Active Effects.
+    // which shader effects of the selected clip the tracked-subject mask
+    // limits: the same references as their "applies to" in active effects
     if (!detectionMaskEffectTargets || !detectionMaskAllEffectsCheck) return;
     syncingDetectionMaskTargets = true;
     const QSignalBlocker blocker(detectionMaskEffectTargets);
@@ -292,8 +292,8 @@ ProjectClip* MainWindow::detectionClip(const QString& id) {
     return nullptr;
 }
 
-// Store each sample independently. Undo snapshots share unchanged values;
-// playback only needs to read the two samples bracketing the playhead.
+// store each sample independently. undo snapshots share unchanged values;
+// playback only needs to read the two samples bracketing the playhead
 QJsonArray MainWindow::encodeSample(const DetectionWorkerResult& result) {
     const auto points = [](const auto& path) {
         QJsonArray data;
@@ -599,7 +599,7 @@ MainWindow::CachedDetectionSample MainWindow::sampleScan(const ProjectClip& clip
                 box.estimatedOutline = box.outlineIsSemantic;
                 box.confidence = 0;
             }
-            // Keep the semantic outline attached to the interpolated bounds.
+            // keep the semantic outline attached to the interpolated bounds
             for (auto& point : box.outline) {
                 point.x = box.x + (point.x - x) * box.w / std::max(w, 0.00001f);
                 point.y = box.y + (point.y - y) * box.h / std::max(h, 0.00001f);
@@ -650,8 +650,8 @@ void MainWindow::handleDetectionWorkerResult(const std::shared_ptr<DetectionWork
         yoloModelReady = result->modelReady;
         const QString path = QString::fromStdString(result->modelPath);
         loadingYoloModelPath.clear();
-        // Only a successful load is shown as loaded; the previous model is
-        // unloaded by the worker either way.
+        // only a successful load is shown as loaded; the previous model is
+        // unloaded by the worker either way
         for (auto& entry : yoloModels) {
             if (entry.state == YoloModelEntry::State::Loaded || entry.state == YoloModelEntry::State::Loading) {
                 entry.state = YoloModelEntry::State::Available;
@@ -870,9 +870,9 @@ void MainWindow::followMaskPoint(bool backwards) {
         featureStatus->setText("Select a video clip mask and place the playhead inside it.");
         return;
     }
-    // Content time (footage seconds): backwards = towards earlier footage.
+    // content time (footage seconds): backwards = towards earlier footage
     double duration = backwards ? owner.localTime : clip->sourceSpan() - owner.localTime;
-    // In/Out marks limit the solve to the footage on their side of the playhead.
+    // in/out marks limit the solve to the footage on their side of the playhead
     for (const double mark : {markIn, markOut}) {
         if (mark < 0.0) continue;
         const double content = clip->contentAtTimeline(mark);
@@ -922,7 +922,7 @@ QString MainWindow::commitPointTrack(const DetectionWorkerResult& result) {
     const auto stop = pendingSamples.last().toArray().at(0).toDouble() - clip->sourceStart;
     const double left = std::min(start, stop), right = std::max(start, stop);
     const double guard = 0.0011; // outside the key editor's 1 ms merge tolerance
-    // Replace only the solved interval on the new copy, keeping original keys outside it.
+    // replace only the solved interval on the new copy, keeping original keys outside it
     for (auto* curve : {&copy.posXCurve, &copy.posYCurve}) {
         const double base = curve == &copy.posXCurve ? copy.posX : copy.posY;
         const double before = copy.evalProp(*curve, base, left - guard);
@@ -942,7 +942,7 @@ QString MainWindow::commitPointTrack(const DetectionWorkerResult& result) {
             curve->getKeyframes().push_back({sample.sourceTime - clip->sourceStart,
                 curve == &copy.posXCurve ? point.x : 1.0 - point.y});
         }
-        // Do not extrapolate a failed track over the rest of the shot.
+        // do not extrapolate a failed track over the rest of the shot
         curve->getKeyframes().back().mode = InterpolationMode::Step;
         if (right + guard < clip->sourceSpan() && std::none_of(original.begin(), original.end(), [&](const auto& k) {
             return k.time > right && k.time <= right + guard;
@@ -954,7 +954,7 @@ QString MainWindow::commitPointTrack(const DetectionWorkerResult& result) {
     AppState::instance().pushUndoState();
     it->enabled = false;
     copy.enabled = true;
-    // The tracked copy replaces the original for the effects that used it.
+    // the tracked copy replaces the original for the effects that used it
     EffectMasks::copyMask(clip->effects, it->id, copy.id);
     clip->masks.push_back(std::move(copy));
     refreshActiveEffectsList();
@@ -981,7 +981,7 @@ void MainWindow::browseSubjects() {
         start = std::max(start, std::min(a, b));
         end = std::min(end, std::max(a, b));
     }
-    // Source seconds -> where that footage plays on the timeline.
+    // source seconds -> where that footage plays on the timeline
     const auto toTimeline = [clip](double sourceTime) { return clip->timelineAtContent(sourceTime - clip->sourceStart); };
     const auto rows = ScanPages::subjects(ScanPages::View(scan), start, end);
     const auto names = scan.value("names").toObject();
@@ -1042,8 +1042,8 @@ void MainWindow::startDetectionScan(bool marked) {
     detectionWorker->cancelScan();
     const uint64_t generation = ++detectionScanGeneration;
     const std::string clipId = targetClip->id;
-    // The scan covers the footage the clip plays (its source span), or the
-    // footage between the In and Out marks, whatever the clip's speed.
+    // the scan covers the footage the clip plays (its source span), or the
+    // footage between the in and out marks, whatever the clip's speed
     double start = targetClip->sourceStart;
     double end = targetClip->sourceStart + targetClip->sourceSpan();
     if (marked) {
@@ -1103,8 +1103,8 @@ void MainWindow::cancelDetectionScan() {
 
 void MainWindow::beginYoloModelLoad(const QString& path) {
     if (!detectionWorker || path.isEmpty()) return;
-    // Results and track IDs belong to one network. Invalidate old work
-    // before a new set of class IDs can become active.
+    // results and track IDs belong to one network. invalidate old work
+    // before a new set of class IDs can become active
     if (!rawCurrentDetections.empty() || detectionScanInProgress) {
         clearDetections();
     } else {
@@ -1129,8 +1129,8 @@ void MainWindow::beginYoloModelLoad(const QString& path) {
     }
     if (YoloModelEntry* entry = yoloModelEntry(path)) entry->state = YoloModelEntry::State::Loading;
     populateYoloModelCombo(path);
-    // Preview the selected file's metadata, but only enable filtering once
-    // the detection worker confirms this exact generation loaded.
+    // preview the selected file's metadata, but only enable filtering once
+    // the detection worker confirms this exact generation loaded
     if (const auto* entry = yoloModelEntry(path)) {
         setDetectionClasses(entry->classNames, entry->classSource,
             QString("Loading %1…").arg(QFileInfo(path).fileName()));
@@ -1197,15 +1197,15 @@ void MainWindow::rememberYoloModel(const QString& path) {
 void MainWindow::refreshYoloModels() {
     if (yoloDiscoveryRunning) return;
     yoloDiscoveryRunning = true;
-    if (yoloModelInfoLabel && yoloModels.empty()) yoloModelInfoLabel->setText("Looking for installed models...");
+    if (yoloModelInfoLabel && yoloModels.empty()) yoloModelInfoLabel->setText("Looking for installed models…");
     QSettings settings;
     const QStringList folders = yoloModelSearchFolders();
     QStringList remembered = settings.value("Detection/KnownModels").toStringList();
     const QString last = settings.value("Detection/LastModel").toString();
     if (!last.isEmpty() && !remembered.contains(last)) remembered << last;
     const QPointer<MainWindow> window(this);
-    // Listing folders and reading model headers touches the disk: keep it
-    // off the UI thread. Folders are not searched recursively.
+    // listing folders and reading model headers touches the disk: keep it
+    // off the ui thread. folders are not searched recursively
     QThreadPool::globalInstance()->start([window, folders, remembered] {
         std::vector<YoloModelEntry> found;
         QStringList seen;
@@ -1216,7 +1216,7 @@ void MainWindow::refreshYoloModels() {
             YoloModelEntry entry;
             entry.path = absolute;
             entry.name = QFileInfo(file).completeBaseName();
-            // Same file names in different folders (best.onnx): show the folder too.
+            // same file names in different folders (best.onnx): show the folder too
             if (entry.name.compare("best", Qt::CaseInsensitive) == 0 || entry.name.compare("last", Qt::CaseInsensitive) == 0) {
                 entry.name = QFileInfo(file).dir().dirName() + "/" + entry.name;
             }
@@ -1250,7 +1250,7 @@ void MainWindow::refreshYoloModels() {
             const QDir dir(folder);
             if (!dir.exists()) continue;
             for (const QFileInfo& file : dir.entryInfoList({"*.onnx"}, QDir::Files | QDir::Readable, QDir::Name)) add(file.absoluteFilePath(), false);
-            // One level of sub-folders (e.g. models/<name>/best.onnx), never deeper.
+            // one level of sub-folders (e.g. models/<name>/best.onnx), never deeper
             for (const QFileInfo& sub : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable, QDir::Name)) {
                 for (const QFileInfo& file : QDir(sub.absoluteFilePath()).entryInfoList({"*.onnx"}, QDir::Files | QDir::Readable, QDir::Name)) {
                     add(file.absoluteFilePath(), false);
@@ -1261,7 +1261,7 @@ void MainWindow::refreshYoloModels() {
         QMetaObject::invokeMethod(qApp, [window, found = std::move(found)]() mutable {
             if (!window) return;
             window->yoloDiscoveryRunning = false;
-            // Keep the live loading/loaded/failed state of models we already know.
+            // keep the live loading/loaded/failed state of models we already know
             for (auto& entry : found) {
                 if (const YoloModelEntry* old = window->yoloModelEntry(entry.path)) {
                     if (old->state == YoloModelEntry::State::Loaded || old->state == YoloModelEntry::State::Loading ||
@@ -1277,7 +1277,7 @@ void MainWindow::refreshYoloModels() {
                     }
                 }
             }
-            // Browse may have started a load after this scan took its snapshot.
+            // browse may have started a load after this scan took its snapshot
             for (const auto& old : window->yoloModels) {
                 if ((old.state == YoloModelEntry::State::Loaded || old.state == YoloModelEntry::State::Loading) &&
                     std::none_of(found.begin(), found.end(), [&](const auto& entry) {
@@ -1666,7 +1666,7 @@ QString MainWindow::runExportDetection(const std::function<bool()>& cancelled) {
     return {};
 }
 
-// Convert source-pixel mask widths to the detection resolution.
+// convert source-pixel mask widths to the detection resolution
 float MainWindow::trackedMaskScale() {
     const ProjectClip* clip = detectionClip(detectionSourceClipId);
     if (!clip || currentDetectionFrameHeight <= 0) return 1.0f;
@@ -1677,7 +1677,7 @@ float MainWindow::trackedMaskScale() {
     return static_cast<float>(currentDetectionFrameHeight) / static_cast<float>(sourceHeight);
 }
 
-// Border width only shapes the two border styles.
+// border width only shapes the two border styles
 void MainWindow::updateTrackedMaskControls() {
     if (!detectionShapeCombo || !maskOutlineWidthSlider) return;
     const auto shape = static_cast<DetectionShape>(detectionShapeCombo->currentData().toInt());

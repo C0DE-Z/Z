@@ -1,7 +1,7 @@
 #ifndef LABELS_H
 #define LABELS_H
 
-// Save RGB values, not palette names. An empty value selects the default.
+// save rgb values, not palette names. an empty value selects the default
 
 #include <array>
 #include <cctype>
@@ -33,17 +33,17 @@ inline constexpr std::array<Label, 16> kPalette = {{
     {"Yellow", "#E2E264"},
 }};
 
-// Cycle colours so neighbouring masks are easy to distinguish.
+// cycle colours so neighbouring masks are easy to distinguish
 inline constexpr std::array<const char*, 8> kMaskCycle = {
     "#E2E264", "#2FBFDE", "#E384E3", "#EDA63B", "#29D698", "#F76FA4", "#A690E0", "#51B858"};
 
-// Defaults when nothing is set.
+// defaults when nothing is set
 inline constexpr const char* kDefaultVideo = "#FF4F91";
 inline constexpr const char* kDefaultAudio = "#2DBEBF";
 inline constexpr const char* kDefaultMask = "#E855F4";
 inline constexpr const char* kDefaultMarker = "#51B858";
 
-// "#RRGGBB" in upper case, or empty when `text` is not a colour.
+// "#RRGGBB" in upper case, or empty when `text` is not a colour
 inline std::string normalized(const std::string& text) {
     std::string hex = text;
     if (!hex.empty() && hex.front() != '#') hex.insert(hex.begin(), '#');
@@ -56,7 +56,7 @@ inline std::string normalized(const std::string& text) {
     return hex;
 }
 
-// The label's name ("Violet") for a palette colour, or empty for a custom one.
+// the label's name ("Violet") for a palette colour, or empty for a custom one
 inline std::string nameFor(const std::string& hex) {
     const std::string wanted = normalized(hex);
     if (wanted.empty()) return {};
@@ -66,8 +66,8 @@ inline std::string nameFor(const std::string& hex) {
     return {};
 }
 
-// The colour for the next new mask among `count` existing ones, preferring
-// a cycle colour that `used(hex)` reports as not yet taken.
+// the colour for the next new mask among `count` existing ones, preferring
+// a cycle colour that `used(hex)` reports as not yet taken
 template <typename Used>
 inline std::string nextMaskColor(size_t count, Used used) {
     for (size_t step = 0; step < kMaskCycle.size(); ++step) {

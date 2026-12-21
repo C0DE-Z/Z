@@ -25,7 +25,7 @@ public:
         double playhead = 0.0;  // MainWindow::currentPlayhead at paint time
     };
 
-    // What to do with a modal dialog that appears while the harness waits.
+    // what to do with a modal dialog that appears while the harness waits
     enum class DialogPolicy { Accept, Reject, Discard };
 
     explicit EditorHarness(MainWindow& window);
@@ -36,37 +36,37 @@ public:
     void editWorkspace() { w.applyWorkspacePreset("Editing"); }
     qint64 nowNs() const { return clock.nsecsElapsed(); }
 
-    // Event loop helpers.
+    // event loop helpers
     void pump(int milliseconds);
-    // Processes events until `done` returns true or the timeout passes.
+    // processes events until `done` returns true or the timeout passes
     bool waitUntil(const std::function<bool()>& done, int timeoutMs);
 
-    // Preview paints since the last clear.
+    // preview paints since the last clear
     const std::vector<Paint>& paints() const { return paintLog; }
     void clearPaints() { paintLog.clear(); }
-    // Waits for a paint at or after `sinceNs` that satisfies `match`;
-    // returns its time or -1.
+    // waits for a paint at or after `sinceNs` that satisfies `match`;
+    // returns its time or -1
     qint64 waitForPaint(qint64 sinceNs, const std::function<bool(const Paint&)>& match, int timeoutMs);
 
     // UI-thread heartbeat: a 2 ms precise timer whose late wake-ups measure
-    // how long the event loop was blocked.
+    // how long the event loop was blocked
     void startHeartbeat();
     void stopHeartbeat();
     const std::vector<double>& heartbeatGapsMs() const { return gapsMs; }
-    // Harness-clock time (ns) at which each gap ended.
+    // harness-clock time (ns) at which each gap ended
     const std::vector<qint64>& heartbeatGapEndsNs() const { return gapEndsNs; }
 
-    // Modal dialogs: auto-answered and recorded. A custom handler, when set,
-    // sees every modal widget first and returns true if it handled it.
+    // modal dialogs: auto-answered and recorded. a custom handler, when set,
+    // sees every modal widget first and returns true if it handled it
     void setDialogPolicy(DialogPolicy policy) { dialogPolicy = policy; }
     void setDialogHandler(std::function<bool(QWidget*)> handler) { customHandler = std::move(handler); }
-    // Popups (context menus) go to this handler first; true: handled. Unhandled
-    // popups are closed and logged.
+    // popups (context menus) go to this handler first; true: handled. unhandled
+    // popups are closed and logged
     void setPopupHandler(std::function<bool(QWidget*)> handler) { popupHandler = std::move(handler); }
     const QStringList& dialogLog() const { return dialogs; }
     void clearDialogLog() { dialogs.clear(); }
 
-    // Project helpers.
+    // project helpers
     bool openProject(const QString& path);
     bool saveProjectTo(const QString& path);
     QAction* action(const QString& text) const;
@@ -75,7 +75,7 @@ public:
     QPoint rulerPoint(double timelineTime) const;
     QPoint clipEdgePoint(int trackIndex, int clipIndex, bool rightEdge) const;
     int clipBodyY(int trackIndex, const ProjectClip& clip) const;
-    // Audio controls on the timeline (Timeline friend access).
+    // audio controls on the timeline (timeline friend access)
     int timeX(double timelineTime) const;
     QPoint fadeHandlePoint(int trackIndex, int clipIndex, bool fadeIn) const;
     int volumeLineY(int trackIndex, int clipIndex, double db) const;
@@ -90,7 +90,7 @@ public:
     void keyPress(QWidget* target, int key, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
     void click(QWidget* target, const QPoint& pos);
     void rightClick(QWidget* target, const QPoint& pos);
-    // Press at `from`, move to `to` in a few steps, release (with modifiers).
+    // press at `from`, move to `to` in a few steps, release (with modifiers)
     void drag(QWidget* target, const QPoint& from, const QPoint& to, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
     void clickWith(QWidget* target, const QPoint& pos, Qt::KeyboardModifiers modifiers);
     void editCommand(const QString& command) { w.runEditCommand(command); }
@@ -117,7 +117,7 @@ public:
 
     static bool covers(double pts, double sourceTime, double fps);
 
-    // Forwarders to MainWindow internals (EditorHarness is its friend).
+    // forwarders to MainWindow internals (EditorHarness is its friend)
     void scrub(double time) { w.onTimelineScrubbed(time); }
     void togglePlayback() { w.togglePlayback(); }
     void clockTick() { w.onPlaybackTimer(); }
@@ -145,9 +145,9 @@ public:
         w.onParameterChanged(effectId, param, value);
     }
     void activeEffectSelected(class QListWidgetItem* item) { w.onActiveEffectSelected(item); }
-    // What a double-click in the effects browser does.
+    // what a double-click in the effects browser does
     void applyEffect(const QString& effectId) { w.onEffectSelected(effectId); }
-    // The packet datamosh engine was asked for (proxy job started or done).
+    // the packet datamosh engine was asked for (proxy job started or done)
     bool datamoshPacketSourceRequested(const std::string& mediaId) const {
         return (w.proxyJob && w.proxyJob->mediaId == mediaId) || VideoEngine::instance().hasDatamoshPacketSource(mediaId);
     }
@@ -158,10 +158,10 @@ public:
     bool chooseEffectRegion(int row, const QString& key);
     bool projectModified() { w.updateProjectModifiedState(); return w.projectModified; }
     QString currentProjectPath() const { return w.currentProjectPath; }
-    // Marks the current state as saved so closing doesn't prompt.
+    // marks the current state as saved so closing doesn't prompt
     void markSaved();
     MainWindow::PreviewFrameStats& previewStats() { return w.previewFrameStats; }
-    // Recovery / save / export internals for the functional tests.
+    // recovery / save / export internals for the functional tests
     void checkForRecovery() { w.checkForRecovery(); }
     RecoveryManager* recovery() { return w.recovery.get(); }
     void runAutosave() { w.runAutosave(QStringLiteral("test")); }
@@ -180,7 +180,7 @@ public:
     void selectTrack(int index) { w.selectTrackIndex(index); }
     void toggleTrackHidden() { w.toggleSelectedTrackHidden(); }
     void duplicateTrack() { w.duplicateSelectedTrack(); }
-    // What a completed drag in the preview does (interactive drawing aside).
+    // what a completed drag in the preview does (interactive drawing aside)
     void createMask() { w.createCustomMaskFromPreview(MaskShapeType::Ellipse, 0.5, 0.5, 0.3, 0.3); }
     void addMask(MaskShapeType shape, double x, double y, double scaleX, double scaleY) {
         w.createCustomMaskFromPreview(shape, x, y, scaleX, scaleY);
@@ -191,7 +191,7 @@ public:
     class QComboBox* maskTargetCombo() const { return w.customMaskTargetCombo; }
     class QComboBox* maskEffectActionCombo() const { return w.customMaskEffectActionCombo; }
     class QComboBox* effectScopeCombo() const { return w.effectScopeCombo; }
-    // Names, colours and markers.
+    // names, colours and markers
     void setTrackColor(int trackIndex, const std::string& hex) {
         w.selectTrackIndex(trackIndex);
         w.setSelectedTrackColor(hex);
@@ -217,8 +217,8 @@ public:
         for (const auto& segment : w.lastAudioTimeline) ids.push_back(segment.clipId);
         return ids;
     }
-    // File > New items (text, matte, bars, leader, adjustment layer) and
-    // Sequence > Apply Default Video Transition.
+    // file > new items (text, matte, bars, leader, adjustment layer) and
+    // sequence > apply default video transition
     QString addGenerator(const std::string& generator, const QJsonObject& settings = {}) {
         return w.addGeneratorClip(generator, settings);
     }
@@ -230,7 +230,7 @@ public:
     std::vector<AudioTimelineSegment> audibleSegments() const { return w.lastAudioTimeline; }
     AudioBusConfig audibleBuses() const { return w.lastAudioBuses; }
     void refreshScopes() { w.refreshScopes(true); }
-    // Project panel and Source Monitor.
+    // project panel and source monitor
     class SourceMonitor* sourceMonitor() const { return w.sourceMonitor; }
     class MediaPool* mediaPool() const { return w.mediaPool; }
     void openInSourceMonitor(const QString& mediaId) { w.openInSourceMonitor(mediaId); }
@@ -256,11 +256,11 @@ public:
     void importMedia(const QString& path) { w.importMediaFiles({path}); }
     bool importBusy() const { return w.importInProgress; }
     void closeWindow() { w.close(); }
-    // Tracked effect mask (Detect → Mask): true once the mask for the latest
-    // detections and settings has reached the renderer.
+    // tracked effect mask (detect → mask): true once the mask for the latest
+    // detections and settings has reached the renderer
     bool trackedMaskCurrent() const { return w.appliedMaskGeneration == w.maskGeneration; }
-    // The tracked subjects the mask is built from at the playhead (after
-    // class filters and hidden subjects), in detector space (y=0 at bottom).
+    // the tracked subjects the mask is built from at the playhead (after
+    // class filters and hidden subjects), in detector space (y=0 at bottom)
     const std::vector<DetectionBox>& trackedSubjects() const { return w.currentDetections; }
     size_t rawDetectionCount() const { return w.rawCurrentDetections.size(); }
     bool showingScan() const { return w.displayingScan; }
@@ -273,7 +273,7 @@ public:
     static std::vector<DetectionBox> readScanBoxes(const QJsonArray& sample) {
         return MainWindow::decodeSample(sample).detections;
     }
-    // Source time the current detections were applied for (-1: none).
+    // source time the current detections were applied for (-1: none)
     double detectionSourceTime() const { return w.lastDetectionPlayhead; }
     QSize detectionFrameSize() const { return QSize(w.currentDetectionFrameWidth, w.currentDetectionFrameHeight); }
 

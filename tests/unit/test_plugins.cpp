@@ -40,7 +40,7 @@ void checkBundledLayout(const QString& pluginsDir) {
     for (const auto& [id, paths] : byId) {
         if (paths.size() > 1) std::printf("duplicate plugin id %s: %s\n", qPrintable(id), qPrintable(paths.join(", ")));
         Z_REQUIRE(paths.size() == 1);
-        // A shader named like a built-in effect would never run.
+        // a shader named like a built-in effect would never run
         Z_REQUIRE(!BuiltinEffects::isDecoderEffect(id.toStdString()));
     }
 
@@ -68,8 +68,8 @@ void checkGeneratedDefaultsMatchBundle(const QString& pluginsDir) {
     const QStringList generated = fragFiles(temp.path());
     Z_REQUIRE(!generated.isEmpty());
     for (const QString& file : generated) {
-        // Same folder as the shipped copy, so a fresh install never holds the
-        // same effect twice.
+        // same folder as the shipped copy, so a fresh install never holds the
+        // same effect twice
         if (!QFileInfo::exists(pluginsDir + "/" + file)) std::printf("generated %s is not in the bundle\n", qPrintable(file));
         Z_REQUIRE(QFileInfo::exists(pluginsDir + "/" + file));
         Z_REQUIRE(!BuiltinEffects::isDecoderEffect(QFileInfo(file).completeBaseName().toStdString()));
@@ -94,16 +94,16 @@ void checkDuplicateIdsPreferNewest() {
     const QDateTime now = QDateTime::currentDateTime();
     writeFrag(temp.path() + "/Old Folder/dup.frag", "Old copy", now.addDays(-30));
     writeFrag(temp.path() + "/New Folder/dup.frag", "New copy", now.addSecs(-60));
-    // A leftover copy of the retired shader "datamosh" transition is ignored.
+    // a leftover copy of the retired shader "datamosh" transition is ignored
     writeFrag(temp.path() + "/Transitions/datamosh_transition.frag", "Datamosh Transition", now);
     PluginManager::instance().scanPluginsDir(temp.path().toStdString());
-    // One shader plugin plus the built-in codec transitions.
+    // one shader plugin plus the built-in codec transitions
     Z_REQUIRE(PluginManager::instance().getPlugins().size() == 1 + BuiltinTransitions::all().size());
     Z_REQUIRE(!plugin("datamosh_transition"));
     Z_REQUIRE(plugin("datamosh_melt") && plugin("datamosh_melt")->codecTransition);
     Z_REQUIRE(plugin("dup")->name == "New copy" && plugin("dup")->category == "New Folder");
 
-    // The rule is the modification time, not the folder name.
+    // the rule is the modification time, not the folder name
     writeFrag(temp.path() + "/Old Folder/dup.frag", "Edited copy", now);
     Z_REQUIRE(PluginManager::instance().reload());
     Z_REQUIRE(plugin("dup")->name == "Edited copy" && plugin("dup")->category == "Old Folder");
@@ -162,7 +162,7 @@ void checkBrowserTree(const QString& pluginsDir) {
     Z_REQUIRE(where("audio_constant_power") == "Audio Transitions/Crossfade/Constant Power");
     Z_REQUIRE(where("audio_constant_gain") == "Audio Transitions/Crossfade/Constant Gain");
     Z_REQUIRE(where("audio_exponential_fade") == "Audio Transitions/Crossfade/Exponential Fade");
-    // Every bundled transition shader declares a uniform for each parameter.
+    // every bundled transition shader declares a uniform for each parameter
     for (const auto& plugin : PluginManager::instance().getPlugins()) {
         if (!QString::fromStdString(plugin.category).startsWith("Transitions") || plugin.codecTransition) continue;
         QFile file(QString::fromStdString(plugin.fragmentShaderPath));
@@ -178,7 +178,7 @@ void checkBrowserTree(const QString& pluginsDir) {
     }
     Z_REQUIRE(ids.count("object_mask") == 0);
 
-    // Legacy and modern variants sit next to each other.
+    // legacy and modern variants sit next to each other
     QTreeWidgetItem* logic = childNamed(effects, "Bitwise Logic");
     Z_REQUIRE(logic);
     QStringList order;

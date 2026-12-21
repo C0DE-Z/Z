@@ -23,24 +23,40 @@ public:
     ~VideoDecoder();
 
     bool openFile(const std::string& filePath, bool preloadAudio = true, bool allowHardwareAcceleration = true);
+    // reads what the editor needs to know about the file, then lets go of it again.
+    // the first decode opens it for real
+    bool probeFile(const std::string& filePath, bool allowHardwareAcceleration = true);
+    // another cursor on the same file. costs nothing until its first decode
+    std::shared_ptr<VideoDecoder> cloneAsleep(bool allowHardwareAcceleration) const;
+    // give the demuxer, codec and their threads back. the next decode reopens the file and seeks.
+    // an open decoder holds 9 to 16 mb and a thread pool even when idle, and hundreds of mb once used
+    void sleep(int minimumIdleMs = 0);
+    // reopens ahead of time so the first frame doesnt pay for it
+    void warm();
+    bool isAwake() const { return awake.load(std::memory_order_acquire); }
+    // true for streams packet datamosh can work on directly, as MediaImporter::isDatamoshDirectSourceEligible reports
+    bool allowsPacketEdits() const { return packetEdits; }
+    // steady clock milliseconds of the last decode, 0 if there never was one
+    int64_t lastUsedMs() const { return lastUsed.load(std::memory_order_relaxed); }
+    void markUsed();
     void close();
-    // Reopen a published, ordinary video source with independent demux and
-    // decode cursors. Only call on a preview worker, never the GUI thread.
+    // reopen a published, ordinary video source with independent demux and
+    // decode cursors. only call on a preview worker, never the gui thread
     std::unique_ptr<VideoDecoder> openPreviewShadow() const;
 
-    // Poll cancellation between packets.
+    // poll cancellation between packets
     bool decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
                        const std::function<bool()>& cancelled = {});
     bool lastDecodeReachedEndOfStream() const { return endOfStream.load(std::memory_order_acquire); }
-    // True when decodeFrameAt(timestamp) continues from the current position
-    // (no seek): the same frame again or up to half a second ahead.
+    // true when decodeFrameAt(timestamp) continues from the current position
+    // (no seek): the same frame again or up to half a second ahead
     bool canDecodeWithoutSeek(double timestamp) const;
 
-    // Scans advance monotonically. Avoid returning to the same keyframe
-    // every second without changing random-access preview/export behavior.
+    // scans advance monotonically. avoid returning to the same keyframe
+    // every second without changing random-access preview/export behavior
     void setSequentialScan(bool enabled) { sequentialScan = enabled; }
-    // Dedicated software scan decoders only. Timestamp indexing drains the
-    // codec, including delayed frames, then arms strict indexed lookup.
+    // dedicated software scan decoders only. timestamp indexing drains the
+    // codec, including delayed frames, then arms strict indexed lookup
     bool indexFrames(double start, double end, std::vector<double>& pts,
                      const std::function<bool()>& cancelled);
     double getDuration() const { return duration; }
@@ -50,8 +66,8 @@ public:
     double getFps() const { return fps; }
     double frameBefore(double exclusiveEnd) const;
     const std::vector<float>& getAudioSamples() const { return audioSamples; }
-    // The preloaded audio as a shared, immutable buffer (made once; later
-    // calls share it). Avoids copying the whole track on every clip change.
+    // the preloaded audio as a shared, immutable buffer (made once; later
+    // calls share it). avoids copying the whole track on every clip change
     std::shared_ptr<const std::vector<float>> sharedAudioSamples();
     bool wasAudioPreloadSkipped() const { return audioPreloadSkipped; }
     bool hasAudioStream() const { return audioStreamIndex != -1; }
@@ -61,7 +77,7 @@ public:
     void setPlaybackQuality(int downscaleFactor);
     void setCaptureBase(bool capture);
     bool canUseAsyncFrameCache() const;
-    // How the source's YUV is interpreted (matrix/range, tagged or assumed).
+    // how the source's yuv is interpreted (matrix/range, tagged or assumed)
     std::string colourDescription() const;
 
    
@@ -76,8 +92,18 @@ public:
     }
 
 private:
-    // Immutable while installed in the engine, unlike FFmpeg's seek state.
+    // immutable while installed in the engine, unlike FFmpeg's seek state
     std::string openedPath;
+    bool hardwareAllowed = true;
+    bool packetEdits = false;
+    // asleep is guarded by decodeMutex. awake mirrors it for callers that must not wait on a decode
+    bool asleep = false;
+    std::atomic<bool> awake{false};
+    std::atomic<int64_t> lastUsed{0};
+    bool allocateWorkingBuffers();
+    bool openStreams(bool probeOnly);
+    void releaseStreamsLocked();
+    bool wakeLocked();
     AVFormatContext* formatCtx = nullptr;
     AVCodecContext* codecCtx = nullptr;
     int videoStreamIndex = -1;
@@ -129,7 +155,7 @@ private:
     std::vector<uint8_t> referenceSourceRgb;
     std::vector<uint8_t> referenceFrameAlpha;
     bool referenceFrameHasAlpha = false;
-    // Colour interpretation applied to swsCtx (engine/colourspace.h).
+    // colour interpretation applied to swsCtx (engine/colourspace.h)
     YuvInterpretation colour;
     SwsContext* colourAppliedTo = nullptr;
     int colourAppliedColorspace = -1;
@@ -137,7 +163,7 @@ private:
     bool colourLogged = false;
     void applyColourInterpretation(const AVFrame* source);
     mutable std::mutex decodeMutex;
-    // Cache eligibility must be readable without waiting for a decode under the engine lock.
+    // cache eligibility must be readable without waiting for a decode under the engine lock
     std::atomic<bool> asyncCacheAllowed{true};
     void clearReferenceLocked();
     void copyReferenceLocked(DecodedVideoFrame& out) const;
@@ -150,6 +176,19 @@ private:
     double intervalEnd = 0.0;
     bool decodeInterval(double time, DecodedVideoFrame& out, const std::function<bool()>& cancelled);
     bool convertFrame(AVFrame* activeFrame, double framePts, DecodedVideoFrame& outFrame);
+    // what swsCtx was built for. a change in any of these needs a new context
+    struct ConverterSetup {
+        int sourceWidth = 0, sourceHeight = 0, sourceFormat = -1;
+        int width = 0, height = 0, format = -1;
+        int threads = 0;
+        bool operator==(const ConverterSetup&) const = default;
+    };
+    ConverterSetup converter;
+    int converterThreads = 1;
+    AVFrame* convertTarget = nullptr;
+    std::vector<uint8_t> rgbaScratch;
+    bool prepareConverter(const AVFrame* source, int outWidth, int outHeight, int format);
+    bool convertPixels(const AVFrame* source, uint8_t* pixels, int bytesPerPixel);
     bool seekTo(double timestamp);
     void preDecodeAudio(const std::string& filePath);
 };

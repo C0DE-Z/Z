@@ -1,0 +1,4 @@
+# shell scripts run on the linux and macos runners, batch files only under cmd
+*.sh text eol=lf
+*.bat text eol=crlf
+*.desktop text eol=lf

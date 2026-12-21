@@ -9,6 +9,7 @@
 #include <mutex>
 #include <memory>
 #include <map>
+#include <deque>
 #include <thread>
 #include <condition_variable>
 #include <cstdint>
@@ -28,18 +29,24 @@ public:
         std::shared_ptr<VideoDecoder> main, async, packets, asyncPackets;
     };
     static PreparedVideo prepareVideo(const std::string& filePath, const std::string& datamoshProxyPath = {});
-    void installVideo(const std::string& clipId, PreparedVideo video);
+    // true when the source is one of the few that get opened ahead of their first frame
+    bool installVideo(const std::string& clipId, PreparedVideo video);
     bool loadVideo(const std::string& clipId, const std::string& filePath, const std::string& datamoshProxyPath = {});
     bool getFrame(const std::string& clipId, double timestamp, DecodedVideoFrame& outFrame);
-    // True when a synchronous getFrame() would not need a seek (cheap).
+    // same decode without the copy: the frame is shared with the cache, so treat it as read only
+    std::shared_ptr<const DecodedVideoFrame> getFramePtr(const std::string& clipId, double timestamp);
+    // export only: let the decode-ahead worker deliver the frame. decoding it here as well
+    // just races the worker and does every frame twice. null when the worker cant supply it
+    std::shared_ptr<const DecodedVideoFrame> waitForFrame(const std::string& clipId, double timestamp, int timeoutMs);
+    // true when a synchronous getFrame() would not need a seek (cheap)
     bool canDecodeWithoutSeek(const std::string& clipId, double timestamp);
-    // Called on the async worker thread after it caches a frame. The
-    // listener must be thread-safe (MainWindow posts to the UI thread).
+    // called on the async worker thread after it caches a frame. the
+    // listener must be thread-safe (MainWindow posts to the ui thread)
     using FrameReadyListener = std::function<void(const std::string& clipId, double timestamp)>;
     void setFrameReadyListener(FrameReadyListener listener);
     void requestFrameAsync(const std::string& clipId, double timestamp);
     std::shared_ptr<const DecodedVideoFrame> tryGetCachedFramePtr(const std::string& clipId, double timestamp);
-    // Playback may hold a recent frame but must never display a future one.
+    // playback may hold a recent frame but must never display a future one
     std::shared_ptr<const DecodedVideoFrame> tryGetCachedFrameAtOrBefore(const std::string& clipId, double timestamp, double maxAgeSeconds);
     void setAsyncDecodeEnabled(bool enabled);
     bool isAsyncDecodeEnabled() const;
@@ -49,8 +56,8 @@ public:
     enum class PreviewState { Pending, Ready, Failed };
     PreviewState requestPreview(const std::vector<FrameKey>& sources, PreviewFrames& frames,
                                 std::string& failedSource);
-    // On a single-layer run, stage one upcoming same-source inset without
-    // stopping the forward buffer. No frame is published before the cut.
+    // on a single-layer run, stage one upcoming same-source inset without
+    // stopping the forward buffer. no frame is published before the cut
     void primePreviewShadow(const FrameKey& target);
     void cancelShadowWarmup();
     void cancelPreview();
@@ -70,29 +77,34 @@ public:
     void setOpticalSmear(const std::string& clipId, bool smearEnabled, double frameMerge, double frameSmear, double colorBleed, double lumaBias);
     void setPlaybackQuality(int downscaleFactor);
     int playbackQuality() const;
-    // Export prefetch accepts exact presentation intervals only.
+    // export prefetch accepts exact presentation intervals only
     void setExportPrefetch(bool enabled);
     bool isExportPrefetchEnabled() const;
     void setCaptureBase(const std::string& clipId, bool capture);
 
     double getDuration(const std::string& clipId);
-    // Native (not playback-downscaled) frame size of a loaded clip.
+    // native (not playback-downscaled) frame size of a loaded clip
     bool getVideoSize(const std::string& clipId, int& width, int& height, bool* mayHaveAlpha = nullptr);
 
     double getFps(const std::string& clipId);
     double frameBefore(const std::string& clipId, double exclusiveEnd) const;
-    bool getAudioSamples(const std::string& clipId, std::vector<float>& outSamples);
-    // Shared preloaded audio (no copy); null when the clip has none.
-    std::shared_ptr<const std::vector<float>> sharedAudioSamples(const std::string& clipId);
-    bool wasAudioPreloadSkipped(const std::string& clipId);
     bool hasAudioStream(const std::string& clipId);
 
     size_t getCacheFrameCount() const;
     size_t getCacheByteSize() const;
+    // puts decoders that have not produced a frame for idleMs back to sleep and says how many.
+    // safe from any thread. a sleeping decoder reopens its file on the next frame it is asked for
+    size_t sleepIdleDecoders(int idleMs);
+    // counts these sources as just used, without waking any that sleep
+    void keepAwake(const std::vector<std::string>& ids);
+    size_t awakeDecoderCount() const;
 
     void clear();
+    // stops the worker threads for good. call it before main returns, see engine/shutdown.h
+    void shutdown();
 
 private:
+    void stopWorkers();
     VideoEngine();
     struct PreviewBatch;
     struct ShadowWarmup;
@@ -137,6 +149,18 @@ private:
 
     mutable std::mutex engineMutex;
     mutable std::mutex cacheMutex;
+    // signalled when a frame lands in the cache or the worker gives up on one
+    std::condition_variable cacheCv;
+    uint64_t workerStalls = 0;
+    int waitBackoff = 0;
+
+    // opens the first sources of a project ahead of their first frame
+    void warmLoop();
+    std::thread warmThread;
+    std::mutex warmMutex;
+    std::condition_variable warmCv;
+    std::deque<std::shared_ptr<VideoDecoder>> warmQueue;
+    bool warmStop = false;
 
     std::thread workerThread;
     mutable std::mutex workerMutex;
@@ -161,23 +185,23 @@ private:
         double timestamp = 0.0;
         std::shared_ptr<DecodedVideoFrame> frame;
     };
-    // Match the half-open presentation interval, never a fixed time tolerance.
+    // match the half-open presentation interval, never a fixed time tolerance
     static bool cacheEntryCovers(const CacheEntry& entry, const std::string& clipId,
                                  double timestamp, double frameDuration);
     std::vector<CacheEntry> frameCache;
-    // Reject in-flight decodes from before the last cache invalidation.
+    // reject in-flight decodes from before the last cache invalidation
     std::atomic<uint64_t> cacheEpoch{0};
     uint64_t currentCacheEpoch() const { return cacheEpoch.load(std::memory_order_acquire); }
 
     static size_t frameByteSize(const DecodedVideoFrame& frame);
     std::shared_ptr<VideoDecoder> decoderForClipLocked(const std::string& clipId, bool asynchronous) const;
-    // Capture epoch before decoding. A NaN playhead uses the frame timestamp.
+    // capture epoch before decoding. a NaN playhead uses the frame timestamp
     bool addToCache(const std::string& clipId, double timestamp, std::shared_ptr<DecodedVideoFrame> frame,
                     uint64_t epoch, double playhead = std::numeric_limits<double>::quiet_NaN(),
                     bool layered = false);
     void invalidateCacheForClip(const std::string& clipId);
-    // After the cache lost frames the worker believed were decoded: restart
-    // decode-ahead from the playhead (workerMutex must be held).
+    // after the cache lost frames the worker believed were decoded: restart
+    // decode-ahead from the playhead (workerMutex must be held)
     void restartWorkerLocked();
     void stopPreviewCursor();
     void workerLoop();

@@ -11,7 +11,7 @@
 
 namespace {
 // libswresample upmixes mono to stereo at the -3 dB centre level; undo it so
-// a mono file's waveform shows its own sample values.
+// a mono file's waveform shows its own sample values
 constexpr float kMonoCompensation = 1.41421356f;
 constexpr float kQuantum = 32767.0f;
 
@@ -54,7 +54,7 @@ void WaveformPeaks::storeBucket(int level, int64_t index, const float* lowHigh) 
     }
     ready_[static_cast<size_t>(level)].store(index + 1, std::memory_order_release);
 
-    // Summarise every kFanIn buckets into the level above.
+    // summarise every kFanIn buckets into the level above
     if (level + 1 >= kLevels) return;
     auto& partial = partial_[static_cast<size_t>(level) + 1];
     int& count = partialCount_[static_cast<size_t>(level) + 1];
@@ -99,14 +99,14 @@ void WaveformPeaks::finish() {
         pending_ = 0;
         storeBucket(0, ready_[0].load(std::memory_order_relaxed), open_.data());
     }
-    // Close partially filled upper buckets (the file's tail).
+    // close partially filled upper buckets (the file's tail)
     for (int level = 1; level < kLevels; ++level) {
         int& count = partialCount_[static_cast<size_t>(level)];
         if (count == 0) continue;
         count = 0;
         const int64_t index = ready_[static_cast<size_t>(level)].load(std::memory_order_relaxed);
         if (index < capacity_[static_cast<size_t>(level)]) {
-            // storeBucket would also feed the level above; finish handles that level next.
+            // storeBucket would also feed the level above; finish handles that level next
             std::vector<int16_t>& data = data_[static_cast<size_t>(level)];
             const auto& partial = partial_[static_cast<size_t>(level)];
             for (int c = 0; c < channels_; ++c) {
@@ -144,7 +144,7 @@ bool WaveformPeaks::range(double from, double to, int channel, float& low, float
     const double f0 = from * rate_;
     const double f1 = to * rate_;
     if (f1 < 0.0) return false;
-    // Coarsest level whose buckets are at most half the requested span.
+    // coarsest level whose buckets are at most half the requested span
     const double span = std::max(1.0, f1 - f0);
     int level = 0;
     while (level + 1 < kLevels && static_cast<double>(bucketFrames(level + 1)) * 2.0 <= span) ++level;
@@ -171,8 +171,8 @@ WaveformCache& WaveformCache::instance() {
 }
 
 WaveformCache::WaveformCache() {
-    // Two decoders: enough to keep up with imports without competing with
-    // playback decoding for every core.
+    // two decoders: enough to keep up with imports without competing with
+    // playback decoding for every core
     for (int i = 0; i < 2; ++i) workers_.emplace_back([this] { workerLoop(); });
 }
 
@@ -277,12 +277,12 @@ void WaveformCache::decode(const std::string& path, Entry& entry) {
     };
     AudioSourceReader probe;
     if (!probe.open(path, 48000)) return fail();
-    // Decode at the file's own rate: the peaks are its samples, not a resampled copy.
+    // decode at the file's own rate: the peaks are its samples, not a resampled copy
     const int rate = std::clamp(probe.sourceSampleRate(), 8000, 384000);
     const int channels = probe.sourceChannels() == 1 ? 1 : 2;
     const double duration = probe.durationSeconds();
     const float monoScale = channels == 1 ? kMonoCompensation : 1.0f;
-    // Retry with more capacity if the container underestimates duration.
+    // retry with more capacity if the container underestimates duration
     int64_t capacity = duration > 0.0 ? static_cast<int64_t>(duration * rate * 1.02) + rate : static_cast<int64_t>(rate) * 600;
     const auto started = std::chrono::steady_clock::now();
     for (int attempt = 0; attempt < 6; ++attempt) {

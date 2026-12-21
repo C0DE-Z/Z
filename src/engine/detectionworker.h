@@ -15,22 +15,22 @@
 #include <unordered_set>
 #include <vector>
 
-// Snapshot job settings so UI changes cannot alter an in-flight inference.
+// snapshot job settings so ui changes cannot alter an in-flight inference
 struct DetectionWorkerSettings {
     float sensitivity = 0.45f;
     float minArea = 0.012f;
     float yoloConfidence = 0.25f;
     float yoloNmsThreshold = 0.45f;
     bool preferOpenCL = true;
-    // 0 restores the model's automatic compatibility input size.
+    // 0 restores the model's automatic compatibility input size
     int yoloInputSize = 0;
-    // Keep the inexpensive motion/contrast regions alongside semantic YOLO
-    // boxes. This is off by default so a loaded model remains uncluttered.
+    // keep the inexpensive motion/contrast regions alongside semantic yolo
+    // boxes. this is off by default so a loaded model remains uncluttered
     bool includeMotionRegions = false;
     bool trackingAssist = true;
     bool peopleDetail = false;
     bool classFilterEnabled = false;
-    // Optional feature-track job uses the same worker, cancellation and decode path.
+    // optional feature-track job uses the same worker, cancellation and decode path
     bool everySourceFrame = false;
     bool followPoint = false;
     bool backwards = false;
@@ -63,7 +63,7 @@ struct DetectionWorkerResult {
     bool modelReady = false;
     bool bufferedSample = false;
     std::string status;
-    // ModelLoaded: the loaded model and its classes (index = class id).
+    // ModelLoaded: the loaded model and its classes (index = class id)
     std::string modelPath;
     std::string modelTask;
     std::vector<std::string> classNames;
@@ -74,7 +74,7 @@ struct DetectionWorkerResult {
     std::vector<uint8_t> mask;
 };
 
-// Keep ONNX and OpenCV state on one worker.
+// keep onnx and OpenCV state on one worker
 class DetectionWorker {
 public:
     using ResultCallback = std::function<void(DetectionWorkerResult&&)>;
@@ -100,8 +100,8 @@ public:
         uint64_t generation,
         ResultCallback callback);
 
-    // Use when the preview does not currently own a decoded frame. Decoding
-    // happens in the worker, never from the button-click handler.
+    // use when the preview does not currently own a decoded frame. decoding
+    // happens in the worker, never from the button-click handler
     void requestSourceFrameDetection(
         std::string sourcePath,
         std::string sourceClipId,
@@ -178,7 +178,7 @@ private:
     bool m_stopping = false;
     bool m_scanPaused = false;
 
-    // New preview requests supersede stale work and take priority over queued scans.
+    // new preview requests supersede stale work and take priority over queued scans
     std::optional<Job> m_pendingModel;
     std::optional<Job> m_pendingFrame;
     std::optional<Job> m_pendingMask;

@@ -1,4 +1,4 @@
-// Keep the scalar reference independent of the optimized paths.
+// keep the scalar reference independent of the optimized paths
 #include "engine/cpueffects.h"
 #include <algorithm>
 #include "test_checks.h"
@@ -83,8 +83,8 @@ void optimisedBitwise(Op op, std::vector<uint8_t>& current, const std::vector<ui
 int main() {
     std::mt19937 rng(1234);
     std::uniform_int_distribution<int> byte(0, 255);
-    // Sizes: tiny (single-threaded path), odd pixel counts, and a 720p frame
-    // (threaded path with a partial last block).
+    // sizes: tiny (single-threaded path), odd pixel counts, and a 720p frame
+    // (threaded path with a partial last block)
     for (const size_t pixels : {size_t{1}, size_t{7}, size_t{4099}, size_t{1280 * 720}}) {
         std::vector<uint8_t> current(pixels * 3), previous(pixels * 3);
         for (auto& v : current) v = static_cast<uint8_t>(byte(rng));

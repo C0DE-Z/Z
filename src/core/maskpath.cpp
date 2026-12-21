@@ -40,7 +40,7 @@ float distanceToSegment(Vec2 p, Vec2 a, Vec2 b, float* outT) {
     return length(p - (a + ab * t));
 }
 
-// Path keys lack scalar slopes, so Auto Bezier uses flat handles.
+// path keys lack scalar slopes, so auto bezier uses flat handles
 double easeFor(InterpolationMode mode, double t) {
     switch (mode) {
         case InterpolationMode::Step:
@@ -126,8 +126,8 @@ std::vector<MaskPoint> evaluate(
 
 void setKeyframe(std::vector<MaskPathKeyframe>& keys, double time, const std::vector<MaskPoint>& points,
     InterpolationMode mode) {
-    // Bakes and project loads append chronological keys. Avoid scanning and
-    // sorting the entire track for every frame of a long shot.
+    // bakes and project loads append chronological keys. avoid scanning and
+    // sorting the entire track for every frame of a long shot
     if (keys.empty() || time >= keys.back().time + kKeyTolerance) {
         keys.push_back({time, points, mode});
         return;
@@ -181,7 +181,7 @@ void retime(std::vector<MaskPathKeyframe>& keys, const std::vector<MaskPoint>& b
     }
     keys.erase(keys.begin(), keys.begin() + (before - 1));
     auto& first = keys.front();
-    // Eased segments need their original endpoints, not a second ease-in at the cut.
+    // eased segments need their original endpoints, not a second ease-in at the cut
     if (keys.size() == 1 || (keys[1].time >= kKeyTolerance &&
             (first.mode == InterpolationMode::Linear || first.mode == InterpolationMode::Step))) {
         first.points = evaluate(keys, base, 0.0);
@@ -206,7 +206,7 @@ void retime(AnimationCurve& curve, double newStart) {
         keys.front().time = 0.0;
         keys.front().value = boundary;
     } else if (before > 2) {
-        // Automatic slopes use a neighbour on each side of the segment.
+        // automatic slopes use a neighbour on each side of the segment
         keys.erase(keys.begin(), next - 2);
     }
 }
@@ -328,7 +328,7 @@ std::vector<MaskPoint> simplify(const std::vector<MaskPoint>& points, float tole
                 result.push_back(p);
             }
         }
-        // A closed freehand stroke usually ends where it started.
+        // a closed freehand stroke usually ends where it started
         if (result.size() > 3 && length(position(result.front()) - position(result.back())) < currentTolerance) {
             result.pop_back();
         }

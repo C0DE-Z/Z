@@ -1,7 +1,7 @@
 #ifndef EDL_H
 #define EDL_H
 
-// CMX 3600: export ramps at average speed and transitions as cuts with notes.
+// cmx 3600: export ramps at average speed and transitions as cuts with notes
 
 #include <QString>
 #include <QStringList>
@@ -28,7 +28,7 @@ struct Result {
 
 Result exportCmx3600(const std::vector<TimelineTrack>& tracks, const Options& options);
 
-// "HH:MM:SS:FF" (non-drop) for `seconds` at `fps` frames per second.
+// "HH:MM:SS:FF" (non-drop) for `seconds` at `fps` frames per second
 QString timecode(double seconds, int fps);
 
 } // namespace Edl

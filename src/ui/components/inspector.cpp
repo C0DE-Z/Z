@@ -46,9 +46,9 @@ protected:
     }
 };
 
-// Some plug-ins describe enumerations in their labels. Only offer named
+// some plug-ins describe enumerations in their labels. only offer named
 // choices for an exhaustive sequence; keep the numeric control for legacy
-// values, fractional animation and plug-ins with free-form labels.
+// values, fractional animation and plug-ins with free-form labels
 QStringList namedValues(const ShaderParameter& param, QString& label) {
     if (param.isBool || param.minVal != 0 || param.maxVal < 1 || param.maxVal > 64 || !label.endsWith(')')) return {};
     const auto start = label.lastIndexOf(" (0");
@@ -572,8 +572,8 @@ void Inspector::loadEffect(const QString& effectId, const std::vector<ShaderPara
             emit keyframeRemoveRequested(effectId, paramName, currentPlayheadTime);
         };
 
-        // Temporal Interpolation for the keyframe at the playhead;
-        // "Mixed" (not selectable) when its sides match no single command.
+        // temporal interpolation for the keyframe at the playhead;
+        // "Mixed" (not selectable) when its sides match no single command
         auto* interpolation = new FocusWheel<QComboBox>(rowWidget);
         interpolation->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         interpolation->setMinimumContentsLength(6);

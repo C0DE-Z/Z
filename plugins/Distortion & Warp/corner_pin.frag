@@ -28,8 +28,8 @@ uniform float lowerRightY;
 
 float cross2(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
 
-// Inverse bilinear interpolation: where p sits in the quad a-b-c-d
-// (a upper left, b upper right, c lower right, d lower left).
+// inverse bilinear interpolation: where p sits in the quad a-b-c-d
+// (a upper left, b upper right, c lower right, d lower left)
 vec2 inverseBilinear(vec2 p, vec2 a, vec2 b, vec2 c, vec2 d) {
     vec2 e = b - a;
     vec2 f = d - a;

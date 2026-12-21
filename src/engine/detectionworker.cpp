@@ -242,8 +242,8 @@ void DetectionWorker::applySettings(const DetectionWorkerSettings& settings) {
     m_detector.setYoloConfidence(settings.yoloConfidence);
     m_detector.setYoloNmsThreshold(settings.yoloNmsThreshold);
     m_detector.setPreferOpenCL(settings.preferOpenCL);
-    // Zero is meaningful: restore the current model's automatic compatibility
-    // input size. Omitting it here retained an earlier manual resolution.
+    // zero is meaningful: restore the current model's automatic compatibility
+    // input size. omitting it here retained an earlier manual resolution
     m_detector.setYoloInputSize(settings.yoloInputSize);
     m_detector.setIncludeMotionRegions(settings.includeMotionRegions);
     m_detector.setTrackingAssist(settings.trackingAssist);
@@ -356,7 +356,7 @@ void DetectionWorker::processMaskBuild(const Job& job) {
 
 #ifdef Z_HAS_OPENCV_DNN
 namespace {
-// Check the seed patch and reverse match to limit drift.
+// check the seed patch and reverse match to limit drift
 struct PatchTracker {
     cv::Mat seed, previous;
     cv::Point center, velocity;
@@ -384,8 +384,8 @@ struct PatchTracker {
             const auto match = [&](const cv::Mat& image, const cv::Mat& patch, cv::Point predicted, double& score) {
                 cv::Mat scores;
                 cv::matchTemplate(image(search), patch, scores, cv::TM_CCOEFF_NORMED);
-                // Disambiguate repeated textures in favour of small motion,
-                // but evaluate confidence using the original correlation.
+                // disambiguate repeated textures in favour of small motion,
+                // but evaluate confidence using the original correlation
                 cv::Point location;
                 double best = -2.0;
                 score = -1.0;
@@ -451,8 +451,8 @@ void DetectionWorker::bridgeShortGaps(std::deque<DetectionWorkerResult>& recent)
                 std::min(left.w, right.w) < 0.5f * std::max(left.w, right.w) ||
                 std::min(left.h, right.h) < 0.5f * std::max(left.h, right.h)) break;
 
-            // No forward extrapolation: both sides must have the same ID and class.
-            // The two polygons need not have the same number of vertices.
+            // no forward extrapolation: both sides must have the same id and class.
+            // the two polygons need not have the same number of vertices
             for (size_t j = first + 1; j < recent.size() - 1; ++j) {
                 auto& missing = recent[j];
                 const float t = float((missing.sourceTime - previous.sourceTime) / duration);
@@ -489,7 +489,7 @@ void DetectionWorker::bridgeShortGaps(std::deque<DetectionWorkerResult>& recent)
 }
 
 void DetectionWorker::processClipScan(const Job& job) {
-    // The scan owns tracking until completion. Reset before the next live frame.
+    // the scan owns tracking until completion. reset before the next live frame
     m_resetAfterScan = true;
     DetectionWorkerResult result;
     result.generation = job.generation;
@@ -573,8 +573,8 @@ void DetectionWorker::processClipScan(const Job& job) {
         bool ok = true;
         if (reverse) {
             if (backwards.empty()) {
-                // Batch reverse reads under a 96 MiB pixel budget. One keyframe
-                // seek per chunk rather than one for every point observation.
+                // batch reverse reads under a 96 MiB pixel budget. one keyframe
+                // seek per chunk rather than one for every point observation
                 const auto bytes = size_t(decoder.getWidth()) * decoder.getHeight() * 4;
                 const auto limit = std::clamp<size_t>((96u << 20) / std::max<size_t>(1, bytes), 1, 96);
                 const int stop = std::min(result.sampleCount, i + int(limit));
@@ -592,8 +592,8 @@ void DetectionWorker::processClipScan(const Job& job) {
             finish(false, "Could not decode sample " + std::to_string(i + 1) + " at " + std::to_string(time) + " s.");
             return;
         }
-        // At short intervals several requests may hit the exact same PTS.
-        // Reuse that result without advancing the tracker on a duplicate frame.
+        // at short intervals several requests may hit the exact same pts.
+        // reuse that result without advancing the tracker on a duplicate frame
 #ifdef Z_HAS_OPENCV_DNN
         try {
             cv::Mat rgb(frame.height, frame.width, CV_8UC3, frame.rgbData.data());

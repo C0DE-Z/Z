@@ -1,7 +1,7 @@
 #ifndef CAPTIONS_H
 #define CAPTIONS_H
 
-// Import strips formatting tags and cue positioning.
+// import strips formatting tags and cue positioning
 
 #include <QRegularExpression>
 #include <QString>
@@ -19,7 +19,7 @@ struct Cue {
     QString text;       // lines separated by '\n'
 };
 
-// "HH:MM:SS,mmm" (milliseconds rounded).
+// "HH:MM:SS,mmm" (milliseconds rounded)
 inline QString formatTime(double seconds) {
     const long long ms = std::llround(std::max(0.0, seconds) * 1000.0);
     return QString("%1:%2:%3,%4")
@@ -58,7 +58,7 @@ inline std::vector<Cue> parseSrt(QString content, QString* error = nullptr) {
     int i = 0;
     int skipped = 0;
     while (i < lines.size()) {
-        // Find the next timing line (a cue number before it is optional).
+        // find the next timing line (a cue number before it is optional)
         const QRegularExpressionMatch m = timing.match(lines[i]);
         if (!m.hasMatch()) {
             ++i;
@@ -69,12 +69,12 @@ inline std::vector<Cue> parseSrt(QString content, QString* error = nullptr) {
         ++i;
         QStringList text;
         while (i < lines.size() && !lines[i].trimmed().isEmpty()) {
-            // A following cue without a blank line before it.
+            // a following cue without a blank line before it
             if (timing.match(lines[i]).hasMatch()) break;
             text << stripTags(lines[i]).trimmed();
             ++i;
         }
-        // A trailing cue number belongs to the next cue.
+        // a trailing cue number belongs to the next cue
         if (!text.isEmpty() && i < lines.size() && timing.match(lines[i]).hasMatch()) {
             bool number = false;
             text.last().toInt(&number);

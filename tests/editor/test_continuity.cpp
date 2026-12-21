@@ -142,7 +142,7 @@ public:
     int thumbnailLevel(const ProjectClip& clip) {
         auto* timeline = h.timeline();
         const QRect rect = timeline->clipRect(0, clip);
-        // Sample the right half of the wipe, clear of the numeral, lines and badge.
+        // sample the right half of the wipe, clear of the numeral, lines and badge
         const QImage frame = timeline->grab().toImage();
         const auto scale = frame.devicePixelRatio();
         const QRect patch(qRound((rect.left() + 70) * scale), qRound((rect.bottom() - 11) * scale), 6, 6);
@@ -158,8 +158,8 @@ public:
     }
 
     void checkShotBoundary(TimelineTrack row, const QString& flash) {
-        // The flash starts at frame 60. The two clips share the same source
-        // boundary but should show opposite sides of it.
+        // the flash starts at frame 60. the two clips share the same source
+        // boundary but should show opposite sides of it
         row.height = 76;
         auto reverse = row.clips.front();
         reverse.filePath = flash.toStdString();

@@ -47,21 +47,21 @@ void testBasics() {
 }
 
 void testCommands() {
-    // Bezier as older versions saved it: the first keyframe's mode shaped the
-    // whole segment (ease out of it and into the next).
+    // bezier as older versions saved it: the first keyframe's mode shaped the
+    // whole segment (ease out of it and into the next)
     AnimationCurve legacy;
     legacy.insertKeyframe(0.0, 0.0, InterpolationMode::Bezier);
     legacy.insertKeyframe(10.0, 100.0);
     check(near(legacy.evaluate(2.5), 15.625) && near(legacy.evaluate(5.0), 50.0),
           "a Bezier keyframe from an older project still eases in and out (smoothstep)");
 
-    // Ease In on the second keyframe: y = 100 (-t^3 + t^2 + t), ahead of linear.
+    // ease in on the second keyframe: y = 100 (-t^3 + t^2 + t), ahead of linear
     AnimationCurve easeIn = ramp();
     check(easeIn.applyInterpolation(1, KeyframeInterpolation::EaseIn), "Ease In applies");
     check(near(easeIn.evaluate(5.0), 62.5) && near(easeIn.evaluate(10.0), 100.0) &&
               (easeIn.evaluate(10.0) - easeIn.evaluate(9.99)) < 0.001,
           "Ease In: linear speed out of the first keyframe, slowing to a stop at the second (62.5 at mid)");
-    // Ease Out on the first keyframe: y = 100 (2t^2 - t^3).
+    // ease out on the first keyframe: y = 100 (2t^2 - t^3)
     AnimationCurve easeOut = ramp();
     easeOut.applyInterpolation(0, KeyframeInterpolation::EaseOut);
     check(near(easeOut.evaluate(5.0), 37.5) && easeOut.evaluate(0.01) < 0.001,
@@ -75,7 +75,7 @@ void testCommands() {
     bezier.applyInterpolation(0, KeyframeInterpolation::Bezier);
     check(near(bezier.evaluate(5.0), 37.5), "Bezier on a keyframe eases its own sides only (the next keyframe stays linear)");
 
-    // Hold changes the outgoing side only: the ease into the keyframe stays.
+    // hold changes the outgoing side only: the ease into the keyframe stays
     AnimationCurve held;
     held.insertKeyframe(0.0, 0.0);
     held.insertKeyframe(10.0, 100.0);
@@ -85,14 +85,14 @@ void testCommands() {
     check(near(held.evaluate(5.0), 62.5) && near(held.evaluate(15.0), 100.0) && near(held.evaluate(20.0), 0.0),
           "Hold after Ease In: still eases into the keyframe, then holds until the next");
 
-    // A command leaves the neighbours' own sides as they were.
+    // a command leaves the neighbours' own sides as they were
     AnimationCurve pinned;
     pinned.insertKeyframe(0.0, 0.0, InterpolationMode::Bezier); // older project: the segment eases at both ends
     pinned.insertKeyframe(10.0, 100.0);
     pinned.applyInterpolation(0, KeyframeInterpolation::Linear);
     check(near(pinned.evaluate(5.0), 62.5), "Linear on the first keyframe keeps the second keyframe's ease in");
 
-    // Changing a keyframe's value keeps its interpolation.
+    // changing a keyframe's value keeps its interpolation
     AnimationCurve kept = ramp();
     kept.applyInterpolation(1, KeyframeInterpolation::EaseIn);
     kept.insertKeyframe(10.0, 200.0);
@@ -107,7 +107,7 @@ void testAutoBezier() {
     smooth.insertKeyframe(1.0, 10.0);
     smooth.insertKeyframe(2.0, 30.0);
     for (size_t i = 0; i < 3; ++i) smooth.applyInterpolation(i, KeyframeInterpolation::AutoBezier);
-    // Middle slope (30 - 0) / 2 = 15; first segment from slope 10 to 15.
+    // middle slope (30 - 0) / 2 = 15; first segment from slope 10 to 15
     check(near(smooth.evaluate(0.5), 4.375), "Auto Bezier: the middle keyframe takes the neighbours' slope (exact value at 0.5 s)");
     const double h = 1e-5;
     const double left = (smooth.evaluate(1.0) - smooth.evaluate(1.0 - h)) / h;
@@ -148,7 +148,7 @@ void testDescribeAndSave() {
     const KeyframeInterpolation commands[] = {KeyframeInterpolation::Linear, KeyframeInterpolation::Bezier,
                                               KeyframeInterpolation::AutoBezier, KeyframeInterpolation::Hold,
                                               KeyframeInterpolation::EaseIn, KeyframeInterpolation::EaseOut};
-    // Each command on the middle keyframe of its own three-keyframe curve.
+    // each command on the middle keyframe of its own three-keyframe curve
     bool allDescribed = true;
     for (const KeyframeInterpolation command : commands) {
         AnimationCurve single = ramp();

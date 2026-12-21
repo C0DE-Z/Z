@@ -59,7 +59,7 @@ void main() {
     float keyed = 1.0 - smoothstep(range, range + soft, hueDistance);
     float chroma = max(max(src.r, src.g), src.b) - min(min(src.r, src.g), src.b);
     keyed *= smoothstep(minimumSaturation / 100.0 * 0.5, minimumSaturation / 100.0 * 0.5 + 0.1, chroma);
-    // Spill: pull the key hue out of what remains.
+    // spill: pull the key hue out of what remains
     vec3 keyColor = hsl2rgb(vec3(keyHue / 360.0, 1.0, 0.5));
     float spill = max(0.0, dot(src.rgb, keyColor) / max(dot(keyColor, keyColor), 1e-4) - 0.5 * luma(src.rgb));
     vec3 c = src.rgb - keyColor * spill * spillSuppression / 100.0 * 0.6;

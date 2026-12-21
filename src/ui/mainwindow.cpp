@@ -4,6 +4,7 @@
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include "ui/launchscreen.h"
+#include "core/apppaths.h"
 #include "core/project.h"
 #include "core/effectmasks.h"
 #include "core/labels.h"
@@ -123,7 +124,7 @@ QString quotedMaskName(const ClipMask& mask) {
 
 }
 
-// Effects shown in Active Effects (object masks and transitions are not).
+// effects shown in active effects (object masks and transitions are not)
 bool MainWindow::isListedEffect(const AppliedEffect& effect) {
     if (effect.pluginId == "object_mask") return false;
     if (const auto* plugin = PluginManager::instance().findPlugin(effect.pluginId)) {
@@ -142,19 +143,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     StartupProgress::report("Starting audio…", 20);
     AudioEngine::instance().setOutputDevice(PreferencesDialog::getAudioOutputDevice().toStdString());
-    if (!AudioEngine::instance().init() || !AudioEngine::instance().status().streamOpen) {
-        // Not fatal: editing and export work; playback runs on the wall clock.
-        const QString reason = QString::fromStdString(AudioEngine::instance().status().error);
-        if (!reason.isEmpty()) qWarning().noquote() << "Audio output unavailable:" << reason;
-        QTimer::singleShot(0, this, [this] {
-            statusBar()->showMessage("Silent playback. Check your audio device in Preferences > Playback. Export is unaffected.", 10000);
-        });
-    }
+    // opening the device is the slowest part of a launch, so it runs while the window is built
+    AudioEngine::instance().initInBackground();
     StartupProgress::report("Loading effects…", 35);
-    QString pluginsPath = QCoreApplication::applicationDirPath() + "/plugins";
-    if (!QDir(pluginsPath).exists() && QDir(QDir::currentPath() + "/plugins").exists()) {
-        pluginsPath = QDir::currentPath() + "/plugins";
-    }
+    const QString pluginsPath = AppPaths::pluginsDirectory();
     PluginManager::instance().createDefaultPlugins(pluginsPath.toStdString());
     PluginManager::instance().scanPluginsDir(pluginsPath.toStdString());
 
@@ -167,11 +159,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     centerLayout->setSpacing(0);
 
     StartupProgress::report("Preparing preview…", 55);
-    // The Program monitor letterboxes the preview at the footage's aspect.
+    // the program monitor letterboxes the preview at the footage's aspect
     programMonitor = new ProgramMonitor(centerWidget);
     glWidget = programMonitor->view();
-    // Keep the GL view alive behind the empty state. The prompt is a sibling,
-    // never painted into the video, exports or a captured still.
+    // keep the gl view alive behind the empty state. the prompt is a sibling,
+    // never painted into the video, exports or a captured still
     auto* previewLayout = new QGridLayout();
     previewLayout->setContentsMargins(0, 0, 0, 0);
     previewLayout->addWidget(programMonitor, 0, 0);
@@ -237,7 +229,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(renderStatsTimer, &QTimer::timeout, this, &MainWindow::updateRenderStats);
     renderStatsTimer->start(125);
 
-    // Autosave and crash recovery.
+    // autosave and crash recovery
     recovery = std::make_unique<RecoveryManager>();
     recoveryAvailable = recovery->beginSession();
     if (!recoveryAvailable) {
@@ -253,6 +245,37 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     autosaveTimer->start();
     lastAutosaveClock.start();
 
+    // decoders that have sat unused give their codec, threads and file handle back.
+    // closing a codec joins its threads, so it happens off the ui thread
+    auto* decoderIdleTimer = new QTimer(this);
+    decoderIdleTimer->setObjectName("decoderIdleTimer");
+    decoderIdleTimer->setInterval(5000);
+    connect(decoderIdleTimer, &QTimer::timeout, this, [this] {
+        if (VideoEngine::instance().awakeDecoderCount() == 0) return;
+        // whatever is under the playhead stays open, so the next scrub after a pause doesnt wait for a reopen
+        std::vector<std::string> visible;
+        for (const auto& track : Project::instance().getTracks()) {
+            if (track.type != TimelineTrackType::Video) continue;
+            for (const auto& clip : track.clips) {
+                if (currentPlayhead >= clip.timelineStart && currentPlayhead <= clip.timelineStart + clip.sourceDuration) {
+                    visible.push_back(clip.mediaId);
+                }
+            }
+        }
+        VideoEngine::instance().keepAwake(visible);
+        backgroundIo->start([] { VideoEngine::instance().sleepIdleDecoders(kDecoderIdleMs); });
+    });
+    decoderIdleTimer->start();
+
+    // waits for the device if it is still opening
+    if (!AudioEngine::instance().init() || !AudioEngine::instance().status().streamOpen) {
+        // not fatal: editing and export work; playback runs on the wall clock
+        const QString reason = QString::fromStdString(AudioEngine::instance().status().error);
+        if (!reason.isEmpty()) qWarning().noquote() << "Audio output unavailable:" << reason;
+        QTimer::singleShot(0, this, [this] {
+            statusBar()->showMessage("Silent playback. Check your audio device in Preferences > Playback. Export is unaffected.", 10000);
+        });
+    }
     statusBar()->showMessage("Ready", 3000);
     updateStatusBar();
     updateSaveStatusLabel();
@@ -261,12 +284,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 }
 
 MainWindow::~MainWindow() {
-    // Stop worker callbacks before members go away (blocks until a callback
-    // in progress has returned).
+    // stop worker callbacks before members go away (blocks until a callback
+    // in progress has returned)
     VideoEngine::instance().setFrameReadyListener({});
     ThumbnailCache::instance().invalidate();
     WaveformCache::instance().invalidate();
-    // Finish any autosave write before the recovery manager goes away.
+    // finish any autosave write before the recovery manager goes away
     if (backgroundIo) backgroundIo->waitForDone();
     if (modelDownloadReply) modelDownloadReply->abort();
     modelDownloadFile.reset();
@@ -319,8 +342,8 @@ private:
     void updateCaptions() {
         if (!search) return;
         const auto full = ShortcutManager::instance().withShortcut("Find commands", "view.commands");
-        // Drop captions and then the visible key hint before Qt sends actions to overflow.
-        // The controls retain their accessible names and shortcut tooltips.
+        // drop captions and then the visible key hint before qt sends actions to overflow.
+        // the controls retain their accessible names and shortcut tooltips
         const int smaller = fontMetrics().horizontalAdvance("Import Save Undo Redo 100% 25% (Quarter) FPS Export ") + 402;
         const int withKey = smaller + fontMetrics().horizontalAdvance(full);
         const int withLabels = withKey + fontMetrics().horizontalAdvance(" Zoom  Preview ") + 2 * UiMetrics::gap;
@@ -382,8 +405,8 @@ void MainWindow::createTransportToolbar() {
 
     layout->addSpacing(8);
 
-    // Tooltips name the action's active shortcut (if any) and follow
-    // changes in Preferences > Shortcuts (see bindShortcutTooltip).
+    // tooltips name the action's active shortcut (if any) and follow
+    // changes in preferences > shortcuts (see bindShortcutTooltip)
     auto makeBtn = [this, transportWidget](VectorIcon::Type iconType, const QString& tooltip, const QString& shortcutId, int width = 30) {
         QPushButton* btn = new QPushButton(transportWidget);
         btn->setIcon(VectorIcon::create(iconType));
@@ -484,9 +507,9 @@ void MainWindow::createTransportToolbar() {
 }
 
 void MainWindow::updateTimecodeDisplay(double time) {
-    // While the user types a time, the field is theirs.
+    // while the user types a time, the field is theirs
     if (!timecodeLabel || timecodeLabel->hasFocus()) return;
-    // Frames at the frame rate of the picture at the playhead.
+    // frames at the frame rate of the picture at the playhead
     timecodeLabel->setText(Timecode::format(time, 1.0 / frameDuration(), timecodeFormat));
 }
 
@@ -637,20 +660,20 @@ void MainWindow::openPreferences(const QString& initialTab) {
 }
 
 void MainWindow::createActions() {
-    importAct = new QAction("&Import Videos...", this);
+    importAct = new QAction("&Import Videos…", this);
     importAct->setIcon(VectorIcon::create(VectorIcon::Type::Import));
     connect(importAct, &QAction::triggered, this, &MainWindow::importVideo);
 
-    openAct = new QAction("&Open Project...", this);
+    openAct = new QAction("&Open Project…", this);
     connect(openAct, &QAction::triggered, this, &MainWindow::openProject);
 
     saveAct = new QAction("&Save Project", this);
     connect(saveAct, &QAction::triggered, this, &MainWindow::saveProject);
 
-    saveAsAct = new QAction("Save Project &As...", this);
+    saveAsAct = new QAction("Save Project &As…", this);
     connect(saveAsAct, &QAction::triggered, this, &MainWindow::saveProjectAs);
 
-    exportAct = new QAction("&Export Video...", this);
+    exportAct = new QAction("&Export Video…", this);
     connect(exportAct, &QAction::triggered, this, &MainWindow::exportVideo);
 
     cutAct = new QAction("Split at Playhead", this);
@@ -668,11 +691,11 @@ void MainWindow::createActions() {
     redoAct = new QAction("Redo", this);
     connect(redoAct, &QAction::triggered, this, [this]() { stepHistory(1); });
 
-    commandSearchAct = new QAction("Find Commands and Panels...", this);
+    commandSearchAct = new QAction("Find Commands and Panels…", this);
     commandSearchAct->setObjectName("commandSearchAction");
     connect(commandSearchAct, &QAction::triggered, this, &MainWindow::showCommandSearch);
 
-    prefAct = new QAction("Preferences...", this);
+    prefAct = new QAction("Preferences…", this);
     prefAct->setIcon(VectorIcon::create(VectorIcon::Type::Settings));
     connect(prefAct, &QAction::triggered, this, [this] { openPreferences(); });
 
@@ -730,7 +753,7 @@ void MainWindow::createActions() {
     zoomFitAct = new QAction("Fit Timeline to Window", this);
     connect(zoomFitAct, &QAction::triggered, this, [this]() { if (timelinePanel) timelinePanel->fitSequence(); });
 
-    // Keep text editing shortcuts local to the focused field.
+    // keep text editing shortcuts local to the focused field
     cutSelectionAct = new QAction("Cut Clips", this);
     connect(cutSelectionAct, &QAction::triggered, this, [this] { runEditCommand("cut"); });
     copyAct = new QAction("Copy Clips", this);
@@ -751,9 +774,9 @@ void MainWindow::createActions() {
     connect(linkAct, &QAction::triggered, this, [this] { runEditCommand("link"); });
     unlinkAct = new QAction("Unlink Clips", this);
     connect(unlinkAct, &QAction::triggered, this, [this] { runEditCommand("unlink"); });
-    speedAct = new QAction("Speed/Duration...", this);
+    speedAct = new QAction("Speed/Duration…", this);
     connect(speedAct, &QAction::triggered, this, [this] { runEditCommand("speed"); });
-    clipAudioAct = new QAction("Clip Volume && Fades...", this);
+    clipAudioAct = new QAction("Clip Volume && Fades…", this);
     connect(clipAudioAct, &QAction::triggered, this, [this] { runEditCommand("volume"); });
     selectionToolAct = new QAction("Selection Tool", this);
     selectionToolAct->setObjectName("selectionToolAction");
@@ -821,7 +844,7 @@ void MainWindow::createActions() {
     connect(frameHoldAct, &QAction::triggered, this, [this] { frameHold(false); });
     insertFrameHoldAct = new QAction("Insert Frame Hold Segment", this);
     connect(insertFrameHoldAct, &QAction::triggered, this, [this] { frameHold(true); });
-    audioGainAct = new QAction("Audio Gain...", this);
+    audioGainAct = new QAction("Audio Gain…", this);
     connect(audioGainAct, &QAction::triggered, this, [this] { audioGainDialog(); });
     snapAct = new QAction("Snap in Timeline", this);
     snapAct->setCheckable(true);
@@ -852,9 +875,9 @@ void MainWindow::createActions() {
     connect(liftAct, &QAction::triggered, this, [this] { liftOrExtract(false); });
     extractAct = new QAction("Extract", this);
     connect(extractAct, &QAction::triggered, this, [this] { liftOrExtract(true); });
-    pasteAttributesAct = new QAction("Paste Attributes...", this);
+    pasteAttributesAct = new QAction("Paste Attributes…", this);
     connect(pasteAttributesAct, &QAction::triggered, this, [this] { pasteAttributesToSelection(); });
-    removeAttributesAct = new QAction("Remove Attributes...", this);
+    removeAttributesAct = new QAction("Remove Attributes…", this);
     connect(removeAttributesAct, &QAction::triggered, this, [this] { removeAttributesFromSelection(); });
     stepFwd5Act = new QAction("Step Forward 5 Frames", this);
     connect(stepFwd5Act, &QAction::triggered, this, [this] { stepFrames(5); });
@@ -878,7 +901,7 @@ void MainWindow::createActions() {
         if (markOut >= 0.0) onTimelineScrubbed(markOut);
         else statusBar()->showMessage("No Out point set.", 2000);
     });
-    exportFrameAct = new QAction("Export Frame...", this);
+    exportFrameAct = new QAction("Export Frame…", this);
     connect(exportFrameAct, &QAction::triggered, this, [this] { exportFrame(); });
     shuttleLeftAct = new QAction("Shuttle Left (play backward, faster each press)", this);
     connect(shuttleLeftAct, &QAction::triggered, this, [this] { shuttle(-1); });
@@ -1051,7 +1074,7 @@ void MainWindow::createMenus() {
     newItemMenu->setObjectName("newItemMenu");
     newTextAct = newItemMenu->addAction("Text", this, [this] { addGeneratorClip(Generators::kText, {}); });
     newTextAct->setObjectName("newTextAction");
-    newItemMenu->addAction("Color Matte...", this, [this] { addColorMatte(); })->setObjectName("newColorMatteAction");
+    newItemMenu->addAction("Color Matte…", this, [this] { addColorMatte(); })->setObjectName("newColorMatteAction");
     newItemMenu->addAction("Black Video", this, [this] {
         QJsonObject settings;
         settings["color"] = "#000000";
@@ -1077,10 +1100,10 @@ void MainWindow::createMenus() {
     adjustment->setObjectName("newAdjustmentAction");
     adjustment->setProperty("shortcutId", "file.adjustment");
     fileMenu->addSeparator();
-    fileMenu->addAction("Import Captions (SRT)...", this, [this] { importCaptions(); })->setObjectName("importCaptionsAction");
-    fileMenu->addAction("Export Captions (SRT)...", this, [this] { exportCaptions(); })->setObjectName("exportCaptionsAction");
-    fileMenu->addAction("Export EDL (CMX 3600)...", this, [this] { exportEdl(); })->setObjectName("exportEdlAction");
-    fileMenu->addAction("Export Markers (CSV)...", this, [this] { exportMarkers(); })->setObjectName("exportMarkersAction");
+    fileMenu->addAction("Import Captions (SRT)…", this, [this] { importCaptions(); })->setObjectName("importCaptionsAction");
+    fileMenu->addAction("Export Captions (SRT)…", this, [this] { exportCaptions(); })->setObjectName("exportCaptionsAction");
+    fileMenu->addAction("Export EDL (CMX 3600)…", this, [this] { exportEdl(); })->setObjectName("exportEdlAction");
+    fileMenu->addAction("Export Markers (CSV)…", this, [this] { exportMarkers(); })->setObjectName("exportMarkersAction");
     fileMenu->addSeparator();
     fileMenu->addAction("Exit", this, &QWidget::close);
 
@@ -1176,7 +1199,7 @@ void MainWindow::createMenus() {
     toolsMenu->addAction(linkedSelectionAct);
 
     QMenu* sequenceMenu = menuBar()->addMenu("&Sequence");
-    QAction* sequenceSettingsAct = sequenceMenu->addAction("Sequence Settings...", this, &MainWindow::openSequenceSettings);
+    QAction* sequenceSettingsAct = sequenceMenu->addAction("Sequence Settings…", this, &MainWindow::openSequenceSettings);
     sequenceSettingsAct->setObjectName("sequenceSettingsAction");
     sequenceMenu->addSeparator();
     auto* preRender = sequenceMenu->addAction("Pre-render Stacked Clips", this, [this] { renderStackedClips(false); });
@@ -1372,15 +1395,23 @@ void MainWindow::createMenus() {
     QMenu* helpMenu = menuBar()->addMenu("&Help");
     helpMenu->addAction("Quick Start", this, &MainWindow::showQuickStart)->setProperty("shortcutId", "help.quick_start");
     helpMenu->addAction(commandSearchAct);
-    helpMenu->addAction("Keyboard Shortcuts...", this, [this] { openPreferences("Shortcuts"); })
+    helpMenu->addAction("Keyboard Shortcuts…", this, [this] { openPreferences("Shortcuts"); })
         ->setProperty("shortcutId", "view.shortcuts");
     helpMenu->addSeparator();
-    helpMenu->addAction("Check for Updates...", this, [this] { checkForUpdates(true); });
-    helpMenu->addAction("&About Z...", this, [this] {
+    helpMenu->addAction("Open Log Folder", this, [this] {
+        const QString log = AppLogging::logFilePath();
+        if (log.isEmpty() || !QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(log).absolutePath()))) {
+            statusBar()->showMessage("Z could not open its log folder.", 6000);
+        }
+    });
+    helpMenu->addAction("Check for Updates…", this, [this] { checkForUpdates(true); });
+    helpMenu->addAction("&About Z…", this, [this] {
         QMessageBox::about(this, "About Z",
             "<h2>Z Video Editor</h2>"
             "<p>Version " + StartupProgress::displayVersion().toHtmlEscaped() + "</p>"
             "<p>Made for experimental video art.</p>"
+            "<p>Free software under the GNU General Public License v3. "
+            "Built with Qt, FFmpeg, OpenCV, PortAudio and SQLite.</p>"
             "<p><a href='https://z.codezey.dev'>z.codezey.dev</a></p>");
     });
 
@@ -1477,7 +1508,7 @@ void MainWindow::refreshTrackList() {
     refreshSelectionControls();
     refreshLibraryTarget();
     updateEditingContext();
-    // Which media the sequence uses may have changed.
+    // which media the sequence uses may have changed
     refreshProjectPanel();
     refreshCustomMaskList();
 }
@@ -1690,7 +1721,7 @@ QString markerTimeText(double seconds) {
 void MainWindow::addMarkerAt(double time) {
     auto& markers = Project::instance().getMarkers();
     time = std::max(0.0, time);
-    // Pressing M on an existing marker opens it.
+    // pressing M on an existing marker opens it
     for (const auto& marker : markers) {
         if (std::abs(marker.time - time) < 1.0 / 60.0) {
             editMarker(QString::fromStdString(marker.id));
@@ -1779,7 +1810,7 @@ void MainWindow::editMarker(const QString& markerId) {
     nameEdit->setFocus();
     if (dialog.exec() != QDialog::Accepted) return;
 
-    // The marker list may have changed while the dialog was open.
+    // the marker list may have changed while the dialog was open
     const auto current = std::find_if(markers.begin(), markers.end(), [&id](const TimelineMarker& m) { return m.id == id; });
     if (current == markers.end()) return;
     if (deleteRequested) {
@@ -1867,7 +1898,7 @@ void MainWindow::duplicateSelectedTrack() {
     copy.name += " copy";
     copy.locked = false;
     copy.targeted = false;
-    // Share media, not clip, effect or link identities.
+    // share media, not clip, effect or link identities
     const std::string suffix = "_dup" + std::to_string(nextId);
     std::map<std::string, std::string> clipIds;
     for (auto& clip : copy.clips) {
@@ -2230,8 +2261,8 @@ void MainWindow::moveSelectionInTime(double delta, const QString& label) {
 }
 
 namespace {
-// Speed ramp presets, as speed points across a clip's source range,
-// multiplied by the dialog's base speed.
+// speed ramp presets, as speed points across a clip's source range,
+// multiplied by the dialog's base speed
 ClipSpeed speedPreset(int preset, double baseSpeed, bool reverse, double sourceStart, double span, const ClipSpeed& current) {
     ClipSpeed speed;
     speed.reverse = reverse;
@@ -2297,7 +2328,7 @@ void MainWindow::setSelectionSpeed() {
             if (!clip.linkId.empty()) videoLinks.insert(clip.linkId);
         }
     }
-    // Selecting two independent streams does not make them a linked pair.
+    // selecting two independent streams does not make them a linked pair
     std::set<std::string> audioIds;
     bool hasLinkedAudio = false;
     bool preservePitch = legacySound && primary->preservePitch;
@@ -2636,8 +2667,8 @@ void MainWindow::togglePlayback() {
         playbackTimer->start(PreviewPacing::wakeIntervalMs(sequenceFrameRate()));
         syncAudioTimeline();
         AudioEngine::instance().setPlayheadTime(currentPlayhead);
-        // Shuttle rates (J/L) other than normal forward play run on the wall
-        // clock without sound.
+        // shuttle rates (J/L) other than normal forward play run on the wall
+        // clock without sound
         const bool normalRate = std::abs(shuttleRate - 1.0) < 1e-9;
         const bool audioOk = normalRate && AudioEngine::instance().start();
         playbackWallClock.restart();
@@ -2664,9 +2695,9 @@ void MainWindow::togglePlayback() {
 
 void MainWindow::syncAudioTimeline() {
     audioSnapshotRevision = editCounter;
-    // The master gain is applied in the device callback: cheap, immediate.
+    // the master gain is applied in the device callback: cheap, immediate
     AudioEngine::instance().setMasterGain(static_cast<float>(Project::instance().getMasterVolume()));
-    // Track and master effect chains.
+    // track and master effect chains
     AudioBusConfig buses = AudioTimeline::buses(Project::instance().getTracks(), Project::instance().masterAudioEffects());
     if (!(buses == lastAudioBuses)) {
         lastAudioBuses = buses;
@@ -2680,7 +2711,7 @@ void MainWindow::syncAudioTimeline() {
 }
 
 void MainWindow::onPlaybackTimer() {
-    // Drive video from audible samples. Fall back to the wall clock if audio stops.
+    // drive video from audible samples. fall back to the wall clock if audio stops
     const qint64 nowMs = playbackWallClock.elapsed();
     const double audioTime = AudioEngine::instance().getPlayheadTime();
     if (!playbackUsesWallClock) {
@@ -2707,7 +2738,7 @@ void MainWindow::onPlaybackTimer() {
     }
 
     if (shuttleRate < 0.0 && currentPlayhead <= loopStart) {
-        // Playing backward (J) reached the start (or the In point).
+        // playing backward (J) reached the start (or the in point)
         if (loopPlayback) {
             currentPlayhead = loopEnd;
             playbackStartPlayhead = loopEnd;
@@ -2779,8 +2810,8 @@ void MainWindow::onPlaybackTimer() {
 void MainWindow::onTimelineScrubbed(double time) {
     lastPlaybackSlot = -1;
     if (isPlaying && std::abs(time - currentPlayhead) > 1e-6) {
-        // A seek while playing (timeline click, jump, frame step): restart
-        // the audio there and re-anchor both clocks.
+        // a seek while playing (timeline click, jump, frame step): restart
+        // the audio there and re-anchor both clocks
         AudioEngine::instance().setPlayheadTime(time);
         playbackWallClock.restart();
         playbackStartPlayhead = time;
@@ -2828,7 +2859,7 @@ void MainWindow::presentTimeline(double time) {
     const ProjectClip* transLeftClip = nullptr;
     const ProjectClip* transRightClip = nullptr;
     const auto& tracks = Project::instance().getTracks();
-    // The last visible video track is in front.
+    // the last visible video track is in front
     for (auto it = tracks.rbegin(); it != tracks.rend(); ++it) {
         if (it->type == TimelineTrackType::Audio || it->hidden) continue;
         for (const auto& trans : it->transitions) {
@@ -2867,7 +2898,7 @@ void MainWindow::presentTimeline(double time) {
                 if (!right) right = nearestRight;
             }
 
-            // A transition into or out of a disabled clip is not shown.
+            // a transition into or out of a disabled clip is not shown
             if (left && right && left->enabled && right->enabled) {
                 double cutPoint = trans.cutTime;
                 double transStart = cutPoint - trans.duration / 2.0;
@@ -2884,7 +2915,7 @@ void MainWindow::presentTimeline(double time) {
         if (activeTrans) break;
 
         for (const auto& c : it->clips) {
-            // Adjustment layers have no picture: they apply to what is below.
+            // adjustment layers have no picture: they apply to what is below
             if (c.enabled && c.generator != Generators::kAdjustment &&
                 time >= c.timelineStart && time < c.timelineStart + c.sourceDuration) {
                 topClip = &c;
@@ -2914,7 +2945,7 @@ void MainWindow::presentTimeline(double time) {
         }
         if (preparingExportFrame || !liveDetectEnabled || detectionScanInProgress || !latestDetectionFrame) return;
         const int interval = liveDetectionIntervalSlider ? liveDetectionIntervalSlider->value() : 200;
-        // A slow inference should finish instead of being cancelled on every tick.
+        // a slow inference should finish instead of being cancelled on every tick
         if (liveInFlight && liveInFlight == detectionGeneration && detectionWorkerTrackClipId == id &&
             std::abs(sourceTime - detectionWorkerTrackSourceTime) <= 1.0) return;
         if (liveDetectionTimer.elapsed() >= interval || detectionWorkerTrackClipId != id) {
@@ -2924,8 +2955,8 @@ void MainWindow::presentTimeline(double time) {
         }
     };
 
-    // Cached pictures bypass source decode and compositing, never the live
-    // detection guides. Paused editing and final output use the originals.
+    // cached pictures bypass source decode and compositing, never the live
+    // detection guides. paused editing and final output use the originals
     if (stackPreview && isPlaying && !preparingExportFrame && !stackRendering &&
         !liveDetectEnabled && !detectionScanInProgress && !VideoEngine::instance().isExportPrefetchEnabled()) {
         const auto* front = activeTrans ? (time < activeTrans->cutTime ? transLeftClip : transRightClip) : topClip;
@@ -2951,7 +2982,7 @@ void MainWindow::presentTimeline(double time) {
         double progress = (time - transStart) / activeTrans->duration;
         progress = std::clamp(progress, 0.0, 1.0);
 
-        // Extrapolate at the edge speed when a transition uses media handles.
+        // extrapolate at the edge speed when a transition uses media handles
         const double localTime1 = pictureSourceTime(*transLeftClip, time, true);
         const double localTime2 = pictureSourceTime(*transRightClip, time, true);
 
@@ -2969,7 +3000,7 @@ void MainWindow::presentTimeline(double time) {
         applyEffectsToRenderer(time, *topTrack, *effectClip, true);
 
         if (BuiltinTransitions::isCodecTransition(activeTrans->pluginId)) {
-            // Use a plain cut until the codec transition cache is ready.
+            // use a plain cut until the codec transition cache is ready
             DatamoshTransition::Request request;
             double windowStart = transStart;
             CodecTransitionState* state = nullptr;
@@ -3029,13 +3060,13 @@ void MainWindow::presentTimeline(double time) {
     } else if (topClip) {
         const double localTime = pictureSourceTime(*topClip, time);
 
-        DecodedVideoFrame frame;
+        std::shared_ptr<const DecodedVideoFrame> decodedFrame;
         const std::string clipKey = topClip->mediaId.empty() ? topClip->id : topClip->mediaId;
         updateCompositeLayers(time, topTrack, topClip, false);
         applyEffectsToRenderer(time, *topTrack, *topClip);
         bool gotFrame = false;
         const bool asyncPlayback = isPlaying && VideoEngine::instance().isAsyncDecodeEnabled();
-        // Export: the async worker decodes ahead; only exact frames are used.
+        // export: the async worker decodes ahead; only exact frames are used
         const bool exportPrefetch = !isPlaying && VideoEngine::instance().isExportPrefetchEnabled() &&
             VideoEngine::instance().isAsyncDecodeEnabled();
         const bool clipCacheable = VideoEngine::instance().isClipCacheable(clipKey);
@@ -3043,7 +3074,8 @@ void MainWindow::presentTimeline(double time) {
         QElapsedTimer syncDecodeTimer;
         auto decodeSynchronously = [&] {
             syncDecodeTimer.start();
-            gotFrame = VideoEngine::instance().getFrame(clipKey, localTime, frame);
+            decodedFrame = VideoEngine::instance().getFramePtr(clipKey, localTime);
+            gotFrame = decodedFrame != nullptr;
             const double ms = syncDecodeTimer.nsecsElapsed() / 1.0e6;
             ++previewFrameStats.synchronous;
             previewFrameStats.synchronousMsTotal += ms;
@@ -3056,12 +3088,17 @@ void MainWindow::presentTimeline(double time) {
             if (cachedFrame) ++previewFrameStats.exact;
             if (!cachedFrame && asyncPlayback) {
                 retryPlaybackSlot = true;
-                // Count an earlier cached frame as late. Never display a future frame.
+                // count an earlier cached frame as late. never display a future frame
                 const double fps = std::max(1.0, VideoEngine::instance().getFps(clipKey));
                 cachedFrame = VideoEngine::instance().tryGetCachedFrameAtOrBefore(clipKey, localTime, 3.0 / fps);
                 if (cachedFrame) ++previewFrameStats.nearest;
             }
-            if (!cachedFrame && exportPrefetch) decodeSynchronously();
+            if (!cachedFrame && exportPrefetch) {
+                // the worker is already on its way to this frame. a second decode here would only race it
+                cachedFrame = VideoEngine::instance().waitForFrame(clipKey, localTime, kExportFrameWaitMs);
+                if (cachedFrame) ++previewFrameStats.exact;
+                else decodeSynchronously();
+            }
             VideoEngine::instance().requestFrameAsync(clipKey, localTime);
         } else {
             decodeSynchronously();
@@ -3069,18 +3106,13 @@ void MainWindow::presentTimeline(double time) {
         if (!cachedFrame && !gotFrame) ++previewFrameStats.missing;
         if (cachedFrame || gotFrame) setPreviewPending(false);
 
-        std::shared_ptr<const DecodedVideoFrame> sharedFrame;
-        if (cachedFrame) {
-            sharedFrame = cachedFrame;
-        } else if (gotFrame) {
-            sharedFrame = std::make_shared<DecodedVideoFrame>(std::move(frame));
-        }
+        std::shared_ptr<const DecodedVideoFrame> sharedFrame = cachedFrame ? cachedFrame : decodedFrame;
 
         if (sharedFrame && sharedFrame->width > 0 && sharedFrame->height > 0 && !sharedFrame->rgbData.empty()) {
             glWidget->updateFrame(sharedFrame);
             updateDetectionFrame(*topClip, localTime, std::move(sharedFrame));
         } else if (!preparingExportFrame && (!asyncPlayback || !clipCacheable)) {
-            // A pending asynchronous frame may still arrive. A failed synchronous read won't.
+            // a pending asynchronous frame may still arrive. a failed synchronous read won't
             showPreviewFailure(clipKey, time);
         }
     } else {
@@ -3214,7 +3246,7 @@ MainWindow::LayerEffectSetup MainWindow::computeLayerEffects(double time, const 
         return p.curve.getKeyframes().empty() ? p.currentVal : p.curve.evaluate(time);
     };
     const std::string mediaId = activeClip->mediaId.empty() ? activeClip->id : activeClip->mediaId;
-    // Shaders use timeline offsets; masks and effect offsets use footage time.
+    // shaders use timeline offsets; masks and effect offsets use footage time
     const double clipTime = std::clamp(time - activeClip->timelineStart, 0.0, activeClip->sourceDuration);
     const double contentTime = std::clamp(activeClip->timeMap().sourceAt(clipTime) - activeClip->sourceStart, 0.0,
                                           activeClip->sourceSpan());
@@ -3222,7 +3254,7 @@ MainWindow::LayerEffectSetup MainWindow::computeLayerEffects(double time, const 
     setup.clipTime = clipTime;
     setup.contentTime = contentTime;
 
-    // Datamosh variants share one packet engine. The stronger value of each setting wins.
+    // datamosh variants share one packet engine. the stronger value of each setting wins
     bool datamoshRequested = false;
     bool datamoshBloomRequested = false;
     double iDrop = 0.0, pDup = 0.0, pDrop = 0.0;
@@ -3230,15 +3262,15 @@ MainWindow::LayerEffectSetup MainWindow::computeLayerEffects(double time, const 
     bool smearEnabled = false;
     double frameMerge = 0.0, frameSmear = 0.0, colorBleed = 0.0, lumaBias = 0.0;
     std::vector<AppliedEffect> shaderEffects;
-    // Decoder-side effects with their mask references, clip ones first.
+    // decoder-side effects with their mask references, clip ones first
     std::vector<AppliedEffect> decoderEffects;
     size_t decoderLayerEffectStart = SIZE_MAX;
 
-    // Clip effects first, then the layer's effects (applied to every clip
-    // on the track). Decoder-side effects from either list go to the decoder.
+    // clip effects first, then the layer's effects (applied to every clip
+    // on the track). decoder-side effects from either list go to the decoder
     const auto processEffect = [&](const AppliedEffect& eff, bool layerEffect) {
         if (!eff.enabled) return;
-        // Clip effects start relative to the clip, layer effects to the timeline.
+        // clip effects start relative to the clip, layer effects to the timeline
         if ((layerEffect ? time : contentTime) + 1e-5 < eff.startOffset) return;
         if (auto* pluginMeta = PluginManager::instance().findPlugin(eff.pluginId)) {
             const QString cat = QString::fromStdString(pluginMeta->category);
@@ -3250,8 +3282,8 @@ MainWindow::LayerEffectSetup MainWindow::computeLayerEffects(double time, const 
         AppliedEffect evaluatedEffect = eff;
         for (auto& param : evaluatedEffect.parameters) {
             param.currentVal = evalParam(param);
-            // The GPU receives the evaluated value. Keeping project curves out
-            // of this transient copy prevents stale global-time evaluation.
+            // the gpu receives the evaluated value. keeping project curves out
+            // of this transient copy prevents stale global-time evaluation
             param.curve = AnimationCurve(param.currentVal);
         }
         auto readParam = [&](size_t index, double fallback) {
@@ -3269,7 +3301,7 @@ MainWindow::LayerEffectSetup MainWindow::computeLayerEffects(double time, const 
             iDrop = std::max(iDrop, std::clamp(readParam(2, 1.0), 0.0, 1.0));
             datamoshBloomRequested = true;
         } else if (transition && eff.pluginId == "optical_smear") {
-            // A transition consumes two input pictures before the normal per-layer source pass.
+            // a transition consumes two input pictures before the normal per-layer source pass
             frameMerge = readParam(0, 0.25);
             frameSmear = readParam(1, 0.1);
             colorBleed = readParam(2, 0.25);
@@ -3294,7 +3326,7 @@ MainWindow::LayerEffectSetup MainWindow::computeLayerEffects(double time, const 
         VideoDecoder::hasEffectiveDatamoshSettings(true, iDrop, pDup, pDupCount, pDrop);
     VideoEngine::instance().setDatamoshing(mediaId, datamoshEnabled, iDrop, pDup, pDupCount, pDrop);
     if (datamoshEnabled && VideoEngine::instance().isAsyncDecodeEnabled()) {
-        // Prefetch while paused to avoid a stall when playback starts.
+        // prefetch while paused to avoid a stall when playback starts
         VideoEngine::instance().requestFrameAsync(mediaId, sourceTime);
     }
     if (datamoshEnabled && !VideoEngine::instance().hasDatamoshPacketSource(mediaId)) {
@@ -3307,8 +3339,8 @@ MainWindow::LayerEffectSetup MainWindow::computeLayerEffects(double time, const 
     }
     VideoEngine::instance().setOpticalSmear(mediaId, smearEnabled, frameMerge, frameSmear, colorBleed, lumaBias);
 
-    // Decoder-side effects are baked into the frame, so the renderer needs the
-    // untouched frame to let their masks restrict them.
+    // decoder-side effects are baked into the frame, so the renderer needs the
+    // untouched frame to let their masks restrict them
     const auto decoderEffectActive = [&](const std::string& id) {
         return (id == "datamosh" && datamoshEnabled) || (id == "datamosh_bloom" && datamoshEnabled) ||
             (id == "optical_smear" && smearEnabled);
@@ -3357,8 +3389,8 @@ void MainWindow::onEffectSelected(const QString& targetId) {
         applyAudioTransitionNearPlayhead(targetId.toStdString());
         return;
     }
-    // The target shown in the browser is the selection, NOT the topmost
-    // composited image at the playhead. Those often differ in a layered edit.
+    // the target shown in the browser is the selection, not the topmost
+    // composited image at the playhead. those often differ in a layered edit
     auto* track = currentLayer();
     if (!track || track->type != TimelineTrackType::Video) {
         statusBar()->showMessage("Select a video clip or track first.", 3500);
@@ -3393,8 +3425,8 @@ void MainWindow::addLibraryEffect(const QString& id, TimelineTrack& track, Proje
     }
     const auto effectId = id.toStdString();
     auto& stack = layerScope ? track.layerEffects : clip->effects;
-    // Opening an effect already on a clip edits it. An explicit drop can
-    // create another instance, as can adding multiple passes to a layer.
+    // opening an effect already on a clip edits it. an explicit drop can
+    // create another instance, as can adding multiple passes to a layer
     const auto previous = std::find_if(stack.begin(), stack.end(), [&](const AppliedEffect& effect) {
         return !dropped && !layerScope && effect.pluginId == effectId;
     });
@@ -3454,8 +3486,8 @@ AppliedEffect* MainWindow::effectForEdit(const QString& key) {
     for (auto& effect : *stack) {
         if (effect.instanceId == id) return &effect;
     }
-    // Legacy callers that know only the plugin ID. The Inspector always
-    // sends the instance key when one is available.
+    // legacy callers that know only the plugin id. the inspector always
+    // sends the instance key when one is available
     for (auto& effect : *stack) {
         if (effect.pluginId == id) return &effect;
     }
@@ -3467,8 +3499,8 @@ void MainWindow::onActiveEffectSelected(QListWidgetItem* item) {
     QString key = item->data(Qt::UserRole + 1).toString();
     if (key.isEmpty()) key = item->data(Qt::UserRole).toString();
     if (const auto* effect = effectForEdit(key)) {
-        // Inspecting a layer is UI-only. The compositor, not this selection,
-        // determines the frontmost stack and evaluates it at the playhead.
+        // inspecting a layer is UI-only. the compositor, not this selection,
+        // determines the frontmost stack and evaluates it at the playhead
         inspectorPanel->loadEffect(key, effect->parameters, currentPlayhead, effectLabel(*effect));
     }
 }
@@ -3571,8 +3603,8 @@ const std::vector<AppliedEffect>* MainWindow::activeEffects() const {
     return nullptr;
 }
 
-// The layer being edited: the track of the selected clip, else the selected
-// video track.
+// the layer being edited: the track of the selected clip, else the selected
+// video track
 TimelineTrack* MainWindow::currentLayer() {
     if (const ProjectClip* clip = currentClip()) {
         for (auto& track : Project::instance().getTracks()) {
@@ -3632,7 +3664,7 @@ AppliedEffect MainWindow::createEffectTemplate(const QString& effectId) const {
     AppliedEffect effect;
     effect.instanceId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     effect.pluginId = effectId.toStdString();
-    // The renderer and saved keyframes rely on this parameter order.
+    // the renderer and saved keyframes rely on this parameter order
     const auto parameter = [](const std::string& name, const std::string& label, double minimum, double maximum,
                               double initial, bool isBool = false) {
         return ShaderParameter{name, label, minimum, maximum, initial, initial, isBool, AnimationCurve(initial)};
@@ -3746,7 +3778,7 @@ bool MainWindow::addTransitionAtCut(int trackIndex, double time, const QString& 
 }
 
 std::vector<std::pair<std::string, float>> MainWindow::transitionUniformValues(const ProjectTransition& transition) const {
-    // Use current plugin parameters, not a potentially stale saved list.
+    // use current plugin parameters, not a potentially stale saved list
     std::vector<std::pair<std::string, float>> values;
     const ShaderPlugin* plugin = PluginManager::instance().findPlugin(transition.pluginId);
     if (!plugin) return values;
@@ -3773,8 +3805,8 @@ bool MainWindow::codecTransitionRequest(const ProjectTransition& transition, con
     request.style = transition.pluginId == "datamosh_bloom_transition" ? DatamoshTransition::Style::Bloom : DatamoshTransition::Style::Melt;
     request.leftPath = QString::fromStdString(left.filePath);
     request.rightPath = QString::fromStdString(right.filePath);
-    // Each side's footage comes through its clip's time map: the window's
-    // source range, the average speed across it and the direction.
+    // each side's footage comes through its clip's time map: the window's
+    // source range, the average speed across it and the direction
     const auto sourceWindow = [](const ProjectClip& clip, double t0, double t1, double& start, double& speed, bool& reverse) {
         const double a = clip.sourceAtTimeline(t0);
         const double b = clip.sourceAtTimeline(t1);
@@ -3883,7 +3915,7 @@ void MainWindow::editTransition(int trackIndex, int transIndex) {
         }
         return nullptr;
     };
-    // Preview inside the transition while editing.
+    // preview inside the transition while editing
     if (currentPlayhead < original.cutTime - original.duration / 2.0 || currentPlayhead >= original.cutTime + original.duration / 2.0) {
         onTimelineScrubbed(original.cutTime);
     }
@@ -3935,7 +3967,7 @@ void MainWindow::editTransition(int trackIndex, int transIndex) {
         if (timelinePanel) timelinePanel->update();
         onTimelineScrubbed(currentPlayhead);
     };
-    // Builds one control per parameter of the selected transition type.
+    // builds one control per parameter of the selected transition type
     std::function<void()> rebuildParams;
     rebuildParams = [&, refreshPreview]() {
         while (paramsForm->count() > 0) {
@@ -3955,7 +3987,7 @@ void MainWindow::editTransition(int trackIndex, int transIndex) {
         const ShaderPlugin* plugin = transition ? PluginManager::instance().findPlugin(transition->pluginId) : nullptr;
         description->setText(plugin ? QString::fromStdString(plugin->description) : QString("This transition type is not installed."));
         if (!plugin) return;
-        // Stored values by name; parameters the type doesn't have are dropped.
+        // stored values by name; parameters the type doesn't have are dropped
         std::vector<ShaderParameter> merged = plugin->parameters;
         for (auto& param : merged) {
             for (const auto& stored : transition->parameters) {
@@ -4017,7 +4049,7 @@ void MainWindow::editTransition(int trackIndex, int transIndex) {
     ProjectTransition* transition = current();
     if (!transition) return;
     const ProjectTransition edited = *transition;
-    // One undo step holding the state from before the dialog.
+    // one undo step holding the state from before the dialog
     *transition = original;
     if (accepted) {
         AppState::instance().pushUndoState();
@@ -4042,8 +4074,8 @@ void MainWindow::updateTransitionStatusLabels() {
             }
             auto it = codecTransitions.find(DatamoshTransition::cacheKey(request));
             if (it == codecTransitions.end()) {
-                // Render as soon as the transition exists (or changes), not
-                // only when the playhead reaches it.
+                // render as soon as the transition exists (or changes), not
+                // only when the playhead reaches it
                 if (!updatingTransitionLabels) {
                     updatingTransitionLabels = true;
                     ensureCodecTransition(request);
@@ -4064,8 +4096,8 @@ void MainWindow::updateTransitionStatusLabels() {
 }
 
 bool MainWindow::prepareCodecTransitionsForExport() {
-    // Every datamosh transition must be rendered before export starts, so
-    // the export shows exactly what the preview shows.
+    // every datamosh transition must be rendered before export starts, so
+    // the export shows exactly what the preview shows
     std::vector<QString> keys;
     for (const auto& track : Project::instance().getTracks()) {
         if (track.type == TimelineTrackType::Audio || track.hidden) continue;
@@ -4078,7 +4110,7 @@ bool MainWindow::prepareCodecTransitionsForExport() {
             if (!left || !right || !codecTransitionRequest(transition, *left, *right, request, windowStart)) continue;
             if (CodecTransitionState* state = ensureCodecTransition(request)) {
                 if (state->stage == CodecTransitionState::Stage::Failed) {
-                    // Retry once for the export (the source may be back).
+                    // retry once for the export (the source may be back)
                     const QString key = state->key;
                     codecTransitions.erase(key);
                     ensureCodecTransition(request);
@@ -4151,7 +4183,7 @@ void MainWindow::ensureTrackedSubjectRefs(ProjectClip& clip) {
         return EffectMasks::findRef(effect, EffectMasks::kTrackedSubjects) != nullptr;
     });
     if (anyTracked) return;
-    // Seed shader effects only when no explicit subject references exist.
+    // seed shader effects only when no explicit subject references exist
     for (auto& effect : clip.effects) {
         if (BuiltinEffects::isDecoderEffect(effect.pluginId) || !isListedEffect(effect)) continue;
         EffectMasks::setRef(effect, EffectMasks::kTrackedSubjects, true, false);
@@ -4182,7 +4214,7 @@ QString MainWindow::effectRegionKey(const AppliedEffect& effect, const MaskOwner
         ? EffectMasks::findRef(effect, EffectMasks::kTrackedSubjects) : nullptr;
     if (refs.empty()) {
         if (!tracked) return "whole";
-        // Shown as the subjects the effect actually covers after Detect's Invert.
+        // shown as the subjects the effect actually covers after detect's invert
         const bool outside = tracked->outside != trackedMaskInverted(*owner.clip);
         return outside ? "tracked:out" : "tracked:in";
     }
@@ -4230,7 +4262,7 @@ void MainWindow::populateEffectRegionCombo(QComboBox* combo, const AppliedEffect
     const QString trackName = layer ? QString::fromStdString(layer->name) : QString("this track");
 
     if (key == "custom") {
-        // Several masks: shown as they are; edit them in the Masks panel.
+        // several masks: shown as they are; edit them in the masks panel
         add("Masks: " + effectRegionSummary(effect, owner), "custom",
             "Limited by several masks. Choose one option here to replace them, or edit them in the Masks panel.", false);
     }
@@ -4281,8 +4313,8 @@ void MainWindow::populateEffectRegionCombo(QComboBox* combo, const AppliedEffect
     }
     const QString tooltip = QString("Applies to %1").arg(effectRegionSummary(effect, owner));
 
-    // Rebuild only when something changed, and never under an open popup
-    // (mask edits and playback refresh these rows often).
+    // rebuild only when something changed, and never under an open popup
+    // (mask edits and playback refresh these rows often)
     QString signature = key + QLatin1Char('\n') + tooltip;
     for (const Entry& entry : entries) {
         signature += QString("\n%1|%2|%3|%4|%5").arg(entry.text, entry.key).arg(entry.enabled).arg(entry.separator).arg(entry.swatch);
@@ -4358,8 +4390,8 @@ void MainWindow::refreshActiveEffectsList() {
         item->setData(Qt::UserRole + 1, instanceId);
         item->setData(Qt::UserRole + 2, name);
 
-        // Each row: the effect, and where it applies (the clip, a mask, the
-        // tracked subjects or the whole layer) as a dropdown.
+        // each row: the effect, and where it applies (the clip, a mask, the
+        // tracked subjects or the whole layer) as a dropdown
         auto* row = new QWidget(activeEffectsList);
         row->setObjectName("activeEffectRow");
         row->setAttribute(Qt::WA_TranslucentBackground);
@@ -4393,7 +4425,7 @@ void MainWindow::refreshActiveEffectsList() {
         layout->addWidget(label, 2);
         layout->addWidget(combo, 3);
         populateEffectRegionCombo(combo, eff, owner);
-        // Apply after the combo's signal returns: the change rebuilds this list.
+        // apply after the combo's signal returns: the change rebuilds this list
         connect(combo, qOverload<int>(&QComboBox::activated), this, [this, combo, instanceId](int) {
             const QString key = combo->currentData().toString();
             QMetaObject::invokeMethod(this, [this, instanceId, key] { setEffectRegion(instanceId, key); },
@@ -4445,7 +4477,7 @@ void MainWindow::setEffectRegion(const QString& instanceId, const QString& key) 
     if (key.startsWith("in:") || key.startsWith("out:")) {
         refs.push_back({key.section(':', 1).toStdString(), key.startsWith("out:")});
     } else if (key.startsWith("tracked:")) {
-        // Stored relative to Detect's Invert so the choice is what is seen.
+        // stored relative to detect's invert so the choice is what is seen
         const bool invert = owner.clip && trackedMaskInverted(*owner.clip);
         refs.push_back({EffectMasks::kTrackedSubjects, (key == "tracked:out") != invert});
         turnSubjectMaskOn = owner.clip && !trackedMaskOn(*owner.clip) && applyMaskCheck;
@@ -4476,9 +4508,9 @@ void MainWindow::moveEffectToLayer(const QString& instanceId) {
     AppState::instance().pushUndoState();
     AppliedEffect effect = std::move(*it);
     clip->effects.erase(it);
-    // Clip masks do not exist on the layer; the effect covers everything.
+    // clip masks do not exist on the layer; the effect covers everything
     effect.maskRefs.clear();
-    // Clip effects start on the clip's footage, layer effects on the timeline.
+    // clip effects start on the clip's footage, layer effects on the timeline
     effect.startOffset = effect.startOffset > 1e-9 ? clip->timelineAtContent(effect.startOffset) : 0.0;
     effect.startBeforeIn.reset();
     const QString name = effectDisplayNameForId(QString::fromStdString(effect.pluginId));
@@ -4514,7 +4546,7 @@ void MainWindow::moveEffectToClip(const QString& instanceId) {
     AppliedEffect effect = std::move(*it);
     layer->layerEffects.erase(it);
     effect.maskRefs.clear();
-    // Layer effects start on the timeline; clip effects on the clip's footage.
+    // layer effects start on the timeline; clip effects on the clip's footage
     effect.startBeforeIn.reset();
     effect.startOffset = effect.startOffset > clip->timelineStart + 1e-9
         ? std::clamp(clip->contentAtTimeline(std::min(effect.startOffset, clip->timelineStart + clip->sourceDuration)),
@@ -4580,7 +4612,7 @@ void MainWindow::exportVideo() {
     }
     if (!prepareCodecTransitionsForExport()) return;
     refreshAutoSequenceSize();
-    // Exports run the GPU and encoder hard; snapshot unsaved work first.
+    // exports run the gpu and encoder hard; snapshot unsaved work first
     runAutosave(QStringLiteral("export"));
     QString exportMediaId;
     for (const auto& track : Project::instance().getTracks()) {
@@ -4609,7 +4641,7 @@ QString MainWindow::prepareExportFrame(double time, const std::function<bool()>&
     QScopedValueRollback<QSize> target(exportCanvas, canvas.isEmpty() ? sequenceFrameSize() : canvas);
     latestDetectionFrame.reset();
     exportLayerError.clear();
-    // Pre-rendering does not move the timeline, inspector or audio clock.
+    // pre-rendering does not move the timeline, inspector or audio clock
     if (stackRendering) presentTimeline(time);
     else onTimelineScrubbed(time);
     if (!exportLayerError.isEmpty()) return exportLayerError;

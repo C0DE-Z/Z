@@ -20,7 +20,7 @@ class QLabel;
 class QToolButton;
 class MotionPanel;
 
-// Property -1 denotes the time ruler.
+// property -1 denotes the time ruler
 class KeyframeLane : public QWidget {
 public:
     KeyframeLane(MotionPanel* panel, int property);
@@ -48,7 +48,7 @@ private:
     double pressedTime = 0.0;
 };
 
-// Display positions in pixels but emit normalized coordinates.
+// display positions in pixels but emit normalized coordinates
 class MotionPanel : public QWidget {
     Q_OBJECT
 public:
@@ -56,21 +56,21 @@ public:
 
     explicit MotionPanel(QWidget* parent = nullptr);
 
-    // Use content seconds for the playhead and lane width.
+    // use content seconds for the playhead and lane width
     void setClip(const ClipTransform* transform, double contentTime, double contentSpan, QSize frameSize,
                  QSize sourceSize, const QString& clipName, bool reversed = false);
     bool hasClip() const { return clipShown; }
     bool directManipulationOn() const;
     void setDirectManipulation(bool on);
 
-    // Selected keyframes in all lanes.
+    // selected keyframes in all lanes
     KeyRefs selectedKeys() const;
     void setSelectedKeys(const KeyRefs& keys);
-    // What the lanes' context menu does with the selected keyframes.
+    // what the lanes' context menu does with the selected keyframes
     void applyToSelection(KeyframeInterpolation command);
     void deleteSelection();
     QWidget* laneWidget(int property) const;
-    // Where a keyframe at `contentTime` sits in its lane (lane coordinates).
+    // where a keyframe at `contentTime` sits in its lane (lane coordinates)
     QPoint lanePoint(int property, double contentTime) const;
 
 signals:
@@ -123,8 +123,8 @@ private:
     bool updating = false;
     bool clipShown = false;
 
-    // Lanes: copies of the keyframes shown, the clip's length, the playhead
-    // (content seconds), the selection and a drag in progress.
+    // lanes: copies of the keyframes shown, the clip's length, the playhead
+    // (content seconds), the selection and a drag in progress
     std::array<AnimationCurve, ClipTransform::PropertyCount> laneCurves;
     const ClipTransform* shownTransform = nullptr;
     double span = 0.0;
@@ -139,8 +139,8 @@ private:
     bool isSelected(int property, double time) const;
     void select(int property, double time, bool add, bool toggle);
     void clearSelection();
-    // Moves the drag preview so the pressed keyframe lands at pressedTime +
-    // delta (snapped to the playhead, kept inside the clip).
+    // moves the drag preview so the pressed keyframe lands at pressedTime +
+    // delta (snapped to the playhead, kept inside the clip)
     void dragTo(double delta, double pressedTime, double pixelsPerSecond);
     void finishDrag();
     void showKeyMenu(const QPoint& globalPos);

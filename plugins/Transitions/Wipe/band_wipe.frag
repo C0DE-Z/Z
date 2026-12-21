@@ -17,8 +17,8 @@ uniform float bands;
 uniform float vertical;
 uniform float softness;
 
-// Weight of B for a reveal driven by `value` (0..1 over the frame): B where
-// value is below the moving edge. Exactly A at progress 0, B at progress 1.
+// weight of B for a reveal driven by `value` (0..1 over the frame): B where
+// value is below the moving edge. exactly A at progress 0, B at progress 1
 float reveal(float value, float soft) {
     float s = max(soft, 1e-4);
     float edge = mix(-s, 1.0 + s, progress);

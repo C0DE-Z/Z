@@ -1,7 +1,7 @@
 #ifndef AUDIOTRANSITIONS_H
 #define AUDIOTRANSITIONS_H
 
-// Project files store these IDs. Crossfades use media handles on both sides of a cut.
+// project files store these IDs. crossfades use media handles on both sides of a cut
 
 #include <algorithm>
 #include <cmath>
@@ -51,7 +51,7 @@ inline bool isAudio(const std::string& id) {
 inline constexpr const char* kDefaultId = "audio_constant_power";
 inline constexpr double kDefaultDuration = 1.0; // seconds
 
-// Gain of the outgoing clip at progress p (0 = start of the transition, 1 = end).
+// gain of the outgoing clip at progress p (0 = start of the transition, 1 = end)
 inline double outgoing(Curve curve, double p) {
     p = std::clamp(p, 0.0, 1.0);
     switch (curve) {
@@ -60,7 +60,7 @@ inline double outgoing(Curve curve, double p) {
     case Curve::ConstantGain:
         return 1.0 - p;
     case Curve::Exponential: {
-        // 60 dB of decay over the transition, offset so it ends at silence.
+        // 60 dB of decay over the transition, offset so it ends at silence
         constexpr double kFloor = 0.001;
         return (std::pow(kFloor, p) - kFloor) / (1.0 - kFloor);
     }
@@ -68,7 +68,7 @@ inline double outgoing(Curve curve, double p) {
     return 1.0 - p;
 }
 
-// Gain of the incoming clip at progress p: the mirror image of the outgoing curve.
+// gain of the incoming clip at progress p: the mirror image of the outgoing curve
 inline double incoming(Curve curve, double p) {
     return outgoing(curve, 1.0 - std::clamp(p, 0.0, 1.0));
 }

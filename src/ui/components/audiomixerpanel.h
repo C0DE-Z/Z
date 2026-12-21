@@ -17,25 +17,25 @@ class QTimer;
 class QToolButton;
 class MixerMeter;
 
-// Group each gesture as one undo step. The receiver handles mute and solo.
+// group each gesture as one undo step. the receiver handles mute and solo
 class AudioMixerPanel : public QWidget {
     Q_OBJECT
 public:
     explicit AudioMixerPanel(QWidget* parent = nullptr);
 
-    // Shows the project's tracks: rebuilds the strips when tracks were added,
-    // removed or reordered, otherwise updates names, colours and values.
+    // shows the project's tracks: rebuilds the strips when tracks were added,
+    // removed or reordered, otherwise updates names, colours and values
     void refresh();
-    // Live peaks from the audio engine (linear): per track index, master L/R.
+    // live peaks from the audio engine (linear): per track index, master L/R
     void setMeterLevels(const std::array<float, 32>& trackPeaks, float masterLeft, float masterRight, bool clipped);
-    // Ends a pending wheel / keyboard gesture now (before an undo, in tests).
+    // ends a pending wheel / keyboard gesture now (before an undo, in tests)
     void finishGesture();
     bool gestureInProgress() const { return gestureActive; }
-    // The last loudness measurement of the sequence (shown under the master).
+    // the last loudness measurement of the sequence (shown under the master)
     void setLoudnessReadout(const QString& text, const QString& details);
     QString loudnessReadout() const;
 
-    // The controls of a track's strip (nullptr when the track has no strip).
+    // the controls of a track's strip (nullptr when the track has no strip)
     QSlider* volumeFader(int trackIndex) const;
     QDial* panKnob(int trackIndex) const;
     QToolButton* muteButton(int trackIndex) const;
@@ -44,7 +44,7 @@ public:
     QSlider* masterFader() const { return masterFaderSlider; }
     int stripCount() const { return static_cast<int>(strips.size()); }
 
-    // Fader positions are tenths of a dB; the bottom is silence (−∞).
+    // fader positions are tenths of a dB; the bottom is silence (−∞)
     static constexpr int kMinDbTenths = -600;
     static constexpr int kMaxDbTenths = 120;
     static double gainFromTenths(int tenths);
@@ -56,9 +56,9 @@ signals:
     void editFinished();
     void trackToggleRequested(int trackIndex, const QString& what); // "mute", "solo"
     void trackSelected(int trackIndex);
-    // "LUFS" under the master: measure the sequence (or In to Out).
+    // "LUFS" under the master: measure the sequence (or in to out)
     void loudnessRequested();
-    // "FX" on a strip: edit that track's audio effects (-1: the master's).
+    // "FX" on a strip: edit that track's audio effects (-1: the master's)
     void effectsRequested(int trackIndex);
 
 protected:
@@ -92,8 +92,8 @@ private:
     QLabel* loudnessLabel = nullptr;
     QToolButton* masterEffects = nullptr;
 
-    // Pan knobs are dragged relatively (up / right turns right; Shift for
-    // fine steps), so a click never makes the pan jump to the pointer.
+    // pan knobs are dragged relatively (up / right turns right; shift for
+    // fine steps), so a click never makes the pan jump to the pointer
     QDial* dialDragging = nullptr;
     QPoint dialDragOrigin;
     int dialDragStartValue = 0;

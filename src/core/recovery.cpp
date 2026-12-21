@@ -196,7 +196,7 @@ bool RecoveryManager::processAlive(qint64 pid, qint64 startedMs) {
     if (!process) return false;
     bool alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
     if (alive && startedMs > 0) {
-        // Same PID reused by an unrelated process?
+        // same pid reused by an unrelated process?
         FILETIME creation, exitTime, kernel, user;
         if (GetProcessTimes(process, &creation, &exitTime, &kernel, &user)) {
             ULARGE_INTEGER value;

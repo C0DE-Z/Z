@@ -1,7 +1,7 @@
 #ifndef EFFECTMASKS_H
 #define EFFECTMASKS_H
 
-// Keep inactive mask references so re-enabling a mask restores its assignments.
+// keep inactive mask references so re-enabling a mask restores its assignments
 
 #include "core/project.h"
 
@@ -12,7 +12,7 @@
 
 namespace EffectMasks {
 
-// Tracked subjects are a fallback only when no explicit mask applies.
+// tracked subjects are a fallback only when no explicit mask applies
 inline const std::string kTrackedSubjects = "@tracked";
 
 inline bool isEffectMask(const ClipMask& mask) {
@@ -30,8 +30,8 @@ inline const EffectMaskRef* findRef(const AppliedEffect& effect, const std::stri
     return it != effect.maskRefs.end() ? &*it : nullptr;
 }
 
-// The references that currently limit the effect (enabled effect masks that
-// exist), in mask-list order: the order the masks combine in.
+// the references that currently limit the effect (enabled effect masks that
+// exist), in mask-list order: the order the masks combine in
 inline std::vector<EffectMaskRef> activeRefs(const AppliedEffect& effect, const std::vector<ClipMask>& masks) {
     std::vector<EffectMaskRef> refs;
     for (const ClipMask& mask : masks) {
@@ -41,7 +41,7 @@ inline std::vector<EffectMaskRef> activeRefs(const AppliedEffect& effect, const 
     return refs;
 }
 
-// Adds, updates or removes the effect's reference to a mask.
+// adds, updates or removes the effect's reference to a mask
 inline void setRef(AppliedEffect& effect, const std::string& maskId, bool use, bool outside) {
     auto& refs = effect.maskRefs;
     const auto it = std::find_if(refs.begin(), refs.end(), [&maskId](const EffectMaskRef& ref) { return ref.maskId == maskId; });
@@ -58,7 +58,7 @@ inline void setRef(AppliedEffect& effect, const std::string& maskId, bool use, b
 
 enum class Usage { None, Inside, Outside, Mixed };
 
-// How the effects use one mask: not at all, all inside, all outside, or mixed.
+// how the effects use one mask: not at all, all inside, all outside, or mixed
 inline Usage usage(const std::vector<AppliedEffect>& effects, const std::string& maskId, int* users = nullptr) {
     int inside = 0;
     int outside = 0;
@@ -71,13 +71,13 @@ inline Usage usage(const std::vector<AppliedEffect>& effects, const std::string&
     return inside > 0 ? Usage::Inside : Usage::Outside;
 }
 
-// With no effects yet, the first effect inherits the mask.
+// with no effects yet, the first effect inherits the mask
 inline bool usedByAll(const std::vector<AppliedEffect>& effects, const std::string& maskId) {
     return std::all_of(effects.begin(), effects.end(),
         [&maskId](const AppliedEffect& effect) { return findRef(effect, maskId) != nullptr; });
 }
 
-// Inherit masks shared by all effects, or all effect masks for the first effect.
+// inherit masks shared by all effects, or all effect masks for the first effect
 inline std::vector<EffectMaskRef> inheritedRefs(const std::vector<AppliedEffect>& effects, const std::vector<ClipMask>& masks) {
     std::vector<EffectMaskRef> refs;
     for (const ClipMask& mask : masks) {
@@ -106,14 +106,14 @@ inline bool inherits(const std::vector<const AppliedEffect*>& effects, const std
     return true;
 }
 
-// A new effect mask starts out limiting every effect (inside, or outside when
-// the mask's default is "effects off").
+// a new effect mask starts out limiting every effect (inside, or outside when
+// the mask's default is "effects off")
 inline void useInAll(std::vector<AppliedEffect>& effects, const ClipMask& mask) {
     if (!isEffectMask(mask)) return;
     for (AppliedEffect& effect : effects) setRef(effect, mask.id, true, mask.excludeRegion);
 }
 
-// Every reference to the mask switches to one polarity.
+// every reference to the mask switches to one polarity
 inline void setPolarity(std::vector<AppliedEffect>& effects, const std::string& maskId, bool outside) {
     for (AppliedEffect& effect : effects) {
         for (EffectMaskRef& ref : effect.maskRefs) {
@@ -126,7 +126,7 @@ inline void removeMask(std::vector<AppliedEffect>& effects, const std::string& m
     for (AppliedEffect& effect : effects) setRef(effect, maskId, false, false);
 }
 
-// A duplicated mask is used by the same effects, the same way.
+// a duplicated mask is used by the same effects, the same way
 inline void copyMask(std::vector<AppliedEffect>& effects, const std::string& fromId, const std::string& toId) {
     for (AppliedEffect& effect : effects) {
         if (const EffectMaskRef* ref = findRef(effect, fromId)) {
@@ -136,7 +136,7 @@ inline void copyMask(std::vector<AppliedEffect>& effects, const std::string& fro
     }
 }
 
-// Masks were given new ids (a copied clip or track): references follow.
+// masks were given new ids (a copied clip or track): references follow
 inline void renameMasks(std::vector<AppliedEffect>& effects, const std::map<std::string, std::string>& newIds) {
     for (AppliedEffect& effect : effects) {
         for (EffectMaskRef& ref : effect.maskRefs) {
@@ -146,7 +146,7 @@ inline void renameMasks(std::vector<AppliedEffect>& effects, const std::map<std:
     }
 }
 
-// Legacy files store targets on masks. Empty targets meant all effects.
+// legacy files store targets on masks. empty targets meant all effects
 inline void migrateLegacyTargets(std::vector<AppliedEffect>& effects, const ClipMask& mask,
     const std::vector<std::string>& targets) {
     if (!isEffectMask(mask)) return;

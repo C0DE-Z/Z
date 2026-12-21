@@ -1,7 +1,7 @@
 #ifndef WAVEFORMCACHE_H
 #define WAVEFORMCACHE_H
 
-// Peaks are per-channel sample amplitudes in source time. UI lookups never decode.
+// peaks are per-channel sample amplitudes in source time. ui lookups never decode
 
 #include <QObject>
 #include <QString>
@@ -29,14 +29,14 @@ public:
     int rate() const { return rate_; }
     int channels() const { return channels_; } // 1: mono (one lane), 2: left/right
     bool complete() const { return complete_.load(std::memory_order_acquire); }
-    // Source seconds decoded so far.
+    // source seconds decoded so far
     double readySeconds() const;
     double durationSeconds() const { return complete() ? duration_ : 0.0; }
 
-    // Channel -1 combines both lanes. Times are in source seconds.
+    // channel -1 combines both lanes. times are in source seconds
     bool range(double from, double to, int channel, float& low, float& high) const;
 
-    // Builder interface (the decoding worker only).
+    // builder interface (the decoding worker only)
     void addFrames(const float* stereo, int frames, float monoScale);
     void finish();
     bool full() const;
@@ -53,7 +53,7 @@ private:
     std::array<std::vector<int16_t>, kLevels> data_;   // [bucket][channel][low, high]
     std::array<std::atomic<int64_t>, kLevels> ready_{}; // complete buckets per level
     std::atomic<bool> complete_{false};
-    // Builder state.
+    // builder state
     int64_t framesSeen_ = 0;
     int pending_ = 0;                                   // frames in the open level-0 bucket
     std::array<float, 4> open_{};                       // low/high per channel
@@ -66,21 +66,21 @@ class WaveformCache : public QObject {
 public:
     static WaveformCache& instance();
 
-    // Peaks of a media file; the first request queues it for decoding.
-    // nullptr until decoding has started (or when the file has no audio).
+    // peaks of a media file; the first request queues it for decoding.
+    // nullptr until decoding has started (or when the file has no audio)
     std::shared_ptr<const WaveformPeaks> peaks(const std::string& path, bool queueMissing = true);
-    // 0..1 while decoding, 1 when done, -1 when the file has no usable audio.
+    // 0..1 while decoding, 1 when done, -1 when the file has no usable audio
     double progress(const std::string& path) const;
-    // Detach a restored source or all sources; active workers keep their old entries until cancelled.
+    // detach a restored source or all sources; active workers keep their old entries until cancelled
     void invalidate(const std::string& path = {});
-    // Stops the workers (application exit); later requests are ignored.
+    // stops the workers (application exit); later requests are ignored
     void shutdown();
 
-    // Test hook: blocks until every queued file is decoded (or timeout).
+    // test hook: blocks until every queued file is decoded (or timeout)
     bool waitIdle(int timeoutMs);
 
 signals:
-    // A file's peaks grew or completed (queued to the GUI thread, throttled).
+    // a file's peaks grew or completed (queued to the gui thread, throttled)
     void updated(const QString& path);
 
 private:

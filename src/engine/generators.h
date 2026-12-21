@@ -1,7 +1,7 @@
 #ifndef GENERATORS_H
 #define GENERATORS_H
 
-// Adjustment layers affect the stack below them and have no image of their own.
+// adjustment layers affect the stack below them and have no image of their own
 
 #include <QImage>
 #include <QJsonObject>
@@ -24,15 +24,15 @@ inline constexpr const char* kShape = "shape";
 
 bool isGenerator(const std::string& id);
 QString displayName(const std::string& id);
-// A clip name for a new generator clip ("Text: Hello", "Color Matte").
+// a clip name for a new generator clip ("Text: Hello", "Color Matte")
 QString clipName(const std::string& id, const QJsonObject& settings);
 QJsonObject defaultSettings(const std::string& id);
-// Whether the picture changes over time (countdown, rolling/crawling text).
+// whether the picture changes over time (countdown, rolling/crawling text)
 bool isAnimated(const std::string& id, const QJsonObject& settings);
 
-// Top-down straight RGBA. Measure contentTime from the in-point.
+// top-down straight rgba. measure contentTime from the in-point
 QImage renderImage(const std::string& id, const QJsonObject& settings, double contentTime, double clipDuration, QSize size);
-// The same as a decoder-layout frame, cached (a few recent frames).
+// the same as a decoder-layout frame, cached (a few recent frames)
 std::shared_ptr<const DecodedVideoFrame> renderFrame(const std::string& id, const QJsonObject& settings,
                                                      double contentTime, double clipDuration, QSize size);
 DecodedVideoFrame toFrame(const QImage& image, double timestamp);

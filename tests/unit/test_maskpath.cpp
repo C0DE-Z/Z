@@ -89,14 +89,14 @@ void testInsertPointPreservesStraightAndCurvedSegments() {
     Z_REQUIRE(index == 1 && points.size() == 5);
     Z_REQUIRE(near(points[1].x, 0.5) && near(points[1].y, 0.25) && !MaskPath::isSmooth(points[1]));
 
-    // Closing segment (last -> first) appends at the end.
+    // closing segment (last -> first) appends at the end
     auto closed = square();
     Z_REQUIRE(MaskPath::insertPoint(closed, true, 3, 0.5f) == 4);
     Z_REQUIRE(near(closed[4].x, 0.25) && near(closed[4].y, 0.5));
     auto open = square();
     Z_REQUIRE(MaskPath::insertPoint(open, false, 3, 0.5f) == -1);
 
-    // A curved segment is split without changing its midpoint.
+    // a curved segment is split without changing its midpoint
     auto curve = MaskPath::ellipsePoints();
     const int curvedIndex = MaskPath::insertPoint(curve, true, 0, 0.5f);
     const float radius = std::hypot(curve[curvedIndex].x - 0.5f, curve[curvedIndex].y - 0.5f);

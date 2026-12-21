@@ -583,7 +583,7 @@ public:
     }
 
     void accessibility() {
-        auto* prefs = h.action("Preferences...");
+        auto* prefs = h.action("Preferences…");
         auto* focus = h.action("Focus Timeline");
         auto* go = h.action("Go to Timecode");
         auto* at = h.action("Select Clip at Playhead");
@@ -712,8 +712,8 @@ public:
 
     void roundTrip(const QString& dir) {
         auto* blank = h.action("&New Project");
-        auto* save = h.action("Save Project &As...");
-        auto* reopen = h.action("&Open Project...");
+        auto* save = h.action("Save Project &As…");
+        auto* reopen = h.action("&Open Project…");
         auto* addLayer = window.findChild<QAction*>("newAdjustmentAction");
         auto* dissolve = window.findChild<QAction*>("defaultTransitionAction");
         const auto ready = blank && save && reopen && addLayer && dissolve;

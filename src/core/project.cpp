@@ -80,7 +80,7 @@ FadeShape fadeShapeFromName(const QString& name) {
     return name == QLatin1String("equalPower") ? FadeShape::EqualPower : FadeShape::Linear;
 }
 
-// Speed is stored only when it differs from normal forward 1x playback.
+// speed is stored only when it differs from normal forward 1x playback
 QJsonObject speedToJson(const ClipSpeed& speed) {
     QJsonObject obj;
     obj["rate"] = speed.speed;
@@ -181,7 +181,7 @@ std::vector<ShaderParameter> readParameters(const QJsonArray& array, const std::
             KeyframeJson::read(parameter.curve, key.toObject());
         }
     }
-    // Preserve edits and unavailable plug-ins; newer versions may add controls.
+    // preserve edits and unavailable plug-ins; newer versions may add controls
     if (plugin) {
         for (const auto& definition : plugin->parameters) {
             const auto saved = std::find_if(parameters.begin(), parameters.end(), [&](const auto& parameter) {
@@ -236,14 +236,14 @@ AppliedEffect effectFromJson(const QJsonObject& effectObj, const std::string& fa
 }
 
 // `legacyTargets` receives the effect targets of a mask saved before effects
-// referenced masks; null when the mask has none (a newer file).
+// referenced masks; null when the mask has none (a newer file)
 ClipMask maskFromJson(const QJsonObject& mObj, std::optional<std::vector<std::string>>* legacyTargets = nullptr) {
                 ClipMask mask;
                 mask.id = mObj.value("id").toString().toStdString();
                 mask.name = mObj.value("name").toString("Mask").toStdString();
                 mask.color = Labels::normalized(mObj.value("color").toString().toStdString());
-                // Unknown values (corrupt or newer files) fall back to safe defaults
-                // instead of producing out-of-range enums.
+                // unknown values (corrupt or newer files) fall back to safe defaults
+                // instead of producing out-of-range enums
                 const int shapeValue = mObj.value("shapeType").toInt(0);
                 mask.shapeType = shapeValue >= 0 && shapeValue <= static_cast<int>(MaskShapeType::Bezier)
                     ? static_cast<MaskShapeType>(shapeValue) : MaskShapeType::Polygon;
@@ -284,7 +284,7 @@ ClipMask maskFromJson(const QJsonObject& mObj, std::optional<std::vector<std::st
                 for (const QJsonValue& keyValue : pathKeysArr) {
                     const QJsonObject keyObj = keyValue.toObject();
                     std::vector<MaskPoint> keyPoints = pointsFromJson(keyObj.value("points").toArray());
-                    // An explicitly empty path is a visibility key (subject lost).
+                    // an explicitly empty path is a visibility key (subject lost)
                     if (!keyObj.value("points").isArray()) continue;
                     const int keyMode = std::clamp(keyObj.value("mode").toInt(0), 0, static_cast<int>(InterpolationMode::AutoBezier));
                     MaskPath::setKeyframe(mask.pathKeyframes, keyObj.value("time").toDouble(),
@@ -305,8 +305,8 @@ ClipMask maskFromJson(const QJsonObject& mObj, std::optional<std::vector<std::st
     return mask;
 }
 
-// Loads a clip's or layer's masks. Masks from files saved before effects
-// referenced masks carry their targets; those become effect references.
+// loads a clip's or layer's masks. masks from files saved before effects
+// referenced masks carry their targets; those become effect references
 std::vector<ClipMask> masksFromJson(const QJsonArray& array, std::vector<AppliedEffect>& effects) {
     std::vector<ClipMask> masks;
     for (const QJsonValue& value : array) {
@@ -538,7 +538,7 @@ bool preservePreviousSave(const QString& path, QString* error) {
                         "Use Save As to keep both files.");
         }
     }
-    // Never remove the last backup to make room for a replacement.
+    // never remove the last backup to make room for a replacement
     QSaveFile backup(backupPath);
     if (!backup.open(QIODevice::WriteOnly) || backup.write(data) != data.size() || !backup.commit()) {
         return fail(QString("Could not update the project backup: %1").arg(backup.errorString()));
@@ -666,8 +666,8 @@ void Project::fromJson(const QJsonObject& root) {
             }
 
             clip.masks = masksFromJson(clipObj.value("masks").toArray(), clip.effects);
-            // Before effects referenced it, a clip's tracked-subject mask
-            // limited all of its effects whenever it was on.
+            // before effects referenced it, a clip's tracked-subject mask
+            // limited all of its effects whenever it was on
             if (!root.contains("maskReferences") &&
                 clip.detectionScan.value("effectMask").toObject().value("enabled").toBool(false)) {
                 for (auto& effect : clip.effects) EffectMasks::setRef(effect, EffectMasks::kTrackedSubjects, true, false);
@@ -703,7 +703,7 @@ void Project::fromJson(const QJsonObject& root) {
 
         tracks.push_back(std::move(track));
     }
-    // Older projects interleaved A/V pairs and could reuse an ID after deleting a track.
+    // older projects interleaved A/V pairs and could reuse an id after deleting a track
     std::set<int> trackIds;
     for (auto& track : tracks) {
         if (!trackIds.insert(track.id).second) {
@@ -817,7 +817,7 @@ int Project::addMissingMediaFromClips() {
             ++added;
         }
     }
-    // A file used on both a video and an audio track has both streams.
+    // a file used on both a video and an audio track has both streams
     for (auto& item : mediaItems) {
         for (const auto& track : tracks) {
             if (track.type != TimelineTrackType::Audio) continue;
@@ -855,8 +855,8 @@ bool Project::save(const std::string& filePath, QString* error, bool keepBackup)
 
 QJsonObject Project::toJson() const {
     QJsonObject root;
-    // Effects reference their masks and the tracked-subject mask (see
-    // EffectMasks); files without this key predate that.
+    // effects reference their masks and the tracked-subject mask (see
+    // EffectMasks); files without this key predate that
     root["maskReferences"] = 1;
 
     QJsonArray tracksArray;
@@ -1074,7 +1074,7 @@ void Project::clear() {
 }
 
 namespace {
-// Keep the original fade phase on both sides of a split.
+// keep the original fade phase on both sides of a split
 void keepFadeRemnant(double& length, double& outside, double distance) {
     if (length <= 0.0) return;
     outside += distance;
@@ -1105,7 +1105,7 @@ ProjectClip splitOne(ProjectClip& c, const TimelineTrack& track, double cutTime,
     right.linkId = rightLinkId;
     right.sourceDuration = c.sourceDuration - leftDuration;
     right.timelineStart = cutTime;
-    // On reversed clips the right half keeps the original source in-point.
+    // on reversed clips the right half keeps the original source in-point
     double leftShift = 0.0;
     double rightShift = 0.0;
     if (map.reversed()) {
@@ -1115,7 +1115,7 @@ ProjectClip splitOne(ProjectClip& c, const TimelineTrack& track, double cutTime,
         rightShift = cutSource - c.sourceStart;
         right.sourceStart = cutSource;
     }
-    // Rebase content-relative keys only. Effect keys use timeline time.
+    // rebase content-relative keys only. effect keys use timeline time
     retimeClipContent(right, rightShift, InPointEdit::Split);
     retimeClipContent(c, leftShift, InPointEdit::Split);
     std::map<std::string, std::string> maskIds;
@@ -1130,8 +1130,8 @@ ProjectClip splitOne(ProjectClip& c, const TimelineTrack& track, double cutTime,
         if (effect.instanceId.empty()) c.effects[index].instanceId = freshId("effect_");
         effect.instanceId = freshId("effect_");
     }
-    // Fades stay on their edges; a cut inside a fade leaves the other
-    // half continuing the same ramp, so the audible result is unchanged.
+    // fades stay on their edges; a cut inside a fade leaves the other
+    // half continuing the same ramp, so the audible result is unchanged
     keepFadeRemnant(c.fadeOut, c.fadeOutOutside, c.sourceDuration - leftDuration);
     keepFadeRemnant(right.fadeIn, right.fadeInOutside, leftDuration);
     c.sourceDuration = leftDuration;

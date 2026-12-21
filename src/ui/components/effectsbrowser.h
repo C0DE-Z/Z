@@ -11,12 +11,13 @@
 
 class QPushButton;
 
-// Ignore wheel input to prevent accidental effect retargeting.
+// ignore wheel input to prevent accidental effect retargeting
 class EffectTargetCombo final : public QComboBox {
 public:
     explicit EffectTargetCombo(QWidget* parent);
 protected:
     void wheelEvent(QWheelEvent*) override;
+    void paintEvent(QPaintEvent*) override;
 };
 
 class EffectsBrowser : public QWidget {

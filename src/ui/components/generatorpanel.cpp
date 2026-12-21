@@ -32,7 +32,7 @@ QDoubleSpinBox* spin(QWidget* parent, const QString& name, double low, double hi
     box->setDecimals(decimals);
     box->setSuffix(suffix);
     box->setKeyboardTracking(false);
-    // Rows of two or three must fit a narrow Effect Controls dock.
+    // rows of two or three must fit a narrow effect controls dock
     box->setMinimumWidth(46);
     return box;
 }
@@ -48,7 +48,7 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     title->setProperty("zRole", "section");
     layout->addWidget(title);
 
-    // Text (Essential Graphics)
+    // text (essential graphics)
     textGroup = new QGroupBox("Text", this);
     auto* textForm = new QFormLayout(textGroup);
     textForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -59,7 +59,7 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     connect(text, &QPlainTextEdit::textChanged, this, [this] { change("text", text->toPlainText(), "Edit text"); });
     font = new FocusWheel<QFontComboBox>(textGroup);
     font->setObjectName("generatorFont");
-    // Narrow docks: the font list must not force a horizontal scroll bar.
+    // narrow docks: the font list must not force a horizontal scroll bar
     font->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     font->setMinimumContentsLength(8);
     font->setMinimumWidth(60);
@@ -148,7 +148,10 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     shadowDetails->addWidget(shadowOpacity);
     shadowDetails->addWidget(shadowDistance);
     shadowDetails->addWidget(shadowSoftness);
-    textForm->addRow("Opac/Dist/Soft", shadowDetails);
+    shadowOpacity->setToolTip("Shadow opacity");
+    shadowDistance->setToolTip("How far the shadow sits from the text");
+    shadowSoftness->setToolTip("Shadow blur");
+    textForm->addRow("Opacity / Offset / Blur", shadowDetails);
     background = new QCheckBox("Background box", textGroup);
     background->setObjectName("generatorBackground");
     connect(background, &QCheckBox::toggled, this, [this](bool on) { change("background", on, "Background"); });
@@ -199,7 +202,7 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     countdownForm->addRow("Wipe / Back / Digits", countdownColors);
     layout->addWidget(countdownGroup);
 
-    // Shape (Essential Graphics)
+    // shape (essential graphics)
     shapeGroup = new QGroupBox("Shape", this);
     auto* shapeForm = new QFormLayout(shapeGroup);
     shapeForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -303,7 +306,7 @@ void GeneratorPanel::change(const QString& key, const QJsonValue& value, const Q
 }
 
 void GeneratorPanel::setClip(const std::string& id, const QJsonObject& settings, const QString& clipName) {
-    // Refreshed on every preview frame: nothing to do when nothing changed.
+    // refreshed on every preview frame: nothing to do when nothing changed
     if (initialized && id == generator && settings == current && clipName == shownName) return;
     initialized = true;
     updating = true;

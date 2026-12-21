@@ -1,6 +1,6 @@
 #pragma once
 
-// Both modes use OpenGL.
+// both modes use OpenGL
 enum class RenderBackendKind {
     OpenGLCompatibility,
     OpenGLPipelined,

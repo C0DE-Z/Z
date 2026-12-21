@@ -60,7 +60,7 @@
 
 namespace {
 
-// A decoded frame (RGB rows bottom up) as a top-down picture, at most `maxSize`.
+// a decoded frame (rgb rows bottom up) as a top-down picture, at most `maxSize`
 QImage pictureOf(const DecodedVideoFrame& frame, QSize maxSize) {
     if (frame.width <= 0 || frame.height <= 0 ||
         frame.rgbData.size() < static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height) * 3) {
@@ -106,8 +106,8 @@ std::set<std::string> usedMediaIds() {
     return used;
 }
 
-// Runs `work` on a worker thread while a cancellable progress dialog keeps
-// the window responsive (it never blocks the UI thread).
+// runs `work` on a worker thread while a cancellable progress dialog keeps
+// the window responsive (it never blocks the ui thread)
 template <typename Result>
 Result runWithProgress(QWidget* parent, const QString& title, const QString& label,
                        const std::function<Result(const std::function<bool(double)>&)>& work) {
@@ -277,8 +277,8 @@ void MainWindow::finishDatamoshProxy(const std::shared_ptr<ProxyJob>& job, const
 }
 
 void MainWindow::refreshProjectPanel() {
-    // Media that left the project (undo of an import, Remove Unused) leaves
-    // the Source Monitor too.
+    // media that left the project (undo of an import, remove unused) leaves
+    // the source monitor too
     if (sourceMonitor && sourceMonitor->hasMedia() && !Project::instance().findMedia(sourceMonitor->mediaId())) {
         sourceMonitor->setMedia(std::string(), QString(), 0.0, 30.0, -1.0, -1.0, false);
     }
@@ -363,8 +363,8 @@ void MainWindow::createSourceMonitorPanel(QDockWidget* tabWith) {
     panelDocks.append(dock);
     sourceMonitor = new SourceMonitor(dock);
     sourceMonitor->setTimecodeStyle(timecodeFormat);
-    // Source playback borrows the audio engine: the media alone, from the
-    // monitor's playhead; the sequence's soundtrack comes back afterwards.
+    // source playback borrows the audio engine: the media alone, from the
+    // monitor's playhead; the sequence's soundtrack comes back afterwards
     sourceMonitor->setAudioHooks(
         [this](double position) {
             const MediaItem* item = Project::instance().findMedia(sourceMonitor->mediaId());
@@ -399,7 +399,7 @@ void MainWindow::createSourceMonitorPanel(QDockWidget* tabWith) {
     }
     sourceMonitorDock = dock;
     connect(sourceMonitor, &SourceMonitor::marksChanged, this, [this](double in, double out) {
-        // Saved with the media item, outside the undo history.
+        // saved with the media item, outside the undo history
         if (MediaItem* item = Project::instance().findMedia(sourceMonitor->mediaId())) {
             item->markIn = in;
             item->markOut = out;
@@ -502,14 +502,14 @@ bool MainWindow::placeMedia(const std::string& mediaId, double in, double out, i
         statusBar()->showMessage("The source range is empty: set the In point before the Out point.", 3500);
         return false;
     }
-    // The edit is made on a copy: nothing changes (and no undo step is
-    // recorded) when it is refused.
+    // the edit is made on a copy: nothing changes (and no undo step is
+    // recorded) when it is refused
     std::vector<TimelineTrack> edited = Project::instance().getTracks();
     const auto usable = [&](int index, TimelineTrackType type) {
         return index >= 0 && index < static_cast<int>(edited.size()) && edited[static_cast<size_t>(index)].type == type &&
                !edited[static_cast<size_t>(index)].locked;
     };
-    // Prefer the target, then an unlocked track of the same type, then a new track.
+    // prefer the target, then an unlocked track of the same type, then a new track
     int videoTrack = -1;
     int audioTrack = -1;
     const bool targeted = movePlayhead && TimelineEdit::hasTargets(edited);
@@ -662,8 +662,8 @@ void MainWindow::scaleSelectionToFrame(bool fill) {
     AppState::instance().pushUndoState(fill ? "Fill Frame" : "Fit to Frame");
     const QSize frame = sequenceFrameSize();
     for (ProjectClip* c : targets) {
-        // The picture is fitted inside the frame at 100%; filling scales it
-        // until both sides reach the frame's edges.
+        // the picture is fitted inside the frame at 100%; filling scales it
+        // until both sides reach the frame's edges
         double scale = 100.0;
         const QSize source = clipSourceSize(*c);
         if (fill && source.isValid() && source.height() > 0 && frame.height() > 0) {
@@ -735,7 +735,7 @@ bool MainWindow::runSceneDetection(const std::string& clipId, bool applyCuts, bo
         say("The clip is gone.");
         return false;
     }
-    // Copy what the analysis needs: the project may change while it runs.
+    // copy what the analysis needs: the project may change while it runs
     const ProjectClip clip = tracks[static_cast<size_t>(at.track)].clips[static_cast<size_t>(at.clip)];
     if (applyCuts && tracks[static_cast<size_t>(at.track)].locked) {
         say("The clip's track is locked. Unlock it to cut the clip.");
@@ -747,7 +747,7 @@ bool MainWindow::runSceneDetection(const std::string& clipId, bool applyCuts, bo
     options.threshold = std::clamp(threshold, 0.05, 0.95);
     const std::string path = clip.filePath;
     const SceneDetect::Result result = runWithProgress<SceneDetect::Result>(
-        this, "Scene Edit Detection", "Detecting scene edits...", [path, a, b, options](const std::function<bool(double)>& progress) {
+        this, "Scene Edit Detection", "Detecting scene edits…", [path, a, b, options](const std::function<bool(double)>& progress) {
             return SceneDetect::detect(path, std::min(a, b), std::max(a, b), options, progress);
         });
     if (result.cancelled) {
@@ -758,7 +758,7 @@ bool MainWindow::runSceneDetection(const std::string& clipId, bool applyCuts, bo
         say(QString("Scene Edit Detection failed: %1").arg(QString::fromStdString(result.error)));
         return false;
     }
-    // The clip must still be the one that was analysed.
+    // the clip must still be the one that was analysed
     const auto now = TimelineEdit::findClip(tracks, clipId);
     const ProjectClip* current = now ? &tracks[static_cast<size_t>(now.track)].clips[static_cast<size_t>(now.clip)] : nullptr;
     if (!current || std::abs(current->sourceStart - clip.sourceStart) > 1e-9 ||
@@ -780,8 +780,8 @@ bool MainWindow::runSceneDetection(const std::string& clipId, bool applyCuts, bo
     }
     AppState::instance().pushUndoState(QString("Scene Edit Detection (%1)").arg(times.size()));
     if (applyCuts) {
-        // Latest first: the original clip (and its linked audio) keeps its id
-        // on the left of every cut.
+        // latest first: the original clip (and its linked audio) keeps its id
+        // on the left of every cut
         for (auto t = times.rbegin(); t != times.rend(); ++t) splitLinkedClips(tracks, clipId, *t);
     }
     if (addMarkers) {
@@ -792,7 +792,7 @@ bool MainWindow::runSceneDetection(const std::string& clipId, bool applyCuts, bo
             marker.id = "marker_" + QUuid::createUuid().toString(QUuid::Id128).left(12).toStdString();
             marker.time = t;
             marker.name = "Scene " + std::to_string(++number);
-            marker.color = "#2FBFDE"; // Cerulean
+            marker.color = "#2FBFDE"; // cerulean
             markers.push_back(std::move(marker));
         }
         Project::instance().sortMarkers();
@@ -877,7 +877,7 @@ bool MainWindow::runStabilizer(const std::string& clipId, const Stabilizer::Opti
     const double b = clip.sourceAtTimeline(clip.timelineStart + clip.sourceDuration);
     const std::string path = clip.filePath;
     const Stabilizer::Result result = runWithProgress<Stabilizer::Result>(
-        this, "Warp Stabilizer", "Analyzing camera motion...", [path, a, b, options](const std::function<bool(double)>& progress) {
+        this, "Warp Stabilizer", "Analyzing camera motion…", [path, a, b, options](const std::function<bool(double)>& progress) {
             return Stabilizer::analyze(path, std::min(a, b), std::max(a, b), options, progress);
         });
     if (result.cancelled) {
@@ -897,7 +897,7 @@ bool MainWindow::runStabilizer(const std::string& clipId, const Stabilizer::Opti
     }
     AppState::instance().pushUndoState("Warp Stabilizer");
     target = &tracks[static_cast<size_t>(now.track)].clips[static_cast<size_t>(now.clip)];
-    // The picture's fitted size as a share of the frame (as the compositor fits it).
+    // the picture's fitted size as a share of the frame (as the compositor fits it)
     const QSize frame = sequenceFrameSize();
     const QSize source = clipSourceSize(*target);
     double fitW = 1.0;
@@ -918,7 +918,7 @@ bool MainWindow::runStabilizer(const std::string& clipId, const Stabilizer::Opti
                                       ClipTransform::ScaleWidth, ClipTransform::Rotation}) {
         transform.curves[p].clear();
     }
-    // Rotation is measured about the picture's centre.
+    // rotation is measured about the picture's centre
     transform.curves[ClipTransform::AnchorX].clear();
     transform.curves[ClipTransform::AnchorY].clear();
     transform.values[ClipTransform::AnchorX] = 0.5;
@@ -928,7 +928,7 @@ bool MainWindow::runStabilizer(const std::string& clipId, const Stabilizer::Opti
     transform.values[ClipTransform::Rotation] = 0.0;
     transform.values[ClipTransform::Scale] = 100.0 * result.autoScale;
     transform.values[ClipTransform::ScaleWidth] = 100.0 * result.autoScale;
-    // Match the decoder's frame-boundary tolerance so corrections start with their frames.
+    // match the decoder's frame-boundary tolerance so corrections start with their frames
     const double lead = 0.0002;
     const auto key = [&](ClipTransform::Property p, double content, double value) {
         transform.curves[p].insertKeyframe(std::max(0.0, content - lead), value, InterpolationMode::Step);
@@ -936,7 +936,7 @@ bool MainWindow::runStabilizer(const std::string& clipId, const Stabilizer::Opti
     for (const Stabilizer::FrameCorrection& c : result.frames) {
         const double content = c.time - target->sourceStart;
         const double scale = result.autoScale * c.scale;
-        // The content shift, in frame fractions at the picture's displayed size.
+        // the content shift, in frame fractions at the picture's displayed size
         key(ClipTransform::PositionX, content, 0.5 + c.dx * fitW * scale);
         key(ClipTransform::PositionY, content, 0.5 + c.dy * fitH * scale);
         if (options.rotationAndScale) {
@@ -988,7 +988,7 @@ bool MainWindow::importCaptionsFile(const QString& path, QString* message) {
     auto& captions = tracks[row];
     for (size_t i = 0; i < cues.size(); ++i) {
         const Captions::Cue& cue = cues[i];
-        // Overlapping cues: the earlier one ends where the next begins.
+        // overlapping cues: the earlier one ends where the next begins
         double end = cue.end;
         if (i + 1 < cues.size()) end = std::min(end, cues[i + 1].start);
         if (end - cue.start < 0.01) continue;
@@ -1018,8 +1018,8 @@ bool MainWindow::exportCaptionsFile(const QString& path, int trackIndex, QString
     const auto hasText = [](const TimelineTrack& t) {
         return std::any_of(t.clips.begin(), t.clips.end(), [](const ProjectClip& c) { return c.generator == Generators::kText; });
     };
-    // The given track when it has text clips, else the Captions track, else
-    // the first track with text.
+    // the given track when it has text clips, else the captions track, else
+    // the first track with text
     int source = trackIndex >= 0 && trackIndex < static_cast<int>(tracks.size()) && hasText(tracks[static_cast<size_t>(trackIndex)])
                      ? trackIndex : -1;
     for (int t = 0; source < 0 && t < static_cast<int>(tracks.size()); ++t) {
@@ -1126,7 +1126,7 @@ bool MainWindow::measureSequenceLoudness(QString* message) {
     const float master = static_cast<float>(Project::instance().getMasterVolume());
     const AudioBusConfig buses = AudioTimeline::buses(Project::instance().getTracks(), Project::instance().masterAudioEffects());
     const Loudness::Result result = runWithProgress<Loudness::Result>(
-        this, "Loudness", "Measuring the loudness of the mix...",
+        this, "Loudness", "Measuring the loudness of the mix…",
         [segments, start, end, master, buses](const std::function<bool(double)>& progress) {
             return Loudness::measure(segments, start, end - start, master, progress, &buses);
         });
@@ -1230,8 +1230,8 @@ bool MainWindow::runAutoDuck(const std::vector<std::string>& musicClipIds, const
         say("Select the music clips to duck (on audio tracks).");
         return false;
     }
-    // The dialogue: only the chosen tracks are heard (mute and solo off
-    // elsewhere), as their own mix.
+    // the dialogue: only the chosen tracks are heard (mute and solo off
+    // elsewhere), as their own mix
     std::vector<TimelineTrack> dialogue = tracks;
     bool anyDialogue = false;
     for (int t = 0; t < static_cast<int>(dialogue.size()); ++t) {
@@ -1260,7 +1260,7 @@ bool MainWindow::runAutoDuck(const std::vector<std::string>& musicClipIds, const
         bool cancelled = false;
         std::vector<double> levels;
     };
-    const Analysis analysis = runWithProgress<Analysis>(this, "Auto Duck", "Listening to the dialogue...",
+    const Analysis analysis = runWithProgress<Analysis>(this, "Auto Duck", "Listening to the dialogue…",
         [segments, start, end](const std::function<bool(double)>& progress) {
             Analysis result;
             AudioMixer mixer(kRate);
@@ -1284,7 +1284,7 @@ bool MainWindow::runAutoDuck(const std::vector<std::string>& musicClipIds, const
         return false;
     }
     const std::vector<AutoDuck::Interval> speech = AutoDuck::activity(analysis.levels, start, kWindow, options);
-    // Keyframes for each music clip (replacing its own volume keyframes).
+    // keyframes for each music clip (replacing its own volume keyframes)
     std::vector<std::pair<std::string, std::vector<GainKey>>> planned;
     int replaced = 0;
     for (const std::string& id : music) {
@@ -1405,7 +1405,7 @@ void MainWindow::autoDuckDialog() {
     statusBar()->showMessage(text, 6000);
 }
 
-// Markers (CSV)
+// markers (csv)
 
 bool MainWindow::exportMarkersFile(const QString& path, QString* message) {
     const auto say = [message](const QString& text) {
@@ -1419,7 +1419,7 @@ bool MainWindow::exportMarkersFile(const QString& path, QString* message) {
     std::sort(markers.begin(), markers.end(), [](const TimelineMarker& a, const TimelineMarker& b) { return a.time < b.time; });
     const double fps = sequenceFrameRate();
     const auto field = [](QString text) {
-        // RFC 4180: quote fields with commas, quotes or line breaks; double the quotes.
+        // rfc 4180: quote fields with commas, quotes or line breaks; double the quotes
         if (text.contains(',') || text.contains('"') || text.contains('\n') || text.contains('\r')) {
             text.replace("\"", "\"\"");
             text = "\"" + text + "\"";
@@ -1463,7 +1463,7 @@ bool MainWindow::removeSilence(const std::set<std::string>& clipIds, const Silen
         say("Select the audio clips to remove silence from.");
         return false;
     }
-    // The selected clips heard alone (their own gain, fades and speed).
+    // the selected clips heard alone (their own gain, fades and speed)
     TimelineTrack alone;
     alone.type = TimelineTrackType::Audio;
     double start = std::numeric_limits<double>::max();
@@ -1483,7 +1483,7 @@ bool MainWindow::removeSilence(const std::set<std::string>& clipIds, const Silen
         bool cancelled = false;
         std::vector<double> levels;
     };
-    const Analysis analysis = runWithProgress<Analysis>(this, "Remove Silence", "Listening for silence...",
+    const Analysis analysis = runWithProgress<Analysis>(this, "Remove Silence", "Listening for silence…",
         [segments, start, end](const std::function<bool(double)>& progress) {
             Analysis result;
             AudioMixer mixer(kRate);
@@ -1507,7 +1507,7 @@ bool MainWindow::removeSilence(const std::set<std::string>& clipIds, const Silen
         return false;
     }
     std::vector<Silence::Interval> cuts = Silence::find(analysis.levels, start, kWindow, options);
-    // Only within the selected clips (gaps between them stay as they are).
+    // only within the selected clips (gaps between them stay as they are)
     std::vector<Silence::Interval> inside;
     for (const Silence::Interval& cut : cuts) {
         for (const ProjectClip& clip : alone.clips) {
@@ -1521,7 +1521,7 @@ bool MainWindow::removeSilence(const std::set<std::string>& clipIds, const Silen
         return false;
     }
     std::sort(inside.begin(), inside.end());
-    // Latest first, so earlier ranges keep their times.
+    // latest first, so earlier ranges keep their times
     std::vector<TimelineTrack> edited = tracks;
     double removed = 0.0;
     int count = 0;

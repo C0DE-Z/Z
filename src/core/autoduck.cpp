@@ -39,7 +39,7 @@ std::vector<Interval> activity(const std::vector<double>& rmsDb, double start, d
             speech.emplace_back(a, b);
         }
     }
-    // Short pauses stay ducked: join intervals closer than the minimum gap.
+    // short pauses stay ducked: join intervals closer than the minimum gap
     std::vector<Interval> joined;
     for (const Interval& interval : speech) {
         if (!joined.empty() && interval.first - joined.back().second < options.minGap) {
@@ -48,7 +48,7 @@ std::vector<Interval> activity(const std::vector<double>& rmsDb, double start, d
             joined.push_back(interval);
         }
     }
-    // Blips (a cough, a click) don't duck the music.
+    // blips (a cough, a click) don't duck the music
     joined.erase(std::remove_if(joined.begin(), joined.end(), [&](const Interval& interval) {
         return interval.second - interval.first < options.minActive;
     }), joined.end());
@@ -59,8 +59,8 @@ std::vector<GainKey> keysFor(const ProjectClip& clip, const std::vector<Interval
     const double c0 = clip.timelineStart;
     const double c1 = clip.timelineStart + clip.sourceDuration;
     const double fade = std::max(0.0, options.fade);
-    // The ducks that reach this clip; ducks whose fades would meet stay down
-    // in between (no dip back up).
+    // the ducks that reach this clip; ducks whose fades would meet stay down
+    // in between (no dip back up)
     std::vector<Interval> ducks;
     for (const Interval& interval : speech) {
         if (interval.second + fade <= c0 || interval.first - fade >= c1) continue;

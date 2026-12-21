@@ -110,7 +110,7 @@ InterpolationMode AnimationCurve::incomingMode(size_t index) const {
     const Keyframe& key = keyframes[index];
     InterpolationMode mode = key.inMode;
     if (!key.hasInMode) {
-        // The first keyframe has no incoming segment: shown as its own mode.
+        // the first keyframe has no incoming segment: shown as its own mode
         mode = index == 0 ? key.mode : keyframes[index - 1].mode;
     }
     return mode == InterpolationMode::Step ? InterpolationMode::Linear : mode;
@@ -118,8 +118,8 @@ InterpolationMode AnimationCurve::incomingMode(size_t index) const {
 
 bool AnimationCurve::applyInterpolation(size_t index, KeyframeInterpolation command) {
     if (index >= keyframes.size() || command == KeyframeInterpolation::Count) return false;
-    // Pin down the sides that would otherwise follow this keyframe's
-    // outgoing mode, so a command only changes what it names.
+    // pin down the sides that would otherwise follow this keyframe's
+    // outgoing mode, so a command only changes what it names
     if (index + 1 < keyframes.size() && !keyframes[index + 1].hasInMode) {
         keyframes[index + 1].inMode = incomingMode(index + 1);
         keyframes[index + 1].hasInMode = true;
@@ -208,7 +208,7 @@ const char* AnimationCurve::commandName(KeyframeInterpolation command) {
     return "";
 }
 
-// Limit slopes to prevent overshoot and flatten extrema (Fritsch-Carlson).
+// limit slopes to prevent overshoot and flatten extrema (Fritsch-Carlson)
 double AnimationCurve::autoSlope(size_t index) const {
     const size_t count = keyframes.size();
     if (count < 2 || index >= count) return 0.0;
@@ -287,7 +287,7 @@ double AnimationCurve::evaluate(double time) const {
     if (k1.mode == InterpolationMode::Linear && in == InterpolationMode::Linear) {
         return k1.value + t * (k2.value - k1.value);
     }
-    // Hermite interpolation lets each end use its own tangent.
+    // hermite interpolation lets each end use its own tangent
     const double secant = (k2.value - k1.value) / duration;
     const double m1 = outgoingSlope(first, secant) * duration;
     const double m2 = incomingSlope(second, secant) * duration;

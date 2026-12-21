@@ -1,6 +1,6 @@
 #pragma once
 
-// Load DirectML on demand so a missing runtime cannot prevent startup.
+// load DirectML on demand so a missing runtime cannot prevent startup
 #define ORT_API_MANUAL_INIT
 #include <onnxruntime_cxx_api.h>
 #include <windows.h>
@@ -13,7 +13,7 @@ class YoloDirectML {
     using AppendProvider = OrtStatus*(ORT_API_CALL*)(OrtSessionOptions*, int);
 
     static AppendProvider runtime() {
-        // The API table is process-wide and must outlive every Ort object.
+        // the api table is process-wide and must outlive every ort object
         static const auto provider = [] {
             const auto module = LoadLibraryExW(L"onnxruntime.dll", nullptr,
                 LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -49,7 +49,7 @@ class YoloDirectML {
         return best;
     }
 
-    // Declaration order matters: initialize the API before constructing Env.
+    // declaration order matters: initialize the api before constructing env
     AppendProvider append = runtime();
     Ort::Env env{ORT_LOGGING_LEVEL_ERROR, "Z YOLO"};
     Ort::Session session{nullptr};
@@ -78,10 +78,10 @@ public:
         for (const auto& name : names) outputs.push_back(name.c_str());
     }
 
-    // Mat views remain valid through box selection and mask reconstruction.
+    // mat views remain valid through box selection and mask reconstruction
     void forward(cv::Mat& blob, cv::Mat& boxes, cv::Mat& prototypes) {
         const std::array<int64_t, 4> dims{1, 3, blob.size[2], blob.size[3]};
-        // Preserve the model's declared precision. Only FP16 exports need conversion.
+        // preserve the model's declared precision. only fp16 exports need conversion
         if (halfInput) blob.convertTo(halfBlob, CV_16F);
         auto input = halfInput ? Ort::Value::CreateTensor(memory, halfBlob.data, halfBlob.total() * halfBlob.elemSize(),
             dims.data(), dims.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)

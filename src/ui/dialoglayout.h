@@ -8,8 +8,8 @@
 #include <algorithm>
 
 namespace DialogLayout {
-// Work in logical pixels. The parent may be on a different monitor than
-// the pointer; leave room for native title bars and the resize frame.
+// work in logical pixels. the parent may be on a different monitor than
+// the pointer; leave room for native title bars and the resize frame
 inline QRect workArea(const QWidget* owner) {
     const auto* screen = owner ? owner->screen() : QApplication::primaryScreen();
     const auto area = screen->availableGeometry();

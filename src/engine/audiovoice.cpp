@@ -13,7 +13,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// Lower the cutoff at higher speeds to prevent aliasing.
+// lower the cutoff at higher speeds to prevent aliasing
 constexpr int kSincHalfWidth = 16;
 constexpr int kSincOversample = 512;
 constexpr double kMinCutoff = 1.0 / 8.0; // i love magic numbers
@@ -47,7 +47,7 @@ const std::vector<float>& sincTable() {
     return table;
 }
 
-// Floor division (grid cells for negative offsets too).
+// floor division (grid cells for negative offsets too)
 inline int64_t floorDiv(int64_t value, int64_t step) {
     const int64_t q = value / step;
     return (value % step != 0 && (value < 0) != (step < 0)) ? q - 1 : q;
@@ -98,7 +98,7 @@ bool SourceWindow::ensure(int64_t first, int64_t last, bool backwards) {
         count_ += frames;
     };
     if (count_ > 0 && !backwards && first >= base_ && first <= end && reader_->positionFrames() == end) {
-        // Stream forwards, then drop what lies well behind the request.
+        // stream forwards, then drop what lies well behind the request
         readFrames(last + 1 - end + chunk);
         const int64_t keepFrom = std::max(base_, first - margin);
         if (keepFrom > base_) {
@@ -109,7 +109,7 @@ bool SourceWindow::ensure(int64_t first, int64_t last, bool backwards) {
         }
         return true;
     }
-    // Refill toward earlier samples for reverse playback.
+    // refill toward earlier samples for reverse playback
     const int64_t span = last - first;
     const int64_t newBase = std::max<int64_t>(0, backwards ? last - span - chunk : first - margin);
     const int64_t newLast = backwards ? last + margin : last + chunk;
@@ -122,7 +122,7 @@ bool SourceWindow::ensure(int64_t first, int64_t last, bool backwards) {
 }
 
 std::array<float, WsolaStretcher::kGrain> WsolaStretcher::makeWindow() {
-    // Periodic Hann: copies spaced half a grain apart sum to exactly 1.
+    // periodic hann: copies spaced half a grain apart sum to exactly 1
     std::array<float, kGrain> window{};
     for (int k = 0; k < kGrain; ++k) {
         window[static_cast<size_t>(k)] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * k / kGrain));
@@ -135,7 +135,7 @@ void WsolaStretcher::addGrain(int64_t grainOut, double idealCenter, bool reverse
     const int direction = reverse ? -1 : 1;
     int64_t start = ideal;
     if (havePrev_) {
-        // Refine the best coarse match instead of testing every offset at full resolution
+        // refine the best coarse match instead of testing every offset at full resolution
         const int64_t natural = prevSource_ + direction * kHop;
         const int64_t lo = std::min(ideal - kSearch, natural) - kGrain;
         const int64_t hi = std::max(ideal + kSearch, natural) + kGrain;
@@ -202,15 +202,15 @@ void WsolaStretcher::render(int64_t outStart, int count, const IdealSource& idea
         nextOut_ = outStart;
     }
     const int64_t end = outStart + count;
-    // After adding the grain that starts at g, every frame before g + hop is
-    // final; keep adding until that covers the request.
+    // after adding the grain that starts at g, every frame before g + hop is
+    // final; keep adding until that covers the request
     while (nextGrain_ < end) {
         addGrain(nextGrain_, idealSource(nextGrain_ + kGrain / 2), reverse, source);
         nextGrain_ += kHop;
     }
     const int64_t offset = outStart - accumStart_;
     std::memcpy(out, accum_.data() + static_cast<size_t>(offset) * 2, static_cast<size_t>(count) * 2 * sizeof(float));
-    // Slide: drop delivered frames, keep the partial sums after them.
+    // slide: drop delivered frames, keep the partial sums after them
     const size_t drop = static_cast<size_t>(end - accumStart_) * 2;
     const size_t keep = accum_.size() > drop ? accum_.size() - drop : 0;
     if (keep > 0) std::memmove(accum_.data(), accum_.data() + drop, keep * sizeof(float));
@@ -251,7 +251,7 @@ void ClipVoice::prepare(const AudioTimelineSegment& segment) {
 }
 
 void ClipVoice::renderNormal(const AudioTimelineSegment& segment, int64_t segmentFrame0, int64_t from, int count, float* dst) {
-    // Continue reading when the reader is already there; otherwise seek.
+    // continue reading when the reader is already there; otherwise seek
     const int64_t sourceFrame = static_cast<int64_t>(std::llround(segment.sourceStart() * rate_)) + (from - segmentFrame0);
     if (std::llabs(reader_->positionFrames() - sourceFrame) > 1) {
         reader_->seek(static_cast<double>(sourceFrame) / rate_);
@@ -260,7 +260,7 @@ void ClipVoice::renderNormal(const AudioTimelineSegment& segment, int64_t segmen
 }
 
 void ClipVoice::renderVarispeed(const AudioTimelineSegment& segment, int64_t segmentFrame0, int64_t from, int count, float* dst) {
-    // Anchor the grid to the clip so seeks and block sizes give the same samples.
+    // anchor the grid to the clip so seeks and block sizes give the same samples
     constexpr int kStep = 16;
     const auto positionAt = [&](int64_t frame) {
         return segment.sourceAt(static_cast<double>(frame - segmentFrame0) / rate_) * rate_;
@@ -329,7 +329,7 @@ float ClipVoice::render(const AudioTimelineSegment& segment, int64_t frame0, int
         renderVarispeed(segment, segmentFrame0, from, count, samples);
     }
 
-    // Anchor gain interpolation to the clip so block size cannot change the result.
+    // anchor gain interpolation to the clip so block size cannot change the result
     constexpr int kGainStep = 16;
     float peak = 0.0f;
     float* dst = out + static_cast<size_t>(from - frame0) * 2;
@@ -339,7 +339,7 @@ float ClipVoice::render(const AudioTimelineSegment& segment, int64_t frame0, int
     int64_t cellStart = segmentFrame0 + floorDiv(from - segmentFrame0, kGainStep) * kGainStep;
     double previous = gainAt(cellStart);
     double next = gainAt(cellStart + kGainStep);
-    // Balance attenuates the far side only, keeping centre at unity.
+    // balance attenuates the far side only, keeping centre at unity
     const auto balance = [](float pan, float& left, float& right) {
         pan = std::clamp(pan, -1.0f, 1.0f);
         left *= pan > 0.0f ? 1.0f - pan : 1.0f;
@@ -394,7 +394,7 @@ ClipVoice* AudioMixer::voiceFor(const AudioTimelineSegment& segment) {
     if (!voice) {
         voice = std::make_unique<ClipVoice>();
         if (!voice->open(segment.filePath, rate_)) {
-            // Video-only media is normal; anything else is worth a log line.
+            // video-only media is normal; anything else is worth a log line
             if (voice->error() != "no audio stream") {
                 qWarning() << "[Audio] Cannot play audio of" << QString::fromStdString(segment.filePath)
                            << ":" << QString::fromStdString(voice->error());
@@ -418,7 +418,7 @@ void AudioMixer::setBuses(const AudioBusConfig& config) {
 void AudioMixer::render(const std::vector<AudioTimelineSegment>& segments, int64_t startFrame, int frames,
                         float masterGain, float* out, MixMeters* meters) {
     if (meters) *meters = MixMeters{};
-    // Re-prime after a seek or any change in chain latency.
+    // re-prime after a seek or any change in chain latency
     const auto latency = latencies();
     if (startFrame != expectedFrame_ || latency != primedLatency_) {
         for (auto& chain : trackChains_) chain.reset();
@@ -452,7 +452,7 @@ std::array<int, kMeterTracks + 1> AudioMixer::latencies() const {
     return result;
 }
 
-// Render ahead by the combined track and master latency.
+// render ahead by the combined track and master latency
 void AudioMixer::mix(const std::vector<AudioTimelineSegment>& segments, int64_t position, int frames, float* out,
                      MixMeters* meters, const int64_t* activeFrom, bool runMaster) {
     std::fill(out, out + static_cast<size_t>(frames) * 2, 0.0f);
@@ -465,8 +465,8 @@ void AudioMixer::mix(const std::vector<AudioTimelineSegment>& segments, int64_t 
     }
     const auto active = [&](size_t slot) { return !activeFrom || position >= activeFrom[slot]; };
     const double lastStart = static_cast<double>(position + frames + furthest) / rate_;
-    // Voices add into their track's buffer first so track meters measure the
-    // track's sum (overlaps included), then tracks are added together.
+    // voices add into their track's buffer first so track meters measure the
+    // track's sum (overlaps included), then tracks are added together
     trackUsed_.fill(false);
     for (const AudioTimelineSegment& segment : segments) {
         if (segment.timelineStart >= lastStart) break; // sorted by start
@@ -485,8 +485,8 @@ void AudioMixer::mix(const std::vector<AudioTimelineSegment>& segments, int64_t 
         }
         voice->render(segment, from, frames, trackMix_[slot].data());
     }
-    // Track effects on each track's sum (a delay keeps echoing after its
-    // clips end, so tracks with a tail are processed while silent too).
+    // track effects on each track's sum (a delay keeps echoing after its
+    // clips end, so tracks with a tail are processed while silent too)
     for (size_t t = 0; t < trackChains_.size(); ++t) {
         AudioFx::Chain& chain = trackChains_[t];
         if (chain.empty() || !active(t)) continue;
@@ -510,7 +510,7 @@ void AudioMixer::mix(const std::vector<AudioTimelineSegment>& segments, int64_t 
     if (runMaster && !masterChain_.empty()) masterChain_.process(out, frames);
 }
 
-// Prime the filters before the first audible sample.
+// prime the filters before the first audible sample
 void AudioMixer::preroll(const std::vector<AudioTimelineSegment>& segments, int64_t startFrame) {
     const int64_t masterFrom = startFrame - (masterChain_.empty() ? 0 : masterChain_.warmup());
     std::array<int64_t, kMeterTracks + 1> from;
@@ -525,7 +525,7 @@ void AudioMixer::preroll(const std::vector<AudioTimelineSegment>& segments, int6
     constexpr int kChunk = 4096;
     prerollMix_.resize(static_cast<size_t>(kChunk) * 2);
     for (int64_t position = earliest; position < startFrame;) {
-        // Chunks end where a track or the master joins, so each starts exactly.
+        // chunks end where a track or the master joins, so each starts exactly
         int64_t next = std::min<int64_t>(startFrame, position + kChunk);
         for (const int64_t joins : from) {
             if (joins > position && joins < next) next = joins;
@@ -559,7 +559,7 @@ void AudioMixer::prune(const std::vector<AudioTimelineSegment>& segments) {
             ++it;
         }
     }
-    // Forget failures of removed clips; a relinked file is retried on next use.
+    // forget failures of removed clips; a relinked file is retried on next use
     failedCount_ = static_cast<int>(std::count_if(voices_.begin(), voices_.end(), [](const auto& entry) {
         return entry.second->failed() && entry.second->error() != "no audio stream";
     }));

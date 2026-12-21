@@ -6,7 +6,7 @@
 
 namespace AppLogging {
 
-// GUI builds may need to reconnect redirected console streams.
+// gui builds may need to reconnect redirected console streams
 void writeStderr(const char* data, size_t size) {
 #ifdef _WIN32
     HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);

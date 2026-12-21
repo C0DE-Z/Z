@@ -1,4 +1,4 @@
-// decode <video> <frames> <startSec> | encode <frames> <w> <h> <outDir> | cpufx <video>
+// decode <video> <frames> <startSec> [previewDivisor] | encode <frames> <w> <h> <outDir> | cpufx <video>
 // export <video> <frames> <startSec> <outDir> [audio] [effects...] | effects <video> <pluginsDir>
 #include "engine/glwidget.h"
 #include "engine/videoengine.h"
@@ -19,6 +19,10 @@
 #include <numeric>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
 
 namespace {
 struct Stats {
@@ -89,27 +93,72 @@ bool readFrame(VideoEngine& engine, double t, DecodedVideoFrame& frame) {
     return false;
 }
 
-int runDecode(const std::string& path, int frames, double start) {
+// the editor's own synchronous path: the frame is shared with the cache, not copied
+std::shared_ptr<const DecodedVideoFrame> readShared(VideoEngine& engine, double t) {
+    auto frame = engine.getFramePtr("clip", t);
+    if (frame && frame->width > 0 && frame->height > 0 && !frame->rgbData.empty()) return frame;
+    std::fprintf(stderr, "No decoded frame at %.6f s; check the benchmark range.\n", t);
+    return nullptr;
+}
+
+int runDecode(const std::string& path, int frames, double start, int divisor) {
     if (frames <= 0 || start < 0 || !std::isfinite(start)) return 1;
     auto& engine = VideoEngine::instance();
     if (!engine.loadVideo("clip", path)) return 2;
+    engine.setPlaybackQuality(divisor);
     const double fps = engine.getFps("clip");
-    DecodedVideoFrame frame;
-    if (!readFrame(engine, start, frame)) return 2;
+    auto frame = readShared(engine, start);
+    if (!frame) return 2;
     Stats s;
     QElapsedTimer total;
     total.start();
     for (int i = 1; i <= frames; ++i) {
         QElapsedTimer t;
         t.start();
-        if (!readFrame(engine, start + i / fps, frame)) return 2;
+        frame = readShared(engine, start + i / fps);
+        if (!frame) return 2;
         s.add(msOf(t));
     }
     const double sec = msOf(total) / 1000.0;
-    std::printf("decode,%dx%d,%d,%.2f,%.3f,%.3f,%.3f\n", frame.width, frame.height, frames, frames / sec, s.avg(), s.pct(0.5), s.pct(0.95));
+    std::printf("decode,%dx%d,%d,%.2f,%.3f,%.3f,%.3f\n", frame->width, frame->height, frames, frames / sec, s.avg(), s.pct(0.5), s.pct(0.95));
     return 0;
 }
 
+#ifdef _WIN32
+int threadCount() {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    int count = 0;
+    if (Thread32First(snapshot, &entry)) {
+        do {
+            if (entry.th32OwnerProcessID == GetCurrentProcessId()) ++count;
+        } while (Thread32Next(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return count;
+}
+#else
+int threadCount() { return 0; }
+#endif
+
+// what a project with many sources costs before anything plays: every source is loaded,
+// then one frame of one of them is shown
+int runIdle(const std::string& path, int count) {
+    if (count <= 0) return 1;
+    auto& engine = VideoEngine::instance();
+    QElapsedTimer t;
+    t.start();
+    for (int i = 0; i < count; ++i) {
+        if (!engine.loadVideo("clip" + std::to_string(i), path)) return 2;
+    }
+    const double loadMs = msOf(t);
+    DecodedVideoFrame frame;
+    t.restart();
+    if (!engine.getFrame("clip0", 0.0, frame)) return 2;
+    std::printf("idle,%d,%.1f,%.2f,%d\n", count, loadMs, msOf(t), threadCount());
+    return 0;
+}
 int runEncode(int frames, int w, int h, const QString& outDir) {
     if (frames <= 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384) return 1;
     std::vector<uint8_t> frame(static_cast<size_t>(w) * h * 4);
@@ -173,7 +222,7 @@ int runExport(QApplication& app, const std::string& path, int frames, double sta
     spec.height = h;
     spec.fps = fps;
     spec.crf = 18;
-    spec.useNvenc = options.nvenc;
+    spec.encoder = options.nvenc ? ExportEncoder::Nvenc : ExportEncoder::X264;
     spec.input = options.yuv ? ExportPixelInput::Yuv420 : ExportPixelInput::Rgba;
     spec.matrix = exportMatrixForSize(w, h);
     widget.setExportYuvMatrix(spec.matrix);
@@ -192,8 +241,8 @@ int runExport(QApplication& app, const std::string& path, int frames, double sta
     QElapsedTimer total;
     total.start();
     if (options.prefetch) {
-        // Same path as MainWindow during export: exact cache hits from the
-        // async worker, synchronous decode on a miss.
+        // same path as MainWindow during export: exact cache hits from the
+        // async worker, synchronous decode on a miss
         engine.setExportPrefetch(true);
         engine.setAsyncDecodeEnabled(true);
     }
@@ -203,7 +252,6 @@ int runExport(QApplication& app, const std::string& path, int frames, double sta
         QElapsedTimer s;
         s.start();
         std::shared_ptr<const DecodedVideoFrame> cached;
-        DecodedVideoFrame frame;
         if (options.prefetch) {
             cached = engine.tryGetCachedFramePtr("clip", t);
             if (cached) {
@@ -211,20 +259,24 @@ int runExport(QApplication& app, const std::string& path, int frames, double sta
             } else {
                 QElapsedTimer missTimer;
                 missTimer.start();
-                if (!readFrame(engine, t, frame)) return 2;
+                // same as the editor's export: wait on the worker, decode here only if it cant deliver
+                cached = engine.waitForFrame("clip", t, 500);
+                if (cached) ++cacheHits;
+                else cached = readShared(engine, t);
+                if (!cached) return 2;
                 if (qEnvironmentVariableIsSet("Z_BENCH_LOG_MISSES")) {
                     std::fprintf(stderr, "miss %d %.2f ms\n", i, msOf(missTimer));
                 }
             }
             engine.requestFrameAsync("clip", t);
         } else {
-            if (!readFrame(engine, t, frame)) return 2;
+            cached = readShared(engine, t);
+            if (!cached) return 2;
         }
         decode.add(msOf(s));
         s.restart();
         widget.setPlaybackTime(t - start);
-        if (cached) widget.updateFrame(std::move(cached));
-        else widget.updateFrame(std::move(frame));
+        widget.updateFrame(std::move(cached));
         upload.add(msOf(s));
         s.restart();
         bool haveFrame = true;
@@ -312,8 +364,8 @@ int runEffects(QApplication& app, const std::string& path) {
     return 0;
 }
 
-// Renders pre-decoded frames back to back: GPU upload/render/readback cost
-// without decode running in between.
+// renders pre-decoded frames back to back: gpu upload/render/readback cost
+// without decode running in between
 int runRenderLoop(QApplication& app, const std::string& path, int frames) {
     GLWidget widget;
     if (!waitForContext(app, widget)) return 5;
@@ -384,12 +436,13 @@ int runCpuEffects(const std::string& path) {
 }
 } // namespace
 
-int main(int argc, char** argv) {
-    QApplication app(argc, argv);
-    QCoreApplication::setApplicationName("z-bench");
+int run(QApplication& app, int argc, char** argv) {
     if (argc < 2) return 1;
     const std::string mode = argv[1];
-    if (mode == "decode" && argc >= 5) return runDecode(argv[2], std::atoi(argv[3]), std::atof(argv[4]));
+    if (mode == "decode" && argc >= 5) {
+        return runDecode(argv[2], std::atoi(argv[3]), std::atof(argv[4]), argc > 5 ? std::atoi(argv[5]) : 1);
+    }
+    if (mode == "idle" && argc >= 4) return runIdle(argv[2], std::atoi(argv[3]));
     if (mode == "encode" && argc >= 6) return runEncode(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), argv[5]);
     if (mode == "cpufx" && argc >= 3) return runCpuEffects(argv[2]);
     if (mode == "renderloop" && argc >= 4) return runRenderLoop(app, argv[2], std::atoi(argv[3]));
@@ -420,4 +473,13 @@ int main(int argc, char** argv) {
         return runExport(app, argv[2], std::atoi(argv[3]), std::atof(argv[4]), argv[5], options, effects);
     }
     return 1;
+}
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+    QCoreApplication::setApplicationName("z-bench");
+    const int code = run(app, argc, argv);
+    // join the decode threads before the statics go, see engine/shutdown.h
+    VideoEngine::instance().shutdown();
+    return code;
 }

@@ -17,8 +17,8 @@ uniform float corner;
 uniform float backShade;
 uniform float shadow;
 
-// Weight of B for a reveal driven by `value` (0..1 over the frame): B where
-// value is below the moving edge. Exactly A at progress 0, B at progress 1.
+// weight of B for a reveal driven by `value` (0..1 over the frame): B where
+// value is below the moving edge. exactly A at progress 0, B at progress 1
 float reveal(float value, float soft) {
     float s = max(soft, 1e-4);
     float edge = mix(-s, 1.0 + s, progress);
@@ -42,14 +42,14 @@ void main() {
     float fold = progress * diagonal * 1.02;
     float d = dot(p - origin, dir);
     if (progress >= 1.0 || d < fold) {
-        // Lifted: B underneath, with a shadow near the fold.
+        // lifted: B underneath, with a shadow near the fold
         float s = shadow * 0.6 * (1.0 - smoothstep(0.0, 0.12, fold - d)) * step(0.0001, progress) * (1.0 - step(1.0, progress));
         vec4 b = sampleB(TexCoord);
         FragColor = vec4(b.rgb * (1.0 - s), b.a);
         if (progress <= 0.0) FragColor = sampleA(TexCoord);
         return;
     }
-    // The folded flap lies over A between the fold and twice its distance.
+    // the folded flap lies over A between the fold and twice its distance
     vec2 flapSource = p - 2.0 * (d - fold) * dir;
     bool onFlap = d < 2.0 * fold && all(greaterThanEqual(flapSource, vec2(0.0))) && all(lessThanEqual(flapSource, vec2(1.0)));
     if (onFlap) {

@@ -52,7 +52,7 @@ QString collectSoundtrack(const ExportSettings& settings, std::vector<AudioTimel
     return {};
 }
 
-// Removes a temporary file when the export returns, whatever the outcome.
+// removes a temporary file when the export returns, whatever the outcome
 struct TemporaryFile {
     QString path;
     ~TemporaryFile() {
@@ -89,7 +89,7 @@ void MediaExporter::exportVideo(
 
     double fps = sequenceFps > 0.0 ? sequenceFps : VideoEngine::instance().getFps(activeClipId.toStdString());
     if (fps <= 0.0) fps = 30.0;
-    // Match sequence uses the native frame, not the preview size.
+    // match sequence uses the native frame, not the preview size
     int srcW = sequenceSize.isValid() ? sequenceSize.width() : 0;
     int srcH = sequenceSize.isValid() ? sequenceSize.height() : 0;
     if (srcW <= 0 && !VideoEngine::instance().getVideoSize(activeClipId.toStdString(), srcW, srcH)) {
@@ -109,8 +109,8 @@ void MediaExporter::exportVideo(
     }
     if (duration <= 0.0) duration = 10.0;
 
-    // Freeze before the modal setup runs. Otherwise the timer can reach the
-    // end of the sequence and a later toggle would start playback mid-export.
+    // freeze before the modal setup runs. otherwise the timer can reach the
+    // end of the sequence and a later toggle would start playback mid-export
     if (wasPlaying) togglePlaybackCallback();
     const auto resumePlayback = qScopeGuard([&] {
         if (wasPlaying) togglePlaybackCallback();
@@ -123,7 +123,7 @@ void MediaExporter::exportVideo(
             "This resolution is too small for video. Choose a larger resolution or correct the sequence settings.");
         return;
     }
-    // The range is half-open: include a partial last frame, not one starting at Out.
+    // the range is half-open: include a partial last frame, not one starting at out
     const double count = std::ceil(settings.duration * settings.fps - 1e-7);
     if (!std::isfinite(count) || settings.fps <= 0 || settings.duration <= 0 ||
         count > std::numeric_limits<int>::max()) {
@@ -176,8 +176,8 @@ void MediaExporter::exportVideo(
             diskFull();
             return;
         }
-        // ~50 Mbit/s is well above what the H.264 presets produce at 1080p;
-        // ProRes 4444 needs far more, so scale the estimate for alpha exports.
+        // ~50 mbit/s is well above what the h.264 presets produce at 1080p;
+        // ProRes 4444 needs far more, so scale the estimate for alpha exports
         const double bytesPerSecond = (settings.preserveAlpha ? 60.0 : 6.25) * 1024.0 * 1024.0;
         const double estimate = settings.duration * bytesPerSecond;
         if (freeBytes > 0 && freeBytes < estimate) {
@@ -199,8 +199,8 @@ void MediaExporter::exportVideo(
     const bool prefetchWasEnabled = engine.isExportPrefetchEnabled();
     const int previousQuality = engine.playbackQuality();
     const auto restorePreview = qScopeGuard([&] {
-        // Changing scale invalidates cached frames and pending decode work.
-        // Restore it before requesting the paused preview, on every exit.
+        // changing scale invalidates cached frames and pending decode work.
+        // restore it before requesting the paused preview, on every exit
         engine.setExportPrefetch(prefetchWasEnabled);
         engine.setPlaybackQuality(previousQuality);
         engine.setAsyncDecodeEnabled(asyncWasEnabled);
@@ -236,16 +236,16 @@ void MediaExporter::exportVideo(
     spec.outputPath = settings.outputPath;
     spec.input = (!settings.preserveAlpha && !glWidget->exportNeedsCpuOverlay())
         ? ExportPixelInput::Yuv420 : ExportPixelInput::Rgba;
-    // BT.709 for HD output, BT.601 for SD, on every path, and tagged.
+    // bt.709 for hd output, bt.601 for sd, on every path, and tagged
     spec.matrix = exportMatrixForSize(exportW, exportH);
     glWidget->setExportYuvMatrix(spec.matrix);
-    progress.setLabelText("Checking hardware encoder...");
+    progress.setLabelText("Checking hardware encoder…");
     QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
     if (progress.wasCanceled()) {
         reportCancellation();
         return;
     }
-    spec.useNvenc = ExportEncoding::resolveNvenc(settings.encoder, settings.preserveAlpha, ffmpegPath, [&] {
+    spec.encoder = ExportEncoding::resolve(settings.encoder, settings.preserveAlpha, ffmpegPath, [&] {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
         return progress.wasCanceled();
     });
@@ -253,17 +253,20 @@ void MediaExporter::exportVideo(
         reportCancellation();
         return;
     }
-    if (settings.encoder == ExportEncoder::Nvenc && !spec.useNvenc && !settings.preserveAlpha) {
-        qWarning() << "NVENC requested but unavailable; exporting with x264.";
+    // only a named gpu encoder counts as a fallback. auto never promised one
+    const bool fellBack = !settings.preserveAlpha && spec.encoder == ExportEncoder::X264 &&
+        settings.encoder != ExportEncoder::X264 && settings.encoder != ExportEncoder::Auto;
+    if (fellBack) {
+        qWarning().noquote() << ExportEncoding::label(settings.encoder) << "requested but unavailable; exporting with x264.";
     }
-    // Use the playback mix. FFmpeg only encodes the audio.
+    // use the playback mix. FFmpeg only encodes the audio
     const QDir outputDir = destination.dir();
     QTemporaryFile soundtrackFile(outputDir.filePath("z-sound-XXXXXX.f32"));
     QTemporaryFile chaptersFile(outputDir.filePath("z-chapters-XXXXXX.txt"));
     QString loudnessNote;
     int chapterCount = 0;
     if (settings.chapters) {
-        // Markers in the range, in time order: each chapter runs to the next one.
+        // markers in the range, in time order: each chapter runs to the next one
         std::vector<TimelineMarker> markers;
         for (const TimelineMarker& marker : Project::instance().getMarkers()) {
             if (marker.time >= settings.startTime - 1e-9 && marker.time < settings.startTime + settings.duration - 1e-3) {
@@ -276,8 +279,8 @@ void MediaExporter::exportVideo(
                 text.replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;").replace("#", "\\#").replace("\n", "\\\n");
                 return text;
             };
-            // MP4 / MOV chapter tracks start at 0 (and YouTube expects a
-            // chapter at 0:00): time before the first marker is its own chapter.
+            // mp4 / mov chapter tracks start at 0 (and YouTube expects a
+            // chapter at 0:00): time before the first marker is its own chapter
             if (markers.front().time - settings.startTime > 1e-3) {
                 TimelineMarker opening;
                 opening.time = settings.startTime;
@@ -307,9 +310,9 @@ void MediaExporter::exportVideo(
         const AudioBusConfig buses = AudioTimeline::buses(Project::instance().getTracks(), Project::instance().masterAudioEffects());
         float masterGain = static_cast<float>(Project::instance().getMasterVolume());
         if (!soundtrack.empty() && settings.normalizeLoudness) {
-            // Measure the mix exactly as it will be exported, then set the
-            // master gain for the target (held back by the peak ceiling).
-            progress.setLabelText("Measuring loudness...");
+            // measure the mix exactly as it will be exported, then set the
+            // master gain for the target (held back by the peak ceiling)
+            progress.setLabelText("Measuring loudness…");
             progress.setRange(0, 1000);
             QElapsedTimer measureUi;
             measureUi.start();
@@ -353,7 +356,7 @@ void MediaExporter::exportVideo(
             const int64_t soundtrackFrames = static_cast<int64_t>(std::llround(settings.duration * kSoundtrackRate));
             int64_t mixedFrames = 0;
             bool writeFailed = !soundtrackFile.open();
-            progress.setLabelText("Mixing soundtrack...");
+            progress.setLabelText("Mixing soundtrack…");
             progress.setRange(0, 1000);
             QElapsedTimer mixTimer;
             mixTimer.start();
@@ -407,7 +410,7 @@ void MediaExporter::exportVideo(
         }
     }
     const QStringList arguments = ExportEncoding::buildArguments(spec);
-    const QString encoderLabel = settings.preserveAlpha ? "ProRes 4444" : (spec.useNvenc ? "NVENC" : "x264");
+    const QString encoderLabel = settings.preserveAlpha ? QStringLiteral("ProRes 4444") : ExportEncoding::label(spec.encoder);
     qInfo() << "Export encoder:" << encoderLabel << "input" << (spec.input == ExportPixelInput::Yuv420 ? "yuv420p (GPU)" : "rgba");
 
     QByteArray encoderLog;
@@ -429,12 +432,12 @@ void MediaExporter::exportVideo(
     QElapsedTimer timer;
     timer.start();
 
-    // Keep rendering on the GL context thread.
+    // keep rendering on the gl context thread
     std::vector<uint8_t> rgbaBuffer;
     std::vector<uint8_t> frameBuffer;
     const qint64 frameBytes = ExportEncoding::bytesPerFrame(spec);
     const bool yuvInput = spec.input == ExportPixelInput::Yuv420;
-    // Throttle UI refresh, not per-frame cancellation checks.
+    // throttle ui refresh, not per-frame cancellation checks
     QElapsedTimer uiRefresh;
     uiRefresh.start();
     auto refreshUiIfDue = [&]() {
@@ -458,7 +461,7 @@ void MediaExporter::exportVideo(
             }
             offset += accepted;
         }
-        // Let FFmpeg drain in the background; only block when the queue is deep.
+        // let FFmpeg drain in the background; only block when the queue is deep
         while (proc.bytesToWrite() > frameBytes * 3) {
             proc.waitForBytesWritten(50);
             refreshUiIfDue();
@@ -510,7 +513,7 @@ void MediaExporter::exportVideo(
             QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
         }
     };
-    // Pipelined YUV readback returns the previous frame.
+    // pipelined yuv readback returns the previous frame
     glWidget->resetExportYuv420Pipeline();
     auto flushPipelinedFrame = [&]() {
         bool havePending = false;
@@ -576,7 +579,7 @@ void MediaExporter::exportVideo(
         if (yuvInput) {
             rendered = glWidget->renderExportFrameYuv420Pipelined(exportW, exportH, frameBuffer, haveFrame);
             if (!rendered) {
-                // Drain the pending frame before falling back to keep frames in order.
+                // drain the pending frame before falling back to keep frames in order
                 if (!flushPipelinedFrame()) {
                     reportWriteFailure();
                     return;
@@ -670,7 +673,7 @@ void MediaExporter::exportVideo(
         if (now.exists() != replacing || (replacing && (now.size() != priorSize || now.lastModified() != priorModified))) {
             publishError = QStringLiteral("the destination changed during export and was not overwritten");
         } else {
-            // Renaming within the same folder replaces a file without deleting it first.
+            // renaming within the same folder replaces a file without deleting it first
             std::error_code error;
             std::filesystem::rename(QFileInfo(settings.outputPath).filesystemFilePath(), now.filesystemFilePath(), error);
             if (error) publishError = QStringLiteral("the file could not be moved into place (is the destination open?)");
@@ -699,6 +702,7 @@ void MediaExporter::exportVideo(
                 .arg(publishError, QDir::toNativeSeparators(settings.outputPath)));
     } else {
         QStringList details{QDir::toNativeSeparators(finalOutputPath), "Encoder: " + encoderLabel};
+        if (fellBack) details.last() += QString(" (%1 is not available on this computer)").arg(ExportEncoding::label(settings.encoder));
         details << QString("%1 frames at %2 fps").arg(encodedFrames).arg(settings.fps, 0, 'g', 8);
         if (!loudnessNote.isEmpty()) details << loudnessNote;
         if (chapterCount > 0) details << QString("%1 chapter%2 from the sequence markers.").arg(chapterCount).arg(chapterCount == 1 ? "" : "s");

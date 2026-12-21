@@ -15,7 +15,7 @@ double dbToGain(double db) {
     return std::pow(10.0, db / 20.0);
 }
 
-// Second-order section, transposed direct form II, one state per channel.
+// second-order section, transposed direct form ii, one state per channel
 struct Biquad {
     double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
     double z1[2] = {0.0, 0.0};
@@ -43,7 +43,7 @@ struct Biquad {
     }
 };
 
-// Audio EQ Cookbook (R. Bristow-Johnson) designs.
+// audio eq cookbook (R. Bristow-Johnson) designs
 double clampFrequency(double frequency, int rate) {
     return std::clamp(frequency, 10.0, rate * 0.45);
 }
@@ -84,7 +84,7 @@ void designShelf(Biquad& f, int rate, double frequency, double gainDb, bool high
 void designPass(Biquad& f, int rate, double frequency, bool high) {
     const double w0 = 2.0 * kPi * clampFrequency(frequency, rate) / rate;
     const double cosw = std::cos(w0);
-    const double alpha = std::sin(w0) / (2.0 * 0.7071067811865476); // Butterworth Q
+    const double alpha = std::sin(w0) / (2.0 * 0.7071067811865476); // butterworth Q
     if (high) {
         f.set((1.0 + cosw) / 2.0, -(1.0 + cosw), (1.0 + cosw) / 2.0, 1.0 + alpha, -2.0 * cosw, 1.0 - alpha);
     } else {
@@ -141,7 +141,7 @@ private:
     Biquad filter;
 };
 
-// Follow stereo peaks in linear amplitude; compute hard-knee gain in dB.
+// follow stereo peaks in linear amplitude; compute hard-knee gain in dB
 class Compressor : public Processor {
 public:
     Compressor(const AudioEffect& effect, int rate) : rate(rate) { update(effect); }
@@ -178,7 +178,7 @@ private:
     double level = 0.0;
 };
 
-// Clamp after the gain envelope to enforce a hard ceiling.
+// clamp after the gain envelope to enforce a hard ceiling
 class Limiter : public Processor {
 public:
     Limiter(const AudioEffect& effect, int rate)
@@ -200,7 +200,7 @@ public:
             const double left = stereo[i * 2] * boost;
             const double right = stereo[i * 2 + 1] * boost;
             sounding = sounding || left != 0.0 || right != 0.0;
-            // The sample leaving the delay line now, then the new one in its place.
+            // the sample leaving the delay line now, then the new one in its place
             const float outLeft = delay[static_cast<size_t>(position) * 2];
             const float outRight = delay[static_cast<size_t>(position) * 2 + 1];
             delay[static_cast<size_t>(position) * 2] = static_cast<float>(left);
@@ -208,11 +208,11 @@ public:
             position = (position + 1) % length;
             const double peak = std::max(std::abs(left), std::abs(right));
             const double needed = peak > ceiling ? ceiling / peak : 1.0;
-            // Window minimum of the needed gains (monotonic queue).
+            // window minimum of the needed gains (monotonic queue)
             while (!window.empty() && window.back().second >= needed) window.pop_back();
             window.emplace_back(counter, needed);
-            // The window spans the sample leaving the delay line now (written
-            // `length` steps ago) up to the one just written.
+            // the window spans the sample leaving the delay line now (written
+            // `length` steps ago) up to the one just written
             while (window.front().first < counter - length) window.pop_front();
             ++counter;
             const double target = window.front().second;
@@ -222,7 +222,7 @@ public:
             stereo[i * 2] = static_cast<float>(std::clamp(outLeft * gain, -limit, limit));
             stereo[i * 2 + 1] = static_cast<float>(std::clamp(outRight * gain, -limit, limit));
         }
-        // The last samples of a clip are still in the delay line when it ends.
+        // the last samples of a clip are still in the delay line when it ends
         tail = sounding ? length : std::max(0, tail - frames);
     }
     void reset() override {
@@ -234,7 +234,7 @@ public:
         tail = 0;
     }
     bool hasTail() const override { return tail > 0; }
-    // A sample leaves the delay line lookahead + 1 frames after it entered.
+    // a sample leaves the delay line lookahead + 1 frames after it entered
     int latency() const override { return lookahead + 1; }
 
 private:
@@ -298,7 +298,7 @@ private:
     int tail = 0;
 };
 
-// Credit to Freeverb i cant code this shit bro
+// credit to freeverb i cant code this shit bro
 class Reverb : public Processor {
 public:
     Reverb(const AudioEffect& effect, int rate) : rate(rate) {
@@ -407,7 +407,7 @@ private:
     int tail = 0;
 };
 
-// In-place radix-2 FFT. The inverse is unnormalized.
+// in-place radix-2 fft. the inverse is unnormalized
 class Fft {
 public:
     explicit Fft(int size)
@@ -463,7 +463,7 @@ private:
     std::vector<double> sines;
 };
 
-// Mirror FFT gains to keep both channels real. Compensate one window of delay in the mixer.
+// mirror fft gains to keep both channels real. compensate one window of delay in the mixer
 class DeNoise : public Processor {
 public:
     DeNoise(const AudioEffect& effect, int rate)
@@ -495,7 +495,7 @@ public:
             const double right = stereo[i * 2 + 1];
             const bool zero = left == 0.0 && right == 0.0;
             sounding = sounding || !zero;
-            // Frames since the last sample of a run of digital silence.
+            // frames since the last sample of a run of digital silence
             zeroRun = zero ? zeroRun + 1 : 0;
             silentAge = zeroRun >= kSilentRun ? 0 : std::min(silentAge + 1, size);
             inLeft[static_cast<size_t>(rover)] = left;
@@ -507,7 +507,7 @@ public:
                 processFrame();
             }
         }
-        // Sound still inside the analysis buffers comes out up to a window later.
+        // sound still inside the analysis buffers comes out up to a window later
         tail = sounding ? 2 * size : std::max(0, tail - frames);
     }
     void reset() override {
@@ -530,9 +530,9 @@ public:
         silentAge = 0; // the zeros the buffers start with count as silence
     }
     bool hasTail() const override { return tail > 0; }
-    // Input is analysed a whole window at a time, then overlap-added.
+    // input is analysed a whole window at a time, then overlap-added
     int latency() const override { return size; }
-    // Settling, half the adaptation window (the floor is fully in), a window.
+    // settling, half the adaptation window (the floor is fully in), a window
     int warmup() const override { return (kSettleHops + kSubWindows / 2 * subHops) * step + size; }
 
 private:
@@ -562,7 +562,7 @@ private:
             for (int k = 0; k < bins; ++k) {
                 const size_t a = static_cast<size_t>(k);
                 const size_t b = static_cast<size_t>(k == 0 ? 0 : size - k);
-                // Left = (X[k] + conj X[N-k]) / 2, right = (X[k] - conj X[N-k]) / 2i.
+                // left = (X[k] + conj X[N-k]) / 2, right = (X[k] - conj X[N-k]) / 2i
                 const double sumRe = re[a] + re[b];
                 const double sumIm = im[a] - im[b];
                 const double differenceRe = re[a] - re[b];
@@ -571,8 +571,8 @@ private:
                 channelPower[half + a] = 0.25 * (differenceRe * differenceRe + differenceIm * differenceIm);
                 power[a] = channelPower[a] + channelPower[half + a];
             }
-            // Learn only from frames of real sound: no digital silence in the
-            // window, above about -140 dBFS.
+            // learn only from frames of real sound: no digital silence in the
+            // window, above about -140 dBFS
             if (silentAge >= size && energy > 1e-14 * size) estimate();
             for (int k = 0; k < bins; ++k) {
                 const size_t a = static_cast<size_t>(k);
@@ -586,7 +586,7 @@ private:
                 }
             }
             fft.run(re.data(), im.data(), true);
-            // Hann analysis times Hann synthesis sums to 1.5 at 75 % overlap.
+            // hann analysis times hann synthesis sums to 1.5 at 75 % overlap
             const double scale = 2.0 / 3.0 / size;
             for (int n = 0; n < size; ++n) {
                 const size_t i = static_cast<size_t>(n);
@@ -594,7 +594,7 @@ private:
                 accumRight[i] += im[i] * window[i] * scale;
             }
         }
-        // The first hop is complete: hand it out, slide everything by a hop.
+        // the first hop is complete: hand it out, slide everything by a hop
         std::copy(accumLeft.begin(), accumLeft.begin() + step, outLeft.begin());
         std::copy(accumRight.begin(), accumRight.begin() + step, outRight.begin());
         for (auto* accum : {&accumLeft, &accumRight}) {
@@ -607,13 +607,13 @@ private:
     void estimate() {
         const size_t values = static_cast<size_t>(2 * bins); // left bins, then right bins
         if (seenHops < (1 << 30)) ++seenHops;
-        // A running mean at first (the first frame alone, then 1/2, 1/3...).
+        // a running mean at first (the first frame alone, then 1/2, 1/3...)
         const double keep = std::min(smoothing, 1.0 - 1.0 / seenHops);
         for (size_t i = 0; i < values; ++i) smoothed[i] = keep * smoothed[i] + (1.0 - keep) * channelPower[i];
         if (seenHops < kSettleHops) return; // gains stay as they are (unity after a reset)
         for (size_t i = 0; i < values; ++i) currentMin[i] = std::min(currentMin[i], smoothed[i]);
         if (++subCount >= subHops) {
-            // A sub-window is complete: it replaces the oldest of the eight.
+            // a sub-window is complete: it replaces the oldest of the eight
             std::copy(currentMin.begin(), currentMin.end(), ring.begin() + static_cast<std::ptrdiff_t>(ringIndex * values));
             ringIndex = (ringIndex + 1) % kSubWindows;
             subCount = 0;
@@ -688,8 +688,8 @@ void Chain::configure(const std::vector<AudioEffect>& effects, int rate) {
         if (effect.enabled && AudioEffects::find(effect.type)) wanted.push_back(effect);
     }
     if (wanted == active && rate == currentRate) return;
-    // Same effect types in the same order at the same rate: new parameters
-    // only, the running state stays (moving a knob doesn't click).
+    // same effect types in the same order at the same rate: new parameters
+    // only, the running state stays (moving a knob doesn't click)
     const bool sameShape = rate == currentRate && wanted.size() == active.size() &&
         std::equal(wanted.begin(), wanted.end(), active.begin(), [](const AudioEffect& a, const AudioEffect& b) {
             return a.type == b.type;

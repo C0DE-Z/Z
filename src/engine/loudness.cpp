@@ -12,8 +12,8 @@ namespace Loudness {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kAbsoluteGate = -70.0;     // LUFS
-constexpr double kRelativeGate = -10.0;     // LU below the absolutely gated loudness
-constexpr double kRangeRelativeGate = -20.0; // LU, loudness range (EBU Tech 3342)
+constexpr double kRelativeGate = -10.0;     // lu below the absolutely gated loudness
+constexpr double kRangeRelativeGate = -20.0; // lu, loudness range (ebu tech 3342)
 constexpr int kMomentaryBlocks = 4;          // 400 ms of 100 ms sub-blocks
 constexpr int kShortTermBlocks = 30;         // 3 s
 
@@ -28,7 +28,7 @@ double loudnessOf(double meanSquareSum) {
 }
 
 Meter::Meter(int sampleRate) : rate(std::max(8000, sampleRate)) {
-    // Map the BS.1770 high shelf to the current sample rate via the bilinear transform.
+    // map the bs.1770 high shelf to the current sample rate via the bilinear transform
     {
         const double f0 = 1681.974450955533;
         const double gainDb = 3.999843853973347;
@@ -43,7 +43,7 @@ Meter::Meter(int sampleRate) : rate(std::max(8000, sampleRate)) {
         shelf.a1 = 2.0 * (k * k - 1.0) / a0;
         shelf.a2 = (1.0 - k / q + k * k) / a0;
     }
-    // Stage 2: the revised low-frequency B-curve (RLB), a high-pass near 38 Hz.
+    // stage 2: the revised low-frequency b-curve (rlb), a high-pass near 38 hz
     {
         const double f0 = 38.13547087602444;
         const double q = 0.5003270373238773;
@@ -126,7 +126,7 @@ double Meter::shortTerm() const {
 }
 
 double Meter::integrated() const {
-    // 400 ms gating blocks every 100 ms (75 % overlap).
+    // 400 ms gating blocks every 100 ms (75 % overlap)
     const int blocks = static_cast<int>(subBlocks.size()) - kMomentaryBlocks + 1;
     if (blocks <= 0) return kSilent;
     std::vector<double> meanSquares(static_cast<size_t>(blocks));

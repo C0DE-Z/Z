@@ -1,7 +1,7 @@
 #ifndef AUDIOFX_H
 #define AUDIOFX_H
 
-// Keep filter state across contiguous stereo blocks; reset it on seeks.
+// keep filter state across contiguous stereo blocks; reset it on seeks
 
 #include "core/audioeffects.h"
 
@@ -15,22 +15,22 @@ public:
     virtual ~Processor() = default;
     virtual void process(float* stereo, int frames) = 0;
     virtual void reset() = 0;
-    // Takes new parameters of the same effect type, keeping the running
-    // state (no click when a knob moves). False: rebuild instead.
+    // takes new parameters of the same effect type, keeping the running
+    // state (no click when a knob moves). false: rebuild instead
     virtual bool update(const AudioEffect& effect) = 0;
-    // Still sounding after the input went silent (delay echoes, audio
-    // still inside a look-ahead or analysis buffer).
+    // still sounding after the input went silent (delay echoes, audio
+    // still inside a look-ahead or analysis buffer)
     virtual bool hasTail() const { return false; }
-    // The mixer renders this many frames ahead to compensate for latency.
+    // the mixer renders this many frames ahead to compensate for latency
     virtual int latency() const { return 0; }
-    // Discard this many frames of history when priming after a seek.
+    // discard this many frames of history when priming after a seek
     virtual int warmup() const { return 0; }
 };
 
-// nullptr for unknown types.
+// nullptr for unknown types
 std::unique_ptr<Processor> create(const AudioEffect& effect, int rate);
 
-// The enabled effects of one track (or the master), in order.
+// the enabled effects of one track (or the master), in order
 class Chain {
 public:
     void configure(const std::vector<AudioEffect>& effects, int rate);
@@ -38,10 +38,10 @@ public:
     void reset();
     bool empty() const { return processors.empty(); }
     bool hasTail() const;
-    // Total output delay of the chain in frames.
+    // total output delay of the chain in frames
     int latency() const { return totalLatency; }
-    // Frames of input to pre-roll after a reset: the longest warm-up of any
-    // effect, plus the chain's latency (so later effects get it too).
+    // frames of input to pre-roll after a reset: the longest warm-up of any
+    // effect, plus the chain's latency (so later effects get it too)
     int warmup() const;
 
 private:

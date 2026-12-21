@@ -15,7 +15,7 @@ Signature signatureOf(const DecodedVideoFrame& frame) {
     const int w = frame.width;
     const int h = frame.height;
     if (w <= 0 || h <= 0 || frame.rgbData.size() < static_cast<size_t>(w) * h * 3) return sig;
-    // Colour histogram over a grid of about 96x54 samples.
+    // colour histogram over a grid of about 96x54 samples
     const int stepX = std::max(1, w / 96);
     const int stepY = std::max(1, h / 54);
     int samples = 0;
@@ -29,7 +29,7 @@ Signature signatureOf(const DecodedVideoFrame& frame) {
     for (auto& channel : sig.histogram) {
         for (float& bin : channel) bin /= std::max(1, samples);
     }
-    // Coarse luma picture: 32x18 block averages.
+    // coarse luma picture: 32x18 block averages
     for (int by = 0; by < 18; ++by) {
         const int y0 = by * h / 18;
         const int y1 = std::max(y0 + 1, (by + 1) * h / 18);
@@ -58,7 +58,7 @@ double difference(const Signature& a, const Signature& b) {
     for (int c = 0; c < 3; ++c) {
         for (int i = 0; i < 16; ++i) histogram += std::abs(a.histogram[c][i] - b.histogram[c][i]);
     }
-    histogram /= 6.0; // 0..1 (each channel's L1 distance is at most 2)
+    histogram /= 6.0; // 0..1 (each channel's l1 distance is at most 2)
     double luma = 0.0;
     for (int y = 0; y < 18; ++y) {
         for (int x = 0; x < 32; ++x) luma += std::abs(int(a.luma[y][x]) - int(b.luma[y][x]));
@@ -101,7 +101,7 @@ Result detect(const std::string& filePath, double start, double end, const Optio
         ++result.framesAnalysed;
         if (havePrevious) {
             const double change = difference(previous, sig);
-            // Against the typical recent change: a cut stands out from motion.
+            // against the typical recent change: a cut stands out from motion
             double typical = 0.0;
             if (!recent.empty()) {
                 std::vector<double> sorted(recent.begin(), recent.end());
@@ -121,7 +121,7 @@ Result detect(const std::string& filePath, double start, double end, const Optio
         }
         previous = sig;
         havePrevious = true;
-        // The next frame: the middle of the following frame interval.
+        // the next frame: the middle of the following frame interval
         t = std::max(t + frameDuration * 0.5, pts + frameDuration * 1.5);
     }
     if (progress) progress(1.0);

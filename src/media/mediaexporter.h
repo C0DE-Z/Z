@@ -19,12 +19,12 @@ struct ExportSettings {
     double startTime = 0.0;
     double duration = 0.0;
     bool includeAudio = true;
-    // The sample peak ceiling takes priority over the loudness target.
+    // the sample peak ceiling takes priority over the loudness target
     bool normalizeLoudness = false;
     double loudnessTarget = -23.0;   // LUFS
     double peakCeiling = -1.0;       // dBFS (sample peak)
-    // Sequence markers in the range become chapters (MP4 / MOV), named after
-    // the markers; each runs to the next marker or the end.
+    // sequence markers in the range become chapters (mp4 / mov), named after
+    // the markers; each runs to the next marker or the end
     bool chapters = false;
     bool preserveAlpha = false;
     ExportEncoder encoder = ExportEncoder::Auto;
@@ -44,8 +44,8 @@ public:
         bool wasPlaying,
         double markIn = -1.0,
         double markOut = -1.0,
-        // The sequence frame and rate (Sequence Settings); invalid/0: the
-        // active clip's.
+        // the sequence frame and rate (sequence settings); invalid/0: the
+        // active clip's
         QSize sequenceSize = QSize(),
         double sequenceFps = 0.0,
         FramePreparation prepareFrame = {},

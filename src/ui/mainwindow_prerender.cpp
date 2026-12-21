@@ -12,8 +12,8 @@
 #include <cmath>
 
 void MainWindow::clearStackPreviews() {
-    // A modal render pumps events for Cancel. Invalidate even the first batch,
-    // which is not published to stackPreview yet, if a source changes there.
+    // a modal render pumps events for cancel. invalidate even the first batch,
+    // which is not published to stackPreview yet, if a source changes there
     ++stackRevision;
     if (!stackPreview) return;
     stackPreview.reset();
@@ -106,8 +106,8 @@ void MainWindow::renderStackedClips(bool selectionOnly) {
         progress.setAutoReset(false);
         progress.show();
 
-        // Read exact frames into the off-screen target set. Keep the existing
-        // picture on screen, not a slideshow of the frames being written.
+        // read exact frames into the off-screen target set. keep the existing
+        // picture on screen, not a slideshow of the frames being written
         const bool async = engine.isAsyncDecodeEnabled();
         engine.setAsyncDecodeEnabled(false);
         setPreviewPending(false);
@@ -136,7 +136,7 @@ void MainWindow::renderStackedClips(bool selectionOnly) {
         };
         qint64 previous = -2;
         const auto render = [&](qint64 slot, StackPreview::Picture& frame) -> QString {
-            // Never feed an effect history across a gap in the rendered set.
+            // never feed an effect history across a gap in the rendered set
             if (slot != previous + 1) glWidget->releaseExportTargets();
             previous = slot;
             const auto failure = prepareExportFrame(grid.seconds(slot), cancelled, size);
@@ -158,8 +158,8 @@ void MainWindow::renderStackedClips(bool selectionOnly) {
         return;
     }
     stackPreview = cache;
-    // The first edit after rendering must start a fresh undo group even if a
-    // very short render completed within the previous slider gesture window.
+    // the first edit after rendering must start a fresh undo group even if a
+    // very short render completed within the previous slider gesture window
     transformEditClock.invalidate();
     generatorEditClock.invalidate();
     lastParameterUndoClock.invalidate();

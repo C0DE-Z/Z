@@ -30,7 +30,7 @@ if exist "%Z_TEST_PREFIX%\bin\cmake.exe" set "PATH=%Z_TEST_PREFIX%\bin;%Z_TEST_P
 if exist "%Z_TEST_PREFIX%\share\qt6\plugins\platforms" set "QT_PLUGIN_PATH=%Z_TEST_PREFIX%\share\qt6\plugins"
 for %%T in (cmake ctest ninja c++ pkg-config ffmpeg ffprobe) do (
     where /q %%T.exe || (
-        echo Missing %%T. Check PATH and Z_TEST_PREFIX. See docs\building\BUILDING.md.
+        echo Missing %%T. Check PATH and Z_TEST_PREFIX. See the Building section of README.md.
         goto failed
     )
 )
@@ -39,7 +39,7 @@ ffmpeg -hide_banner -encoders 2>nul | findstr /i /c:" libx264 " >nul || (
     goto failed
 )
 
-rem Keep the test build independent of installers and deployed runtimes.
+rem keep the test build independent of installers and deployed runtimes
 set "out=%CD%\build-tests"
 set "dml=OFF"
 set "cache=%CD%\build-dependencies\directml"

@@ -27,9 +27,9 @@ void extend(Ranges& ranges, Range r) {
     }
 }
 
-// Keep each picture independently seekable, including its alpha. Incompressible
-// frames are stored verbatim. The file is private to this object and never loaded
-// from a project, so the codec and index do not need a persistent file format.
+// keep each picture independently seekable, including its alpha. incompressible
+// frames are stored verbatim. the file is private to this object and never loaded
+// from a project, so the codec and index do not need a persistent file format
 QByteArray pack(const QByteArray& pixels) {
 #ifdef Z_STACK_ZSTD
     QByteArray encoded(pixels.size(), Qt::Uninitialized);
@@ -64,8 +64,8 @@ StackPreview::Ranges StackPreview::overlaps(const std::vector<TimelineTrack>& tr
         const qint64 nearest = grid.nearest(time);
         return nearest + (grid.seconds(nearest) < time ? 1 : 0);
     };
-    // Sweep clip edges rather than scanning every frame of a long sequence.
-    // Overlaps within a single track never count as two layers.
+    // sweep clip edges rather than scanning every frame of a long sequence.
+    // overlaps within a single track never count as two layers
     struct Edge {
         qint64 frame;
         size_t track;
@@ -98,7 +98,7 @@ StackPreview::Ranges StackPreview::overlaps(const std::vector<TimelineTrack>& tr
     qint64 cursor = 0;
     Ranges result;
     for (const auto& edge : edges) {
-        // An adjustment can sit above a picture, but cannot supply the picture.
+        // an adjustment can sit above a picture, but cannot supply the picture
         if (!pictures.empty() && occupied.size() >= 2 && *pictures.begin() < *occupied.rbegin() &&
             (selection.empty() || selected > 0)) {
             extend(result, {cursor, edge.frame});
@@ -122,7 +122,7 @@ qint64 StackPreview::count(const Ranges& ranges) {
 }
 
 QSize StackPreview::previewSize(QSize sequence, int divisor) {
-    // Preserve portrait aspect as well as landscape. Never upscale small clips.
+    // preserve portrait aspect as well as landscape. never upscale small clips
     if (sequence.isEmpty()) return {};
     const QSize limit = sequence.width() < sequence.height() ? QSize(1080, 1920) : QSize(1920, 1080);
     const double scale = std::min({1.0 / std::max(1, divisor), double(limit.width()) / sequence.width(),

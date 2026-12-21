@@ -93,7 +93,7 @@ void testLinkedSplitUndoRedo() {
     std::cout << "[PASS] testLinkedSplitUndoRedo\n";
 }
 
-// History panel: every step keeps the name of its edit through undo and redo.
+// history panel: every step keeps the name of its edit through undo and redo
 void testNamedSteps() {
     auto& state = AppState::instance();
     auto& proj = Project::instance();

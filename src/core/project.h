@@ -16,7 +16,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 
-// An effect uses the area inside a clip or layer mask, or its complement when `outside` is set.
+// an effect uses the area inside a clip or layer mask, or its complement when `outside` is set
 struct EffectMaskRef {
     std::string maskId;
     bool outside = false;
@@ -26,18 +26,18 @@ struct EffectMaskRef {
 struct AppliedEffect {
     std::string instanceId;
     std::string pluginId;
-    // Content seconds on a clip; timeline seconds on a layer.
+    // content seconds on a clip; timeline seconds on a layer
     double startOffset = 0.0;
     std::vector<ShaderParameter> parameters;
-    // Name displayed in Active Effects;
-    // empty: the effect's own name.
+    // name displayed in active effects;
+    // empty: the effect's own name
     std::string name;
-    // Combine inside masks in list order, then subtract outside masks. No refs means unrestricted.
+    // combine inside masks in list order, then subtract outside masks. no refs means unrestricted
     std::vector<EffectMaskRef> maskRefs;
-    // A file the effect reads (the .cube of Apply LUT); empty: none.
+    // a file the effect reads (the .cube of apply lut); empty: none
     std::string resource;
     bool enabled = true;
-    // A delayed effect trimmed to or past its start is not a whole-clip effect.
+    // a delayed effect trimmed to or past its start is not a whole-clip effect
     std::optional<double> startBeforeIn;
     void rebaseStart(double shift);
 };
@@ -59,8 +59,8 @@ enum class MaskMode {
 struct ClipMask {
     std::string id;
     std::string name = "Mask 1";
-    // Outline colour in Preview and the panels ("#RRGGBB"); new masks cycle
-    // through Labels::kMaskCycle. Empty: the default mask colour.
+    // outline colour in preview and the panels ("#RRGGBB"); new masks cycle
+    // through Labels::kMaskCycle. empty: the default mask colour
     std::string color;
     MaskShapeType shapeType = MaskShapeType::Rectangle;
     MaskMode mode = MaskMode::Add;
@@ -68,7 +68,7 @@ struct ClipMask {
     bool inverted = false;
     bool closed = true;
 
-    // Transform & Feather properties (base values)
+    // transform & feather properties (base values)
     double posX = 0.5; // normalized center (0..1)
     double posY = 0.5;
     double scaleX = 1.0;
@@ -78,7 +78,7 @@ struct ClipMask {
     double opacity = 1.0;  // 0..1
     double expansion = 0.0; // pixels
 
-    // Keyframe curves for animating properties over clip local time
+    // keyframe curves for animating properties over clip local time
     AnimationCurve posXCurve;
     AnimationCurve posYCurve;
     AnimationCurve scaleXCurve;
@@ -90,7 +90,7 @@ struct ClipMask {
     std::vector<MaskPoint> points;
     std::vector<MaskPathKeyframe> pathKeyframes;
 
-    // For effect masks, excludeRegion sets the default polarity of new references.
+    // for effect masks, excludeRegion sets the default polarity of new references
     bool maskSourceClip = false;
     bool excludeRegion = false;
 
@@ -100,7 +100,7 @@ struct ClipMask {
     std::vector<MaskPoint> evalPoints(double localTime, bool* topologyHeld = nullptr) const {
         return MaskPath::evaluate(pathKeyframes, points, localTime, topologyHeld);
     }
-    // Rectangle and ellipse masks are parametric; only path shapes expose vertices.
+    // rectangle and ellipse masks are parametric; only path shapes expose vertices
     bool hasEditablePath() const {
         return shapeType == MaskShapeType::Polygon || shapeType == MaskShapeType::Bezier;
     }
@@ -127,67 +127,67 @@ struct ProjectClip {
     std::string id;
     std::string mediaId;
     std::string linkId;
-    // A group is selected, moved and deleted together.
+    // a group is selected, moved and deleted together
     std::string groupId;
     std::string name;
-    // Label colour ("#RRGGBB"). Empty: the
-    // track's colour.
+    // label colour ("#RRGGBB"). empty: the
+    // track's colour
     std::string label;
-    // A disabled clip stays on the timeline but is
-    // neither shown nor heard (preview and export); lower tracks show through.
+    // a disabled clip stays on the timeline but is
+    // neither shown nor heard (preview and export); lower tracks show through
     bool enabled = true;
     bool premultipliedAlpha = false;
-    // Media clips have no generator ID.
+    // media clips have no generator id
     std::string generator;
     QJsonObject generatorSettings;
-    // A cut or hold changes the visible range, not the animation's source clock.
+    // a cut or hold changes the visible range, not the animation's source clock
     double generatorOrigin = 0.0;
     double generatorSpan = 0.0;
     void pinGeneratorTiming();
     struct GeneratorTime { double position, duration; };
     GeneratorTime generatorTimeAt(double timelineTime) const;
     std::string filePath;
-    // Use the H.264 proxy only for packet datamosh, not normal playback.
+    // use the h.264 proxy only for packet datamosh, not normal playback
     std::string datamoshProxyPath;
-    // Source span depends on speed and timeline duration.
+    // source span depends on speed and timeline duration
     double sourceStart = 0.0;
-    // Length of the clip ON THE TIMELINE (equal to the source span at 1x).
+    // length of the clip on the timeline (equal to the source span at 1x)
     double sourceDuration = 0.0;
     double timelineStart = 0.0;
-    // Static clip volume, linear (1 = 0 dB), used when there are no gain keys.
+    // static clip volume, linear (1 = 0 dB), used when there are no gain keys
     double volume = 1.0;
-    // Fade in/out lengths in timeline seconds (0 = none); see ClipEnvelope.
+    // fade in/out lengths in timeline seconds (0 = none); see ClipEnvelope
     double fadeIn = 0.0;
     double fadeOut = 0.0;
     FadeShape fadeInShape = FadeShape::Linear;
     FadeShape fadeOutShape = FadeShape::Linear;
-    // Part of a fade beyond the clip edge; only set by splits inside a fade.
+    // part of a fade beyond the clip edge; only set by splits inside a fade
     double fadeInOutside = 0.0;
     double fadeOutOutside = 0.0;
-    // Volume keyframes in dB, pinned to source times (sorted).
+    // volume keyframes in dB, pinned to source times (sorted)
     std::vector<GainKey> gainKeys;
-    // Speed / time remapping. For audio, `preservePitch` selects time-stretch
-    // (pitch kept) instead of varispeed (pitch follows speed).
+    // speed / time remapping. for audio, `preservePitch` selects time-stretch
+    // (pitch kept) instead of varispeed (pitch follows speed)
     ClipSpeed speed;
     bool preservePitch = false;
-    // Channel routing and clip pan (stereo balance, -1..1),
-    // applied before the track's volume and pan.
+    // channel routing and clip pan (stereo balance, -1..1),
+    // applied before the track's volume and pan
     AudioChannelMode audioChannels = AudioChannelMode::Stereo;
     double pan = 0.0;
-    // Motion, Opacity and blend mode (video clips); see ClipTransform.
+    // motion, opacity and blend mode (video clips); see ClipTransform
     ClipTransform transform;
     bool useClipEffects = false;
     std::vector<AppliedEffect> effects; 
     std::vector<ClipMask> masks;
-    // Immutable completed scan, shared by Qt's copy-on-write undo snapshots.
+    // immutable completed scan, shared by qt's copy-on-write undo snapshots
     QJsonObject detectionScan;
 
     ClipTimeMap timeMap() const { return ClipTimeMap(sourceStart, sourceDuration, speed); }
-    // Source time at timeline time `t` (seconds on the timeline).
+    // source time at timeline time `t` (seconds on the timeline)
     double sourceAtTimeline(double t) const { return timeMap().sourceAt(t - timelineStart); }
-    // Masks and effect offsets use footage seconds from the in-point.
+    // masks and effect offsets use footage seconds from the in-point
     double contentAtTimeline(double t) const { return sourceAtTimeline(t) - sourceStart; }
-    // Timeline time at which content time `c` plays.
+    // timeline time at which content time `c` plays
     double timelineAtContent(double c) const { return timelineStart + timeMap().localAt(sourceStart + c); }
     double sourceSpan() const { return timeMap().sourceSpan(); }
     bool canSplitAt(double time) const;
@@ -202,8 +202,8 @@ struct ProjectClip {
     }
 };
 
-// Move content-time animation with the footage. Trims and slips are reversible;
-// splits retain only the preceding keys needed for interpolation.
+// move content-time animation with the footage. trims and slips are reversible;
+// splits retain only the preceding keys needed for interpolation
 enum class InPointEdit { TrimOrSlip, Split };
 void retimeClipContent(ProjectClip& clip, double shift, InPointEdit edit = InPointEdit::TrimOrSlip);
 
@@ -226,31 +226,31 @@ struct ProjectTransition {
 struct TimelineTrack {
     int id = 0;
     std::string name;
-    // Track colour ("#RRGGBB"): the header strip and the colour of its clips
-    // that have no label of their own. Empty: the default for the type.
+    // track colour ("#RRGGBB"): the header strip and the colour of its clips
+    // that have no label of their own. empty: the default for the type
     std::string color;
     TimelineTrackType type = TimelineTrackType::Video;
-    // Hidden video tracks do not contribute to preview or export. Locked
-    // tracks reject clip moves, trims, cuts, deletes and drops.
+    // hidden video tracks do not contribute to preview or export. locked
+    // tracks reject clip moves, trims, cuts, deletes and drops
     bool hidden = false;
     bool locked = false;
-    // Follow ripple edits on other tracks.
+    // follow ripple edits on other tracks
     bool syncLocked = true;
     bool targeted = false;
     bool collapsed = false;
     double opacity = 1.0;
     BlendMode blend = BlendMode::Normal;
-    // Muted tracks contribute no audio to preview playback or export.
+    // muted tracks contribute no audio to preview playback or export
     bool muted = false;
-    // When any audio track is soloed, only soloed tracks are heard (mute still wins).
+    // when any audio track is soloed, only soloed tracks are heard (mute still wins)
     bool solo = false;
-    // Linear audio gain for the whole track (1 = unity).
+    // linear audio gain for the whole track (1 = unity)
     double volume = 1.0;
-    // Stereo balance of the track's audio, -1 (left) .. 1 (right); 0 = centre.
+    // stereo balance of the track's audio, -1 (left) .. 1 (right); 0 = centre
     double pan = 0.0;
-    // Audio effects on the track's sum (Audio Track Mixer), in order.
+    // audio effects on the track's sum (audio track mixer), in order
     std::vector<AudioEffect> audioEffects;
-    // Height in the timeline, pixels (0 = default for the track type).
+    // height in the timeline, pixels (0 = default for the track type)
     int height = 0;
     std::vector<ProjectClip> clips;
     std::vector<AppliedEffect> effects;
@@ -263,7 +263,7 @@ namespace TrackLayout {
 int indexOf(const std::vector<TimelineTrack>& tracks, int id);
 int nextId(const std::vector<TimelineTrack>& tracks);
 int videoCount(const std::vector<TimelineTrack>& tracks);
-// Storage is V1..Vn, A1..An. This maps both from and to top-down display rows.
+// storage is V1..Vn, A1..An. this maps both from and to top-down display rows
 constexpr int flipVideoBand(int row, int videos) {
     return row >= 0 && row < videos ? videos - 1 - row : row;
 }
@@ -301,19 +301,19 @@ struct ModulationBinding {
     double scale = 1.0;
 };
 
-// Only split partners spanning the cut. Their right halves share a new link ID.
+// only split partners spanning the cut. their right halves share a new link id
 using SplitIds = std::map<std::string, std::string>;
 bool splitLinkedClips(std::vector<TimelineTrack>& tracks, const std::string& clipId, double cutTime,
                       SplitIds* rightIds = nullptr);
-// An empty filter includes all tracks. Returns the IDs of the right halves.
+// an empty filter includes all tracks. returns the IDs of the right halves
 std::vector<std::string> splitClipsAt(std::vector<TimelineTrack>& tracks, double cutTime,
                                       const std::function<bool(int trackIndex)>& include = {}, SplitIds* rightIds = nullptr,
                                       const std::function<bool(const ProjectClip&)>& includeClip = {});
 
-// Source marks belong to the media even when no timeline clips reference it.
+// source marks belong to the media even when no timeline clips reference it
 struct MediaItem {
     std::string id;          // the clips' mediaId (and the decoder key)
-    std::string name;        // shown in the Project panel
+    std::string name;        // shown in the project panel
     std::string filePath;
     std::string datamoshProxyPath;
     double duration = 0.0;   // seconds; 0 = not known yet
@@ -322,13 +322,13 @@ struct MediaItem {
     int height = 0;
     bool hasVideo = true;
     bool hasAudio = false;
-    double markIn = -1.0;    // Source Monitor marks, media seconds (-1 = none)
+    double markIn = -1.0;    // source monitor marks, media seconds (-1 = none)
     double markOut = -1.0;
     std::string label;       // "#RRGGBB"; empty = the default
 };
 
-// Sequence size and frame rate. 0 = automatic:
-// the first video clip on the timeline sets them.
+// sequence size and frame rate. 0 = automatic:
+// the first video clip on the timeline sets them
 struct SequenceSettings {
     int width = 0;
     int height = 0;
@@ -345,9 +345,9 @@ public:
     }
 
     bool load(const std::string& filePath);
-    // Atomic (temporary file + rename). On failure the previous file is
+    // atomic (temporary file + rename). on failure the previous file is
     // untouched and `error` (if given) says why.
-    // Interactive saves also require a complete backup before replacing an existing project.
+    // interactive saves also require a complete backup before replacing an existing project
     bool save(const std::string& filePath, QString* error = nullptr, bool keepBackup = false);
     QJsonObject toJson() const;
     void fromJson(const QJsonObject& root);
@@ -355,7 +355,7 @@ public:
 
     std::vector<TimelineTrack>& getTracks() { return tracks; }
     const std::vector<TimelineTrack>& getTracks() const { return tracks; }
-    // Kept sorted by time.
+    // kept sorted by time
     std::vector<TimelineMarker>& getMarkers() { return markers; }
     const std::vector<TimelineMarker>& getMarkers() const { return markers; }
     void sortMarkers();
@@ -365,20 +365,20 @@ public:
     std::vector<ModulationBinding>& getModulations() { return modulations; }
 
     double getDuration() const;
-    // Master output gain, linear (1 = 0 dB), after all tracks are mixed.
+    // master output gain, linear (1 = 0 dB), after all tracks are mixed
     double getMasterVolume() const { return masterVolume; }
     void setMasterVolume(double volume) { masterVolume = std::clamp(volume, 0.0, 4.0); }
-    // Audio effects on the master (the sum of all tracks, before the master fader).
+    // audio effects on the master (the sum of all tracks, before the master fader)
     std::vector<AudioEffect>& masterAudioEffects() { return masterEffects; }
     const std::vector<AudioEffect>& masterAudioEffects() const { return masterEffects; }
     SequenceSettings& sequence() { return sequenceSettings; }
     const SequenceSettings& sequence() const { return sequenceSettings; }
-    // Project media (see MediaItem), in the order they were added.
+    // project media (see MediaItem), in the order they were added
     std::vector<MediaItem>& media() { return mediaItems; }
     const std::vector<MediaItem>& media() const { return mediaItems; }
     MediaItem* findMedia(const std::string& id);
     const MediaItem* findMedia(const std::string& id) const;
-    // Known media lengths (media id -> seconds), e.g. for AudioTimeline::build.
+    // known media lengths (media id -> seconds), e.g. for AudioTimeline::build
     std::map<std::string, double> mediaDurations() const {
         std::map<std::string, double> durations;
         for (const MediaItem& item : mediaItems) {
@@ -386,8 +386,8 @@ public:
         }
         return durations;
     }
-    // Adds a media item for every file a clip uses that has none (projects
-    // saved before the Project panel kept its own list). Returns how many.
+    // adds a media item for every file a clip uses that has none (projects
+    // saved before the project panel kept its own list). returns how many
     int addMissingMediaFromClips();
 
 private:

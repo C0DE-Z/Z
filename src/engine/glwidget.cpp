@@ -19,6 +19,7 @@
 #include <QStringList>
 #include <cmath>
 #include <algorithm>
+#include <numbers>
 #include <QDebug>
 #include <QFile>
 #include <QIODevice>
@@ -136,8 +137,8 @@ GLWidget::~GLWidget() {
 }
 
 void GLWidget::invalidatePluginShaders() {
-    // The library can replace its metadata before the next paint. GL objects
-    // belong to this context, not to those temporary records.
+    // the library can replace its metadata before the next paint. gl objects
+    // belong to this context, not to those temporary records
     const bool bind = isValid() && QOpenGLContext::currentContext() != context();
     if (bind) makeCurrent();
     const auto programs = pluginPrograms.children();
@@ -155,7 +156,7 @@ void GLWidget::initializeGL() {
     initializeOpenGLFunctions();
     m_stackTexture = 0;
 
-    // Program IDs are invalid after Qt recreates the GL context.
+    // program IDs are invalid after qt recreates the gl context
     for (auto* shader : findChildren<QOpenGLShaderProgram*>(Qt::FindDirectChildrenOnly)) {
         delete shader;
     }
@@ -229,7 +230,7 @@ void GLWidget::initializeGL() {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 1, 1, 0, GL_RED, GL_UNSIGNED_BYTE, &whitePixel);
     hasMaskTexture = false;
 
-    // Overlap texture uploads with CPU frame preparation.
+    // overlap texture uploads with cpu frame preparation
     glGenBuffers(static_cast<GLsizei>(uploadPbos.size()), uploadPbos.data());
 }
 
@@ -318,7 +319,7 @@ void GLWidget::releaseExportTargets() {
     delete parkedTargets.accumB;
     parkedTargets = PipelineTargets{};
     m_sourceHistory[1] = {};
-    // Underlays keep a feedback history per target set; the export's goes.
+    // underlays keep a feedback history per target set; the export's goes
     for (auto* slotList : {&m_underlays, &m_overlays, &m_retiredUnderlays}) {
         for (auto& slot : *slotList) {
             slot->sourceHistory[1] = {};
@@ -341,7 +342,7 @@ void GLWidget::allocateFBOs(int w, int h) {
     delete fboFeedback;
     delete fboMask;
     delete exportFbo;
-    // Created on demand by the compositor at the new size.
+    // created on demand by the compositor at the new size
     delete fboAccumA;
     delete fboAccumB;
     fboAccumA = nullptr;
@@ -424,7 +425,7 @@ const GLWidget::LutTexture* GLWidget::lutTexture(const std::string& path) {
     }
     glGenTextures(1, &entry.texture);
     glBindTexture(GL_TEXTURE_3D, entry.texture);
-    // Plain client memory, tightly packed (preview uploads may leave a PBO bound).
+    // plain client memory, tightly packed (preview uploads may leave a pbo bound)
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -445,8 +446,8 @@ const GLWidget::LutTexture* GLWidget::lutTexture(const std::string& path) {
 
 QImage GLWidget::grabScopeFrame(int maxWidth) {
     if (!renderedTexture || !passthroughShader || width() <= 0 || height() <= 0) return {};
-    // A small copy of the frame on screen: the scopes need statistics, not
-    // detail, and a tiny readback never stalls the preview.
+    // a small copy of the frame on screen: the scopes need statistics, not
+    // detail, and a tiny readback never stalls the preview
     const QSize source = previewRenderSize();
     const int w = std::clamp(maxWidth, 16, std::max(16, source.width()));
     const int h = std::max(9, static_cast<int>(std::lround(static_cast<double>(w) * source.height() / std::max(1, source.width()))));
@@ -543,7 +544,7 @@ bool GLWidget::renderExportFrame(int targetW, int targetH, std::vector<uint8_t>&
 
     if (!readCompositeRgba(targetW, targetH, outRgbaBuffer.data())) return false;
 
-    // Flip the bottom-up GL readback once for FFmpeg.
+    // flip the bottom-up gl readback once for FFmpeg
     const size_t rowBytes = static_cast<size_t>(targetW) * 4;
     std::vector<uint8_t> rowBuffer(rowBytes);
     for (int y = 0; y < targetH / 2; ++y) {
@@ -613,8 +614,8 @@ void GLWidget::setYuvExportUniforms() {
 }
 
 bool GLWidget::collectPendingYuvLocked(std::vector<uint8_t>& outYuv) {
-    // Requires the context to be current. Maps the PBO filled by the previous
-    // call; the driver waits only if that copy has not finished yet.
+    // requires the context to be current. maps the pbo filled by the previous
+    // call; the driver waits only if that copy has not finished yet
     const GLuint pbo = yuvReadbackPbos[static_cast<size_t>(1 - yuvReadbackNext)];
     glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
     const void* mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0,
@@ -642,7 +643,7 @@ bool GLWidget::renderExportFrameYuv420Pipelined(int targetW, int targetH, std::v
 
     makeCurrent();
     if (yuvReadbackPending && yuvReadbackBytes != bytes) {
-        // Size changed mid-pipeline: the caller must finish first.
+        // size changed mid-pipeline: the caller must finish first
         doneCurrent();
         return false;
     }
@@ -683,7 +684,7 @@ bool GLWidget::renderExportFrameYuv420Pipelined(int targetW, int targetH, std::v
     renderQuad();
     yuvExportShader->release();
 
-    // Start this frame's copy into a PBO; glReadPixels returns immediately.
+    // start this frame's copy into a pbo; glReadPixels returns immediately
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, yuvReadbackPbos[static_cast<size_t>(yuvReadbackNext)]);
     glReadPixels(0, 0, targetW, outH, GL_RED, GL_UNSIGNED_BYTE, nullptr);
@@ -692,8 +693,8 @@ bool GLWidget::renderExportFrameYuv420Pipelined(int targetW, int targetH, std::v
 
     bool ok = true;
     if (yuvReadbackPending) {
-        // The other PBO holds the previous frame; collect it while this
-        // frame's copy proceeds on the GPU.
+        // the other pbo holds the previous frame; collect it while this
+        // frame's copy proceeds on the gpu
         ok = collectPendingYuvLocked(outYuv);
         hasOutput = ok;
     }
@@ -708,8 +709,8 @@ bool GLWidget::finishExportYuv420Pipeline(std::vector<uint8_t>& outYuv, bool& ha
     if (!yuvReadbackPending) return true;
     if (!context()) return false;
     makeCurrent();
-    // The newest frame is in the PBO before yuvReadbackNext, which is the
-    // one collectPendingYuvLocked() reads.
+    // the newest frame is in the pbo before yuvReadbackNext, which is the
+    // one collectPendingYuvLocked() reads
     const bool ok = collectPendingYuvLocked(outYuv);
     doneCurrent();
     hasOutput = ok;
@@ -722,8 +723,8 @@ void GLWidget::resetExportYuv420Pipeline() {
 }
 
 void GLWidget::resizeGL(int w, int h) {
-    // The pipeline targets are sized by renderPipeline (preview render size,
-    // or the export's size while an export owns them).
+    // the pipeline targets are sized by renderPipeline (preview render size,
+    // or the export's size while an export owns them)
     glViewport(0, 0, w, h);
 }
 
@@ -779,7 +780,7 @@ void GLWidget::updateFrame(std::shared_ptr<const DecodedVideoFrame> frame) {
     m_stackPixels.clear();
     if (sharedCurrentFrame == frame && !isTransitioning) {
         m_displayedSourceTimestamp = frame->timestamp;
-        // Same decoded frame: effects still animate, but the texture is current.
+        // same decoded frame: effects still animate, but the texture is current
         update();
         return;
     }
@@ -875,7 +876,7 @@ void GLWidget::uploadPrimaryVideoTexture(const DecodedVideoFrame& frame, const u
     const uint8_t* sourceData = processed ? processed : frame.rgbData.data();
     const size_t pixelCount = static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height);
     const bool needsAlpha = frame.hasAlpha && !frame.alphaData.empty() && frame.alphaData.size() == pixelCount;
-    // A change in channel count requires a matching texture allocation.
+    // a change in channel count requires a matching texture allocation
     const bool formatChanged = lastFrameHasAlpha != needsAlpha;
 
     if (needsAlpha) {
@@ -977,8 +978,8 @@ void GLWidget::setMaskData(int width, int height, std::vector<uint8_t>&& maskR) 
 }
 
 void GLWidget::refreshEditMaskFrom(const std::vector<ClipMask>& masks) {
-    // Keep the edited copy in sync with the project. A mask that is not in
-    // this list (another clip/layer) leaves the copy untouched.
+    // keep the edited copy in sync with the project. a mask that is not in
+    // this list (another clip/layer) leaves the copy untouched
     if (!m_editMask) return;
     const auto it = std::find_if(masks.begin(), masks.end(),
         [this](const ClipMask& mask) { return mask.id == m_editMask->id; });
@@ -1035,8 +1036,8 @@ void GLWidget::uploadMaskPixels(const std::vector<uint8_t>& pixels, int width, i
     hasMaskTexture = true;
 }
 
-// Use exactly one geometry for each guide in preview and export. A model
-// contour is a data source, not an unconditional second drawing pass.
+// use exactly one geometry for each guide in preview and export. a model
+// contour is a data source, not an unconditional second drawing pass
 static QString detectionConfidence(const DetectionBox& box) {
     if (box.interpolated) return "estimated";
     QString confidence = QString::number(qRound(box.confidence * 100)) + "%";
@@ -1096,7 +1097,7 @@ void GLWidget::setTimelineDragActive(bool active) {
 
 void GLWidget::paintEvent(QPaintEvent* event) {
     if (m_timelineDrag) {
-        // Keep Qt's last composited framebuffer, including its overlays.
+        // keep qt's last composited framebuffer, including its overlays
         m_paintDeferred = true;
         return;
     }
@@ -1107,7 +1108,7 @@ void GLWidget::paintEvent(QPaintEvent* event) {
         !m_editMask && !m_maskDrawing) return;
 
     QPainter painter(this);
-    // Reset GL state before Qt paints or its glyph atlas can be corrupted.
+    // reset gl state before qt paints or its glyph atlas can be corrupted
     painter.beginNativePainting();
     glUseProgram(0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
@@ -1132,7 +1133,7 @@ void GLWidget::paintEvent(QPaintEvent* event) {
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
 
-    // Draw editor overlays after rendering so exports exclude them.
+    // draw editor overlays after rendering so exports exclude them
     const QColor guideColor(110, 231, 183, 185);
     QPen guidePen(guideColor, 1.0, Qt::DashLine);
     painter.setPen(guidePen);
@@ -1178,7 +1179,7 @@ void GLWidget::paintEvent(QPaintEvent* event) {
     const auto centerOf = [](const DetectionBox& box) {
         return QPointF(box.x + box.w * 0.5, box.y + box.h * 0.5);
     };
-    // Flip Y once: detector coordinates start at the bottom, QPainter at the top.
+    // flip Y once: detector coordinates start at the bottom, QPainter at the top
     const auto previewPoint = [&](float x, float y) {
         return QPointF(x * width(), (1.0f - y) * height());
     };
@@ -1193,8 +1194,8 @@ void GLWidget::paintEvent(QPaintEvent* event) {
     const size_t visibleCount = std::min(
         detections.size(), static_cast<size_t>(m_detectionOverlayOptions.maxDetections));
 
-    // Badges already on screen; overlapping detections must not print their
-    // labels on top of each other.
+    // badges already on screen; overlapping detections must not print their
+    // labels on top of each other
     std::vector<QRect> placedBadges;
     placedBadges.reserve(visibleCount);
 
@@ -1289,8 +1290,8 @@ void GLWidget::paintEvent(QPaintEvent* event) {
         badgeY = std::clamp(badgeY, 0, std::max(0, height() - badgeH));
         QRect badge(badgeX, badgeY, badgeW, badgeH);
 
-        // Nudge colliding badges down until they find free space instead of
-        // double-printing text on top of an existing label.
+        // nudge colliding badges down until they find free space instead of
+        // double-printing text on top of an existing label
         for (int attempt = 0; attempt < 16; ++attempt) {
             const bool collides = std::any_of(placedBadges.begin(), placedBadges.end(),
                 [&badge](const QRect& placed) { return badge.intersects(placed); });
@@ -1303,8 +1304,8 @@ void GLWidget::paintEvent(QPaintEvent* event) {
         }
         placedBadges.push_back(badge);
 
-        // Dark plate with a colored accent strip: readable over bright and
-        // dark footage alike, unlike saturated fill with near-black text.
+        // dark plate with a colored accent strip: readable over bright and
+        // dark footage alike, unlike saturated fill with near-black text
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(12, 10, 18, 200));
         painter.drawRoundedRect(badge, 3.0, 3.0);
@@ -1315,7 +1316,7 @@ void GLWidget::paintEvent(QPaintEvent* event) {
 
         painter.setBrush(Qt::NoBrush);
         const QRect textArea = badge.adjusted(accentWidth + paddingX, 0, -paddingX, 0);
-        // Rasterize text on the CPU to isolate glyphs from renderer GL state.
+        // rasterize text on the cpu to isolate glyphs from renderer gl state
         QImage textImage(textArea.size(), QImage::Format_ARGB32_Premultiplied);
         textImage.fill(Qt::transparent);
         {
@@ -1341,7 +1342,7 @@ namespace {
 const QColor kMaskColor(232, 85, 244);
 const QColor kMaskAccent(56, 189, 248);
 
-// A mask's own colour, or the default mask colour.
+// a mask's own colour, or the default mask colour
 QColor maskColor(const ClipMask& mask) {
     const std::string hex = Labels::normalized(mask.color);
     return hex.empty() ? kMaskColor : QColor(QString::fromStdString(hex));
@@ -1350,9 +1351,9 @@ constexpr double kVertexHitRadius = 8.0;
 constexpr double kHandleHitRadius = 8.0;
 constexpr double kSegmentHitRadius = 7.0;
 constexpr double kRotateHandleDistance = 42.0;
-// Keeps the feather handle clear of the outline so it is never grabbed instead of an edge.
+// keeps the feather handle clear of the outline so it is never grabbed instead of an edge
 constexpr double kFeatherHandleGap = 16.0;
-// The scale handle sits outside the bounding-box corner so it never covers a vertex.
+// the scale handle sits outside the bounding-box corner so it never covers a vertex
 constexpr double kScaleHandleGap = 16.0;
 
 QPointF scaleHandlePosition(const QTransform& localToView, const QRectF& localBounds) {
@@ -1499,7 +1500,7 @@ void GLWidget::renderMaskDrawingPreview(QPainter& painter) {
                     path.lineTo(toView(b));
                 }
             }
-            // Rubber band to the cursor (or the drag start while placing a point).
+            // rubber band to the cursor (or the drag start while placing a point)
             path.lineTo(m_maskDrawInProgress ? m_maskDrawStart : m_maskDrawCurrent);
             painter.setBrush(Qt::NoBrush);
             painter.drawPath(path);
@@ -1532,8 +1533,8 @@ void GLWidget::renderMaskDrawingPreview(QPainter& painter) {
 }
 
 void GLWidget::renderSiblingMaskOutlines(QPainter& painter) {
-    // The other masks of the edited mask's clip (or layer), as thin outlines
-    // in their own colours.
+    // the other masks of the edited mask's clip (or layer), as thin outlines
+    // in their own colours
     if (!m_editMask || width() <= 0 || height() <= 0) return;
     const auto owns = [this](const std::vector<ClipMask>& masks) {
         return std::any_of(masks.begin(), masks.end(), [this](const ClipMask& m) { return m.id == m_editMask->id; });
@@ -1582,7 +1583,7 @@ void GLWidget::renderMaskDirectOverlay(QPainter& painter) {
     const QPainterPath effective = rasterToView.map(rasterEffective);
     painter.setPen(Qt::NoPen);
     if (mask.excludeRegion) {
-        // Hatched: this area is removed / has effects blocked.
+        // hatched: this area is removed / has effects blocked
         painter.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 110), Qt::BDiagPattern));
     } else {
         painter.setBrush(QColor(color.red(), color.green(), color.blue(), mask.inverted ? 14 : 34));
@@ -1599,7 +1600,7 @@ void GLWidget::renderMaskDirectOverlay(QPainter& painter) {
         painter.drawPath(effective);
     }
 
-    // Feather extent and its drag handle (above the selection).
+    // feather extent and its drag handle (above the selection)
     const double featherRaster = sample.feather * pixelScale;
     if (!rasterEffective.isEmpty()) {
         if (featherRaster > 0.5) {
@@ -1653,7 +1654,7 @@ void GLWidget::renderMaskDirectOverlay(QPainter& painter) {
         }
     }
 
-    // Centre, rotation and scale handles.
+    // centre, rotation and scale handles
     const QPointF center = localToView.map(QPointF(0.0, 0.0));
     painter.setPen(QPen(Qt::white, 1.5));
     painter.setBrush(QColor(color.red(), color.green(), color.blue(), 180));
@@ -1833,7 +1834,7 @@ void GLWidget::mousePressEvent(QMouseEvent* event) {
         bool invertible = false;
         const QTransform viewToLocal = localToView.inverted(&invertible);
         if (invertible && QLineF(position, scaleHandle).length() <= 9.0) {
-            // Scale relative to the grabbed point so the handle tracks the cursor.
+            // scale relative to the grabbed point so the handle tracks the cursor
             m_dragScaleAnchor = viewToLocal.map(scaleHandle);
             beginDrag(m_draggingMaskScale);
             return;
@@ -1855,7 +1856,7 @@ void GLWidget::mousePressEvent(QMouseEvent* event) {
 
     if (mask.hasEditablePath()) {
         const auto& points = sample.points;
-        // Tangent handles of the selected vertex take priority over vertices.
+        // tangent handles of the selected vertex take priority over vertices
         if (mask.shapeType == MaskShapeType::Bezier && m_selectedPointIndex >= 0 &&
             m_selectedPointIndex < static_cast<int>(points.size())) {
             const MaskPoint& point = points[static_cast<size_t>(m_selectedPointIndex)];
@@ -1876,7 +1877,7 @@ void GLWidget::mousePressEvent(QMouseEvent* event) {
             if (QLineF(position, vertexToView(sample, points[i].x, points[i].y)).length() > kVertexHitRadius) continue;
             m_selectedPointIndex = static_cast<int>(i);
             if (event->modifiers() & Qt::AltModifier) {
-                // Alt-click converts between corner and smooth.
+                // alt-click converts between corner and smooth
                 emit maskEditStarted();
                 MaskPath::toggleSmooth(m_editPoints, mask.closed, static_cast<int>(i));
                 emit maskPathEdited(m_editPoints, mask.closed, true);
@@ -1888,7 +1889,7 @@ void GLWidget::mousePressEvent(QMouseEvent* event) {
             event->accept();
             return;
         }
-        // Ctrl-click on the outline inserts a vertex there and starts dragging it.
+        // ctrl-click on the outline inserts a vertex there and starts dragging it
         if (event->modifiers() & Qt::ControlModifier) {
             float vx = 0.0f;
             float vy = 0.0f;
@@ -1916,7 +1917,7 @@ void GLWidget::mousePressEvent(QMouseEvent* event) {
         }
     }
 
-    // Anywhere on the selection moves the whole mask.
+    // anywhere on the selection moves the whole mask
     QPainterPathStroker hitStroker;
     hitStroker.setWidth(kSegmentHitRadius * 2.0);
     const QPainterPath outline = localToView.map(MaskGenerator::localPath(mask, sample, raster.width(), raster.height()));
@@ -1927,8 +1928,8 @@ void GLWidget::mousePressEvent(QMouseEvent* event) {
         return;
     }
 
-    // Clicking empty space only clears the vertex selection; it never creates
-    // or deletes anything.
+    // clicking empty space only clears the vertex selection; it never creates
+    // or deletes anything
     if (m_selectedPointIndex >= 0) {
         m_selectedPointIndex = -1;
         update();
@@ -1986,7 +1987,7 @@ void GLWidget::mouseMoveEvent(QMouseEvent* event) {
             float& by = m_draggingIncomingHandle ? point.outHandleY : point.inHandleY;
             ax = dx;
             ay = dy;
-            // Smooth points keep their tangents aligned; Alt breaks them.
+            // smooth points keep their tangents aligned; alt breaks them
             if (!(event->modifiers() & Qt::AltModifier)) {
                 const float opposite = std::hypot(bx, by);
                 const float length = std::hypot(dx, dy);
@@ -2032,13 +2033,13 @@ void GLWidget::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
     if (m_draggingMaskRotate) {
-        // Angles are measured in mask-raster space so a stretched preview
-        // still rotates the mask the way it renders.
+        // angles are measured in mask-raster space so a stretched preview
+        // still rotates the mask the way it renders
         const QSize raster = maskRasterSize(width(), height());
         const QPointF centerRaster(m_dragStartPosX * raster.width(), m_dragStartPosY * raster.height());
         const QPointF now = viewToMaskRaster(event->position()) - centerRaster;
         const QPointF start = viewToMaskRaster(m_dragStartPos) - centerRaster;
-        double delta = (std::atan2(now.y(), now.x()) - std::atan2(start.y(), start.x())) * 180.0 / M_PI;
+        double delta = (std::atan2(now.y(), now.x()) - std::atan2(start.y(), start.x())) * 180.0 / std::numbers::pi;
         double rotation = m_dragStartRotation + delta;
         if (event->modifiers() & Qt::ShiftModifier) rotation = std::round(rotation / 15.0) * 15.0;
         emit maskTransformChanged(m_dragStartPosX, m_dragStartPosY, m_dragStartScaleX, m_dragStartScaleY, rotation);
@@ -2053,7 +2054,7 @@ void GLWidget::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
 
-    // Hover feedback.
+    // hover feedback
     const int oldHover = m_hoveredPointIndex;
     m_hoveredPointIndex = -1;
     if (mask.hasEditablePath()) {
@@ -2094,7 +2095,7 @@ void GLWidget::mouseReleaseEvent(QMouseEvent* event) {
             point.y = static_cast<float>(m_maskDrawStart.y() / height());
             const float dx = static_cast<float>((m_maskDrawCurrent.x() - m_maskDrawStart.x()) / width());
             const float dy = static_cast<float>((m_maskDrawCurrent.y() - m_maskDrawStart.y()) / height());
-            // Pen: dragging while placing a point creates a smooth vertex.
+            // pen: dragging while placing a point creates a smooth vertex
             if (m_maskDrawingShape == MaskShapeType::Bezier &&
                 QLineF(m_maskDrawStart, m_maskDrawCurrent).length() >= 3.0) {
                 point.inHandleX = -dx;
@@ -2152,7 +2153,7 @@ void GLWidget::mouseDoubleClickEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
-    // Double-click on the outline adds a vertex (same as Ctrl-click).
+    // double-click on the outline adds a vertex (same as ctrl-click)
     float vx = 0.0f;
     float vy = 0.0f;
     if (stroker.createStroke(outline).contains(event->position()) && viewToVertex(sample, event->position(), vx, vy)) {
@@ -2170,7 +2171,7 @@ void GLWidget::mouseDoubleClickEvent(QMouseEvent* event) {
 }
 
 bool GLWidget::event(QEvent* event) {
-    // Mask edits must consume Delete before the timeline shortcut fires.
+    // mask edits must consume delete before the timeline shortcut fires
     if (event->type() == QEvent::ShortcutOverride) {
         auto* keyEvent = static_cast<QKeyEvent*>(event);
         const int key = keyEvent->key();
@@ -2241,7 +2242,7 @@ void GLWidget::compileCustomPluginShader(ShaderPlugin& plugin) {
     QFile file(QString::fromStdString(plugin.fragmentShaderPath));
     if (file.open(QIODevice::ReadOnly)) {
         QString fragSource = file.readAll();
-        // Keep saved parameter names while avoiding a reserved GLSL identifier.
+        // keep saved parameter names while avoiding a reserved glsl identifier
         if (fragSource.contains("uniform float active;")) {
             fragSource.replace(QRegularExpression(QStringLiteral("\\bactive\\b")), "zEffectActive");
         }
@@ -2327,11 +2328,11 @@ void GLWidget::renderPipeline(int w, int h, bool toScreen, bool isExport) {
 
     if (w <= 0) w = width();
     if (h <= 0) h = height();
-    // Only paintGL renders to the screen; the off-screen renders are exports.
+    // only paintGL renders to the screen; the off-screen renders are exports
     usePipelineTargets(!toScreen);
     allocateFBOs(w, h);
     releaseRetiredUnderlays();
-    // Only an untransformed, full-frame layer may bypass the compositor.
+    // only an untransformed, full-frame layer may bypass the compositor
     const GLuint currentTex = (m_underlays.empty() && m_overlays.empty() && topLayerPassesThrough(w, h))
         ? renderLayerChain(w, h)
         : renderCompositeStack(w, h, !toScreen);
@@ -2401,7 +2402,7 @@ void GLWidget::applyTemporalLogic(std::vector<uint8_t>& pixels, const DecodedVid
         else if (effect.pluginId == "cpu_xnor") CpuEffects::cpuXnorWithPreviousFrame(pixels, previous, bits, amount);
         else CpuEffects::cpuNandWithPreviousFrame(pixels, previous, bits, amount);
         if (!matte) continue;
-        // Painter masks are top-down. Detector masks and source pixels are bottom-up.
+        // painter masks are top-down. detector masks and source pixels are bottom-up
         Parallel::forRanges(size_t(h), size_t(w) * 3, [&](size_t start, size_t end) {
             for (size_t y = start; y < end; ++y) {
                 const size_t row = tracked ? ((2 * y + 1) * mh) / (2 * h) : h - y - 1;
@@ -2436,7 +2437,7 @@ void GLWidget::prepareSourceEffects(const DecodedVideoFrame& frame, bool cpuLogi
             return effect.pluginId == "optical_smear" && effect.instanceId == entry.first;
         });
     });
-    // Repainting one PTS must not advance the feedback used by this layer.
+    // repainting one pts must not advance the feedback used by this layer
     if (!state.last || std::abs(state.last->timestamp - frame.timestamp) > 1e-7) {
         for (auto& [id, smear] : state.smears) {
             smear.prior.swap(smear.current);
@@ -2465,7 +2466,7 @@ void GLWidget::prepareSourceEffects(const DecodedVideoFrame& frame, bool cpuLogi
     m_uploadedLogic = cpuLogic;
 }
 
-// The active layer may be an underlay swapped in by renderCompositeStack.
+// the active layer may be an underlay swapped in by renderCompositeStack
 GLuint GLWidget::renderLayerChain(int w, int h) {
     const bool hasDetectionMask = pendingMaskW > 0 && pendingMaskH > 0 &&
         pendingMask.size() == size_t(pendingMaskW) * pendingMaskH;
@@ -2534,7 +2535,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
         GLint fpsLoc = uniformLocation(prog, "fps");
         if (fpsLoc != -1) glUniform1f(fpsLoc, 30.0f);
 
-        // The mouse in the picture (the widget), whatever size renders.
+        // the mouse in the picture (the widget), whatever size renders
         QPoint pt = mapFromGlobal(QCursor::pos());
         float normMouseX = (float)pt.x() / std::max(1.0f, (float)width());
         float normMouseY = (float)(height() - pt.y()) / std::max(1.0f, (float)height());
@@ -2591,7 +2592,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, videoTexture2);
 
-                // Temporal transitions read the previous output frame.
+                // temporal transitions read the previous output frame
                 const GLint feedbackLoc = uniformLocation(plugin->shaderProgram, "feedbackTexture");
                 if (feedbackLoc != -1 && fboFeedback) {
                     glActiveTexture(GL_TEXTURE2);
@@ -2620,7 +2621,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
         }
     }
 
-    // Three scratch targets guarantee a pass never writes a texture it samples.
+    // three scratch targets guarantee a pass never writes a texture it samples
     auto pickScratchFbo = [&](GLuint avoidA, GLuint avoidB = 0) {
         for (QOpenGLFramebufferObject* candidate : { fboPing, fboPong, fboMask }) {
             if (candidate->texture() != avoidA && candidate->texture() != avoidB) return candidate;
@@ -2628,7 +2629,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
         return fboPing;
     };
 
-    // Keep mask geometry in source aspect ratio at every output size.
+    // keep mask geometry in source aspect ratio at every output size
     const QSize maskRaster = maskRasterSize(w, h);
     const int maskW = maskRaster.width();
     const int maskH = maskRaster.height();
@@ -2637,7 +2638,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
     bool anyEffectApplied = false;
     if (hasBaseTexture && !isTransitioning && !m_decoderEffects.empty() &&
         maskCompositeShader && maskCompositeShader->isLinked()) {
-        // Mask baked decoder effects by blending the untouched source back in.
+        // mask baked decoder effects by blending the untouched source back in
         for (size_t index = 0; index < m_decoderEffects.size(); ++index) {
             const bool layerEffect = index >= m_decoderLayerEffectStart;
             const auto uses = MaskGenerator::effectUses(layerEffect ? m_layerMasks : m_clipMasks,
@@ -2675,7 +2676,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
         if (plugin) {
             compileCustomPluginShader(*plugin);
             if (plugin->isCompiled && plugin->shaderProgram > 0) {
-                // Layer masks use timeline time; clip masks use content time.
+                // layer masks use timeline time; clip masks use content time
                 const bool layerEffect = static_cast<size_t>(&eff - activeEffects.data()) >= m_layerEffectStart;
                 const auto effectMaskUses = MaskGenerator::effectUses(layerEffect ? m_layerMasks : m_clipMasks,
                     eff.maskRefs);
@@ -2691,8 +2692,8 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
                     }
                     hasClipMask = hasMaskTexture;
                 }
-                // The clip's tracked-subject (detection) mask limits effects that
-                // reference it, unless one of their own masks already does.
+                // the clip's tracked-subject (detection) mask limits effects that
+                // reference it, unless one of their own masks already does
                 const EffectMaskRef* trackedRef = EffectMasks::findRef(eff, EffectMasks::kTrackedSubjects);
                 const bool effectHasDetectionMask = !layerEffect && m_maskEnabled && trackedRef;
                 if (!hasClipMask && effectHasDetectionMask) {
@@ -2704,7 +2705,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
                 const float effectMaskInverted = hasClipMask ? 0.0f : (detectionOutside ? 1.0f : 0.0f);
 
                 const GLuint sourceTex = currentTex;
-                // videoTexture is the previous pass; originalTexture stays fixed across passes.
+                // videoTexture is the previous pass; originalTexture stays fixed across passes
                 const int passes = std::clamp(plugin->passes, 1, 8);
                 bool pluginAppliesMask = false;
                 for (int pass = 0; pass < passes; ++pass) {
@@ -2739,7 +2740,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
                 if (maskTexLoc != -1) glUniform1i(maskTexLoc, 2);
                 GLint hasMaskLoc = uniformLocation(plugin->shaderProgram, "hasMask");
                 if (hasMaskLoc != -1) glUniform1i(hasMaskLoc, effectMaskEnabled ? 1 : 0);
-                // A shader sampling its own mask must not be masked twice.
+                // a shader sampling its own mask must not be masked twice
                 pluginAppliesMask = maskTexLoc != -1;
                 GLint invertMaskLoc = uniformLocation(plugin->shaderProgram, "invertMask");
                 if (invertMaskLoc != -1) glUniform1f(invertMaskLoc, effectMaskEnabled ? effectMaskInverted : 0.0f);
@@ -2752,7 +2753,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
                 if (passLoc != -1) glUniform1i(passLoc, pass);
                 const GLint passCountLoc = uniformLocation(plugin->shaderProgram, "passCount");
                 if (passCountLoc != -1) glUniform1i(passCountLoc, passes);
-                // Apply LUT: the effect's .cube as a 3D texture (identity without one).
+                // apply lut: the effect's .cube as a 3d texture (identity without one)
                 const GLint lutLoc = uniformLocation(plugin->shaderProgram, "lutTexture");
                 if (lutLoc != -1) {
                     const LutTexture* lut = eff.resource.empty() ? nullptr : lutTexture(eff.resource);
@@ -2813,7 +2814,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
             }
         }
     }
-    // Restore source alpha once because custom shaders may output opaque pixels.
+    // restore source alpha once because custom shaders may output opaque pixels
     if (anyEffectApplied && lastFrameHasAlpha && alphaGuardShader && alphaGuardShader->isLinked()) {
         writeFbo = pickScratchFbo(currentTex);
         writeFbo->bind();
@@ -2833,7 +2834,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
         currentTex = writeFbo->texture();
     }
 
-    // Apply clip and then layer cutouts to alpha after effects.
+    // apply clip and then layer cutouts to alpha after effects
     const auto applyAlphaMasks = [&](const std::vector<ClipMask>& masks, double maskTime) {
         if (isTransitioning || !clipAlphaMaskShader || !clipAlphaMaskShader->isLinked()) return;
         const auto alphaUses = MaskGenerator::clipUses(masks);
@@ -2887,8 +2888,8 @@ void GLWidget::presentRenderedFrame(GLuint currentTex, int w, int h, bool toScre
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
-        // The whole widget, in device pixels: the rendered picture (possibly
-        // smaller, see previewRenderSize) is scaled to it.
+        // the whole widget, in device pixels: the rendered picture (possibly
+        // smaller, see previewRenderSize) is scaled to it
         const qreal pixelRatio = devicePixelRatioF();
         glViewport(0, 0, static_cast<GLsizei>(std::lround(width() * pixelRatio)),
                    static_cast<GLsizei>(std::lround(height() * pixelRatio)));
@@ -2972,7 +2973,7 @@ void GLWidget::setOverlays(std::vector<UnderlayLayer> layers) {
     update();
 }
 
-// Hold m_frameMutex. Reuse each layer's slot to retain feedback history.
+// hold m_frameMutex. reuse each layer's slot to retain feedback history
 void GLWidget::assignLayerSlots(std::vector<std::unique_ptr<UnderlaySlot>>& slotList, std::vector<UnderlayLayer> layers) {
     const auto assign = [](UnderlaySlot& slot, UnderlayLayer&& layer) {
         const auto& previous = slot.layer;
@@ -3037,7 +3038,7 @@ bool GLWidget::LayerComposite::fillsCanvas(QSize canvas) const {
     const double h = fit.height() * t.scaleY;
     const double angle = t.rotation * 3.14159265358979323846 / 180.0;
     const double c = std::cos(angle), s = std::sin(angle);
-    // Inverse of the compositor transform. The four outer corners bound every pixel footprint.
+    // inverse of the compositor transform. the four outer corners bound every pixel footprint
     for (double y : {0.0, 1.0}) {
         for (double x : {0.0, 1.0}) {
             const double dx = (x - t.positionX) * canvas.width();
@@ -3197,7 +3198,7 @@ void GLWidget::renderStackSlot(UnderlaySlot& slot, int w, int h, bool forExport,
     int ownHeight = 0;
     bool ownAlpha = false;
     if (slot.layer.adjustment) {
-        // The layers composited so far are this layer's picture.
+        // the layers composited so far are this layer's picture
         ownTexture = videoTexture;
         ownWidth = lastFrameWidth;
         ownHeight = lastFrameHeight;
@@ -3242,8 +3243,8 @@ GLuint GLWidget::renderCompositeStack(int w, int h, bool forExport) {
     glClear(GL_COLOR_BUFFER_BIT);
     readAccum->release();
 
-    // Bottom to top. The frame identity reported for the preview stays the
-    // top layer's.
+    // bottom to top. the frame identity reported for the preview stays the
+    // top layer's
     for (auto& slot : m_underlays) renderStackSlot(*slot, w, h, forExport, readAccum, writeAccum);
     const GLuint topTexture = renderLayerChain(w, h);
     compositeLayer(topTexture, m_topComposite, w, h, lastFrameWidth, lastFrameHeight, readAccum, writeAccum);

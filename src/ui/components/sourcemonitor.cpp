@@ -37,7 +37,7 @@ protected:
             painter.drawText(rect().adjusted(12, 12, -12, -12), Qt::AlignCenter | Qt::TextWordWrap, placeholder);
             return;
         }
-        // Fitted, keeping the picture's aspect (letterboxed in black).
+        // fitted, keeping the picture's aspect (letterboxed in black)
         const QSize fitted = image.size().scaled(size(), Qt::KeepAspectRatio);
         const QRect target(QPoint((width() - fitted.width()) / 2, (height() - fitted.height()) / 2), fitted);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -74,7 +74,7 @@ protected:
         const auto& colors = ThemeManager::instance().palette();
         painter.fillRect(track, colors.lineStrong);
         if (monitor->duration() <= 0.0) return;
-        // In to Out.
+        // in to out
         if (monitor->markIn() >= 0.0 || monitor->markOut() >= 0.0) {
             const int x0 = xAt(monitor->rangeStart());
             const int x1 = xAt(monitor->rangeEnd());
@@ -85,7 +85,7 @@ protected:
             if (monitor->markIn() >= 0.0) painter.drawLine(x0, 2, x0, height() - 3);
             if (monitor->markOut() >= 0.0) painter.drawLine(x1, 2, x1, height() - 3);
         }
-        // Playhead.
+        // playhead
         const int x = xAt(monitor->position());
         painter.setPen(Qt::NoPen);
         painter.setBrush(colors.ink);
@@ -176,7 +176,7 @@ SourceMonitor::SourceMonitor(QWidget* parent) : QWidget(parent) {
     insertButton = transportButton(this, "sourceInsert", "Insert", "Insert In to Out at the timeline playhead (later clips move right)");
     overwriteButton = transportButton(this, "sourceOverwrite", "Overwrite", "Overwrite the timeline from the playhead with In to Out");
     connect(markInButton, &QToolButton::clicked, this, [this] { setMarkIn(playhead); });
-    // Out includes the frame under the playhead.
+    // out includes the frame under the playhead
     connect(markOutButton, &QToolButton::clicked, this, [this] { setMarkOut(playhead + frameStep()); });
     connect(clearButton, &QToolButton::clicked, this, [this] { clearMarks(); });
     connect(backButton, &QToolButton::clicked, this, [this] { step(-1); });
@@ -254,12 +254,12 @@ void SourceMonitor::setPosition(double time) {
 
 void SourceMonitor::seek(double time, bool clockTick) {
     if (!hasMedia()) return;
-    // The last frame starts one frame before the end.
+    // the last frame starts one frame before the end
     const double last = std::max(0.0, length - frameStep());
     const double clamped = std::clamp(std::isfinite(time) ? time : 0.0, 0.0, last);
     if (std::abs(clamped - playhead) < 1e-9 && !image.isNull()) return;
     playhead = clamped;
-    // Clock ticks coalesce behind a slow decode. Explicit seeks supersede it.
+    // clock ticks coalesce behind a slow decode. explicit seeks supersede it
     if (!clockTick || !frameBusy) refreshFrame();
     updateLabels();
     emit positionChanged(playhead);
@@ -313,14 +313,14 @@ void SourceMonitor::togglePlayback() {
 }
 
 void SourceMonitor::onPlayTick() {
-    // The sound is the clock when there is any; the picture follows it.
+    // the sound is the clock when there is any; the picture follows it
     const double next = audioActive && audioClock ? audioClock() : playFrom + playClock.nsecsElapsed() / 1.0e9;
     if (next >= length - frameStep() * 0.5) {
         setPosition(length);
         togglePlayback();
         return;
     }
-    // Whole frames only: a new picture when the frame changes.
+    // whole frames only: a new picture when the frame changes
     const double frame = std::floor(next * rate + 1e-6) / rate;
     if (std::abs(frame - playhead) > 1e-9) seek(frame, true);
 }
@@ -360,7 +360,7 @@ int SourceMonitor::keyAction(const QKeyEvent* event) const {
 }
 
 bool SourceMonitor::event(QEvent* event) {
-    // Source shortcuts override window actions while the monitor has focus.
+    // source shortcuts override window actions while the monitor has focus
     if (event->type() == QEvent::ShortcutOverride && hasMedia()) {
         if (keyAction(static_cast<QKeyEvent*>(event)) >= 0) {
             event->accept();
@@ -387,7 +387,7 @@ void SourceMonitor::keyPressEvent(QKeyEvent* event) {
 void SourceMonitor::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     updateTitle();
-    // A larger monitor wants a sharper picture.
+    // a larger monitor wants a sharper picture
     if (hasMedia() && !image.isNull() && (view->width() > image.width() * 1.25 || view->height() > image.height() * 1.25)) {
         refreshFrame();
     }

@@ -1,6 +1,6 @@
 #pragma once
 
-// Project files store these codec transition IDs.
+// project files store these codec transition IDs
 
 #include <string>
 #include <vector>
@@ -56,7 +56,7 @@ inline bool isCodecTransition(const std::string& id) {
     return find(id) != nullptr;
 }
 
-// Legacy datamosh_transition projects load as Datamosh Melt.
+// legacy datamosh_transition projects load as datamosh melt
 inline bool isRetiredPluginId(const std::string& id) {
     return id == "datamosh_transition";
 }
