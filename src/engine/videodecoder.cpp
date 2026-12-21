@@ -360,7 +360,16 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
         }
     }
 
+    openedPath = filePath;
     return true;
+}
+
+std::unique_ptr<VideoDecoder> VideoDecoder::openPreviewShadow() const {
+    if (openedPath.empty()) return {};
+    auto shadow = std::make_unique<VideoDecoder>();
+    if (!shadow->openFile(openedPath, false)) return {};
+    shadow->setPlaybackQuality(requestedQualityScale.load(std::memory_order_acquire));
+    return shadow;
 }
 
 void VideoDecoder::preDecodeAudio(const std::string& filePath) {
@@ -468,6 +477,7 @@ void VideoDecoder::preDecodeAudio(const std::string& filePath) {
 }
 
 void VideoDecoder::close() {
+    openedPath.clear();
     indexedScan = false;
     variableRate = false;
     haveInterval = false;

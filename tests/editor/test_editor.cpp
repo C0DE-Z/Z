@@ -7017,6 +7017,219 @@ static void benchmarkEngine(EditorHarness& h, const QString& dir, bool opaqueSta
     pass("measured preview workloads");
 }
 
+// Both linked pairs reference one imported item. A second media ID would
+// silently give the overlay its own decoder and hide the contention.
+static QString sameSourceStack(const QString& dir, const QString& path, double offset, double duration,
+                               double backgroundTail = 0.0, double insetStart = 0.0) {
+    auto base = track(1);
+    auto overlay = track(2);
+    auto soundA = track(3, TimelineTrackType::Audio);
+    auto soundB = track(4, TimelineTrackType::Audio);
+    const double baseDuration = insetStart + duration + backgroundTail;
+    base.clips.push_back(clip(path, "back", 0.0, baseDuration, 0.0));
+    overlay.clips.push_back(clip(path, "front", offset, duration, insetStart));
+    overlay.clips.front().transform.values[ClipTransform::Scale] = 50.0;
+    soundA.clips.push_back(clip(path, "audio-a", 0.0, baseDuration, 0.0));
+    soundB.clips.push_back(clip(path, "audio-b", offset, duration, insetStart));
+    base.clips.front().linkId = soundA.clips.front().linkId = "pair-a";
+    overlay.clips.front().linkId = soundB.clips.front().linkId = "pair-b";
+    const auto project = dir + (offset > 0.0 ? "/same_source.json" : "/synchronized.json");
+    return writeProjectFile(project, {base, overlay, soundA, soundB});
+}
+
+static void testShadowDecoders(EditorHarness& h, const QString& dir, const Media& media) {
+    auto& engine = VideoEngine::instance();
+    const int previousQuality = h.qualityCombo()->currentIndex();
+    h.qualityCombo()->setCurrentIndex(0);
+    const auto settled = [&] {
+        return h.waitUntil([&] {
+            return !h.pendingPreview() && !engine.previewMetrics().outstanding;
+        }, 6000);
+    };
+    // The source is black except for a flash at 2.0–2.1 seconds. Offset the
+    // inset so its flash and the full-size background's flash never coincide.
+    CHECK(h.openProject(sameSourceStack(dir, media.flash, 2.0, 3.0, 1.0)), "open offset clips with linked audio");
+    CHECK(settled(), "initial same-source stack ready");
+    const auto checkPicture = [&](double time, bool centerWhite) {
+        h.scrub(time);
+        CHECK(settled(), "same-source stack resolves after seeking");
+        h.gl()->renderFrameNow();
+        const auto picture = h.gl()->grabRenderedFrame();
+        CHECK(!picture.isNull(), "same-source picture available");
+        if (picture.isNull()) return;
+        const int y = picture.height() / 2;
+        const int center = picture.pixelColor(picture.width() / 2, y).value();
+        const int edge = picture.pixelColor(picture.width() / 10, y).value();
+        CHECK(centerWhite ? (center > 200 && edge < 40) : (center < 40 && edge > 200),
+              "flash appears on the correct layer after a seek");
+        CHECK(EditorHarness::covers(h.gl()->displayedSourceTimestamp(), 2.0 + time, 30.0),
+              "the displayed foreground timestamp covers the inset source time");
+    };
+    checkPicture(1.0 / 30.0, true);
+    const auto first = engine.previewMetrics();
+    CHECK(first.shadowLanes == 1 && h.audibleSegments().size() == 2,
+          "one independent video reader and two linked audio segments");
+    for (int i = 0; i < 12; ++i) {
+        h.scrub(0.2 + i * 0.13);
+    }
+    checkPicture(2.0 + 1.0 / 30.0, false);
+    checkPicture(2.0 / 30.0, true);
+    const auto reused = engine.previewMetrics();
+    CHECK(reused.shadowLanes == 1 && reused.shadowOpens == first.shadowOpens &&
+          reused.shadowDecoded > first.shadowDecoded && reused.shadowFallbacks == first.shadowFallbacks,
+          "fast scrubs reuse the shadow decoder without falling back to the shared reader");
+    h.qualityCombo()->setCurrentIndex(1);
+    checkPicture(1.0 / 30.0, true);
+    CHECK(h.gl()->getLastFrameWidth() == 320, "the inset decoder follows half-resolution preview");
+    h.qualityCombo()->setCurrentIndex(0);
+    CHECK(settled() && engine.previewMetrics().shadowLanes == 1,
+          "same-source preview ready after restoring quality");
+    h.scrub(3.25);
+    CHECK(settled() && engine.previewMetrics().shadowLanes == 0 && h.gl()->underlayCount() == 0,
+          "the background continues alone and releases the shadow at the end of the overlap");
+    const auto old = engine.previewMetrics();
+    CHECK(h.openProject(sameSourceStack(dir, media.flash, 0.0, 3.0)), "open synchronized clips");
+    h.scrub(0.75);
+    CHECK(settled() && !engine.previewMetrics().shadowLanes && engine.previewMetrics().shadowOpens == old.shadowOpens,
+          "synchronized copies use the original video reader only");
+    // A single-layer run may prepare the next inset, but the prepared
+    // picture must stay private and must not survive a pause or a seek.
+    CHECK(h.openProject(sameSourceStack(dir, media.flash, 3.0, 1.5, 1.0, 1.0)),
+          "open a same-source inset starting a second into playback");
+    auto& tracks = Project::instance().getTracks();
+    if (tracks.size() >= 2 && !tracks[1].clips.empty()) {
+        auto& upper = tracks[1];
+        auto& inset = upper.clips.front();
+        h.scrub(0.75);
+        CHECK(settled(), "single layer ready before look-ahead checks");
+        h.togglePlayback();
+        const auto before = engine.previewMetrics().shadowOpens;
+        upper.hidden = true;
+        h.scrub(0.75);
+        CHECK(!engine.previewMetrics().warmingShadow, "a hidden inset does not prime a reader");
+        upper.hidden = false;
+        inset.transform.values[ClipTransform::Scale] = 100.0;
+        h.scrub(0.75);
+        CHECK(!engine.previewMetrics().warmingShadow, "an opaque full-frame cut needs no shadow");
+        inset.transform.values[ClipTransform::Scale] = 50.0;
+        inset.sourceStart = inset.timelineStart;
+        h.scrub(0.75);
+        CHECK(!engine.previewMetrics().warmingShadow && engine.previewMetrics().shadowOpens == before,
+              "an upcoming synchronized copy needs no independent reader");
+        inset.sourceStart = 3.0;
+        h.togglePlayback();
+    } else {
+        CHECK(false, "expected an inset above the background");
+    }
+    const auto approachCut = [&] {
+        h.scrub(0.75);
+        CHECK(settled(), "ready before inset");
+        h.togglePlayback();
+        h.scrub(0.75); // exercise the playing path without depending on a timer tick
+        const auto state = engine.previewMetrics();
+        CHECK(state.warmingShadow && !state.shadowLanes && !h.pendingPreview(),
+              "upcoming inset prepares without holding the current frame");
+        h.gl()->renderFrameNow();
+        CHECK(!h.gl()->underlayCount() && EditorHarness::covers(h.gl()->displayedSourceTimestamp(), 0.75, 30.0),
+              "preparing the inset does not display it early");
+    };
+    approachCut();
+    h.togglePlayback();
+    CHECK(!engine.previewMetrics().warmingShadow, "pause cancels a speculative reader");
+    approachCut();
+    const auto hits = engine.previewMetrics().shadowWarmHits;
+    h.scrub(1.25);
+    h.togglePlayback();
+    CHECK(settled() && !engine.previewMetrics().warmingShadow && engine.previewMetrics().shadowWarmHits == hits,
+          "a seek past the cut does not reuse the prepared picture");
+    h.gl()->renderFrameNow();
+    CHECK(h.gl()->underlayCount() == 1 && EditorHarness::covers(h.gl()->displayedSourceTimestamp(), 3.25, 30.0),
+          "the inset shows the seek target, not the frame prepared for its start");
+    h.qualityCombo()->setCurrentIndex(previousQuality);
+    h.markSaved();
+    pass("shadow decoders: offset frames, rapid seeks, synchronized copies, quality and cut preparation");
+}
+
+// Opt-in: Z_EDITOR_TESTS=shadowbench or shadowcutbench. Measure distinct presented pictures,
+// not paints (a repaint of a held frame is not a new frame).
+static void benchmarkSameSource(EditorHarness& h, const QString& dir, bool coldCut) {
+    const auto movie = dir + "/long_gop.mp4";
+    const bool generated = ffmpeg({"-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=8",
+        "-f", "lavfi", "-i", "sine=f=440:r=48000:d=8", "-c:v", "libx264", "-preset", "veryfast",
+        "-g", "120", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", movie});
+    CHECK(generated, "generate long-GOP audio/video fixture");
+    if (!generated) return;
+    // Also cross a cut into the middle of a long GOP during normal playback.
+    // Neither the second reader nor the inset picture exists on project open.
+    const double sourceIn = coldCut ? 6.4 : 4.0;
+    const auto project = coldCut ? sameSourceStack(dir, movie, sourceIn, 1.5, 1.5, 1.0)
+                                 : sameSourceStack(dir, movie, sourceIn, 4.0);
+    auto& engine = VideoEngine::instance();
+    const int quality = h.qualityCombo()->currentIndex();
+    h.qualityCombo()->setCurrentIndex(0);
+    for (int trial = 1; trial <= 3; ++trial) {
+        CHECK(h.openProject(project), "open two positions on one source");
+        h.scrub(0.0);
+        CHECK(h.waitUntil([&] { return !h.pendingPreview(); }, 6000), "both layers ready for playback");
+        h.pump(180);
+        CHECK(h.gl()->underlayCount() == (coldCut ? 0 : 1) && h.audibleSegments().size() == 2,
+              "benchmark starts with the intended foreground and both linked audio segments");
+        const auto before = engine.previewMetrics();
+        const auto audio = AudioEngine::instance().status();
+        h.previewStats() = {};
+        h.clearPaints();
+        const auto start = h.nowNs();
+        h.togglePlayback();
+        h.pump(3000);
+        const double elapsed = (h.nowNs() - start) * 1e-9;
+        const double end = h.playhead();
+        h.togglePlayback();
+        const auto after = engine.previewMetrics();
+        const auto stats = h.previewStats();
+        const auto output = AudioEngine::instance().status();
+        std::set<int> seen;
+        qint64 lastBase = 0, firstInset = 0, lastInset = 0, nextBase = 0;
+        for (const auto& paint : h.paints()) {
+            if (!std::isfinite(paint.pts)) continue;
+            if (paint.pts < 1.0 && !firstInset) lastBase = paint.ns;
+            if (paint.pts >= 2.5 && paint.pts < 4.0 && !nextBase) nextBase = paint.ns;
+            if (paint.pts < sourceIn - 1e-6 || paint.pts >= 8.0) continue;
+            if (!firstInset) firstInset = paint.ns;
+            lastInset = paint.ns;
+            seen.insert(int(std::lround((paint.pts - sourceIn) * 30.0)));
+        }
+        if (coldCut) {
+            std::printf("[SHADOW-CUT] trial=%d inset=%zu/45 first=%d entryGapMs=%.2f exitGapMs=%.2f "
+                        "opens=%llu primed=%llu held=%llu cancelled=%llu sync=%d preRendered=%llu underruns=%llu\n",
+                        trial, seen.size(), seen.empty() ? -1 : *seen.begin(),
+                        lastBase && firstInset ? (firstInset - lastBase) * 1e-6 : -1.0,
+                        nextBase && lastInset ? (nextBase - lastInset) * 1e-6 : -1.0,
+                        static_cast<unsigned long long>(after.shadowOpens - before.shadowOpens),
+                        static_cast<unsigned long long>(after.shadowWarmHits - before.shadowWarmHits),
+                        static_cast<unsigned long long>(stats.held),
+                        static_cast<unsigned long long>(after.cancelled - before.cancelled), stats.synchronous,
+                        static_cast<unsigned long long>(stats.preRendered),
+                        static_cast<unsigned long long>(output.underruns - audio.underruns));
+            CHECK(lastBase && firstInset && nextBase && !after.shadowLanes && !after.warmingShadow && !stats.preRendered,
+                  "playback crosses both boundaries of the live inset and releases its reader");
+            continue;
+        }
+        std::printf("[SHADOW-BENCH] trial=%d 1080p30 live frames=%zu fps=%.2f playhead=%.3f "
+                    "decoded=%llu held=%llu cancelled=%llu sync=%d preRendered=%llu audioCallbacks=%llu underruns=%llu\n",
+                    trial, seen.size(), seen.size() / elapsed, end,
+                    static_cast<unsigned long long>(after.decoded - before.decoded),
+                    static_cast<unsigned long long>(stats.held),
+                    static_cast<unsigned long long>(after.cancelled - before.cancelled), stats.synchronous,
+                    static_cast<unsigned long long>(stats.preRendered),
+                    static_cast<unsigned long long>(output.audibleCallbacks - audio.audibleCallbacks),
+                    static_cast<unsigned long long>(output.underruns - audio.underruns));
+        CHECK(stats.preRendered == 0 && end > 0, "live playback, not pre-rendered footage");
+    }
+    h.qualityCombo()->setCurrentIndex(quality);
+    h.markSaved();
+    pass("same-source playback benchmark");
+}
+
 static void benchmarkLayerPlayback(EditorHarness& h, const QString& dir) {
     const QString hd = dir + "/layers_1080p.mp4";
     if (!QFileInfo::exists(hd)) {
@@ -10073,6 +10286,7 @@ int main(int argc, char** argv) {
         if (wants("undermask")) testLayerSubjectMask(h, dir, media);
         if (wants("frontlayer")) testFrontLayer(h, dir, media);
         if (wants("alphastack")) testAlphaStack(h, dir);
+        if (wants("shadows")) testShadowDecoders(h, dir, media);
         if (wants("prerender")) testStackPreview(h, dir, media);
         if (wants("composite")) testCompositing(h, dir, media);
         if (wants("generators")) testGenerators(h, dir, media);
@@ -10135,6 +10349,8 @@ int main(int argc, char** argv) {
         if (wants("fxstack")) testEffectStack(h, dir, media);
         if (only.contains("editbench")) benchmarkEditing(h, dir, media);
         if (only.contains("clockbench")) benchmarkPlayhead(h, dir, media);
+        if (only.contains("shadowbench")) benchmarkSameSource(h, dir, false);
+        if (only.contains("shadowcutbench")) benchmarkSameSource(h, dir, true);
         if (only.contains("enginebench")) benchmarkEngine(h, dir);
         if (only.contains("coverbench")) benchmarkEngine(h, dir, true);
         if (only.contains("sourcebench")) benchmarkSource(h, dir);

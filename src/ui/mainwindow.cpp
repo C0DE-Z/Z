@@ -2653,6 +2653,7 @@ void MainWindow::togglePlayback() {
         qDebug() << "[Playback] START at" << currentPlayhead << "s. Audio output active:" << audioOk;
     } else {
         playbackTimer->stop();
+        VideoEngine::instance().cancelShadowWarmup();
         AudioEngine::instance().stop();
         AudioEngine::instance().setPlayheadTime(currentPlayhead);
         shuttleRate = 1.0;
