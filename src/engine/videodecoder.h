@@ -24,6 +24,9 @@ public:
 
     bool openFile(const std::string& filePath, bool preloadAudio = true, bool allowHardwareAcceleration = true);
     void close();
+    // Reopen a published, ordinary video source with independent demux and
+    // decode cursors. Only call on a preview worker, never the GUI thread.
+    std::unique_ptr<VideoDecoder> openPreviewShadow() const;
 
     // Poll cancellation between packets.
     bool decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
@@ -73,6 +76,8 @@ public:
     }
 
 private:
+    // Immutable while installed in the engine, unlike FFmpeg's seek state.
+    std::string openedPath;
     AVFormatContext* formatCtx = nullptr;
     AVCodecContext* codecCtx = nullptr;
     int videoStreamIndex = -1;

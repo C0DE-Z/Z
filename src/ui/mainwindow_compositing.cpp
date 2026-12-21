@@ -7,6 +7,7 @@
 #include "core/effectmasks.h"
 #include "core/timecode.h"
 #include "engine/videoengine.h"
+#include "engine/stackpreview.h"
 #include "engine/builtintransitions.h"
 #include "engine/generators.h"
 #include "ui/components/generatorpanel.h"
@@ -387,6 +388,42 @@ double MainWindow::pictureSourceTime(const ProjectClip& clip, double time, bool 
     return VideoEngine::instance().frameBefore(clipKeyOf(clip), source);
 }
 
+// Only predict the next simple overlay on a currently single-layer run.
+// Never evaluate future effects here: that would mutate the live decoder.
+VideoEngine::FrameKey MainWindow::upcomingShadow(double time, const TimelineTrack& base,
+                                                const ProjectClip& clip) const {
+    if (shuttleRate != 1.0 || clip.mediaId.empty()) return {};
+    constexpr double leadSeconds = 0.35;
+    const double end = std::min(time + leadSeconds, clip.timelineStart + clip.sourceDuration);
+    const auto& tracks = Project::instance().getTracks();
+    const ProjectClip* next = nullptr;
+    const TimelineTrack* overlay = nullptr;
+    for (auto row = &base + 1; row != tracks.data() + tracks.size(); ++row) {
+        if (row->hidden || row->type == TimelineTrackType::Audio) continue;
+        for (const auto& item : row->clips) {
+            if (!item.enabled || item.timelineStart <= time || item.timelineStart >= end ||
+                item.generator == Generators::kAdjustment) continue;
+            if (!next || item.timelineStart < next->timelineStart) {
+                next = &item;
+                overlay = row;
+            }
+        }
+    }
+    if (!next || next->mediaId != clip.mediaId || !next->generator.empty() ||
+        !overlay->transitions.empty() || !base.transitions.empty() || offlineMedia.contains(next->filePath)) return {};
+    const auto grid = Timecode::FrameGrid::fromRate(sequenceFrameRate());
+    auto slot = grid.containing(next->timelineStart);
+    if (grid.seconds(slot) < next->timelineStart) ++slot;
+    const double cut = grid.seconds(slot);
+    if (cut >= clip.timelineStart + clip.sourceDuration || cut >= next->timelineStart + next->sourceDuration ||
+        (markIn >= 0.0 && markOut > markIn && cut >= markOut) || (stackPreview && stackPreview->contains(slot))) return {};
+    const auto composite = layerCompositeFor(*overlay, *next, cut);
+    if (composite.transform.opacity <= 0.0 || layerCoversFrame(*overlay, *next, composite)) return {};
+    const auto source = pictureSourceTime(*next, cut);
+    if (std::abs(pictureSourceTime(clip, cut) - source) < 1e-9) return {};
+    return {clip.mediaId, source};
+}
+
 bool MainWindow::stagePreview(double time, const TimelineTrack* top, const ProjectClip* clip,
                               const ProjectTransition* transition, const ProjectClip* left, const ProjectClip* right) {
     auto& engine = VideoEngine::instance();
@@ -455,7 +492,11 @@ bool MainWindow::stagePreview(double time, const TimelineTrack* top, const Proje
     if (sources.empty()) return direct();
     const bool single = !hasLowerSource && !transition && sources.size() == 1 && clip && clip->generator.empty();
     // Do not attach a new foreground stack to a previous clip's picture on a cold cut.
-    if (single && isPlaying && latestDetectionFrame && latestDetectionFrameClipId == QString::fromStdString(clip->id)) return direct();
+    if (single && isPlaying && latestDetectionFrame && latestDetectionFrameClipId == QString::fromStdString(clip->id)) {
+        engine.primePreviewShadow(upcomingShadow(time, *top, *clip));
+        setPreviewPending(false);
+        return true;
+    }
     if (single) {
         const auto& [id, sourceTime] = sources.front();
         if (auto frame = engine.tryGetCachedFramePtr(id, sourceTime)) {

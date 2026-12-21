@@ -189,6 +189,7 @@ private:
     void scheduleEditPreview();
     bool editPreviewQueued = false;
     bool resumeAfterDrag = false;
+    VideoEngine::FrameKey upcomingShadow(double time, const TimelineTrack& base, const ProjectClip& clip) const;
     bool stagePreview(double time, const TimelineTrack* track, const ProjectClip* clip,
                       const ProjectTransition* transition, const ProjectClip* left, const ProjectClip* right);
     VideoEngine::PreviewFrames previewFrames;

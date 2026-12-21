@@ -49,11 +49,19 @@ public:
     enum class PreviewState { Pending, Ready, Failed };
     PreviewState requestPreview(const std::vector<FrameKey>& sources, PreviewFrames& frames,
                                 std::string& failedSource);
+    // On a single-layer run, stage one upcoming same-source inset without
+    // stopping the forward buffer. No frame is published before the cut.
+    void primePreviewShadow(const FrameKey& target);
+    void cancelShadowWarmup();
     void cancelPreview();
     void suspendPreviewWork();
     struct PreviewMetrics {
         uint64_t hits = 0, misses = 0, cancelled = 0, decoded = 0, decodeUs = 0;
         size_t outstanding = 0;
+        uint64_t shadowOpens = 0, shadowDecoded = 0, shadowFallbacks = 0;
+        size_t shadowLanes = 0;
+        uint64_t shadowWarmHits = 0;
+        bool warmingShadow = false;
     };
     PreviewMetrics previewMetrics() const;
     bool isClipCacheable(const std::string& clipId) const;
@@ -87,12 +95,17 @@ public:
 private:
     VideoEngine();
     struct PreviewBatch;
+    struct ShadowWarmup;
+    void cancelPreviewLocked();
+    bool allowsShadowLocked(const std::string& id, const VideoDecoder& decoder) const;
     void decodePreview(const std::shared_ptr<PreviewBatch>& batch);
     mutable std::mutex previewMutex;
     std::shared_ptr<PreviewBatch> previewBatch;
+    std::shared_ptr<ShadowWarmup> shadowWarmup;
     std::atomic<uint64_t> previewSerial{0};
     std::atomic<uint64_t> previewHits{0}, previewMisses{0}, previewCancelled{0};
     std::atomic<uint64_t> previewDecoded{0}, previewDecodeUs{0};
+    std::atomic<uint64_t> shadowOpens{0}, shadowDecoded{0}, shadowFallbacks{0}, shadowWarmHits{0};
     QThreadPool previewWorkers;
     std::map<std::string, std::shared_ptr<VideoDecoder>> decoders;
     std::map<std::string, std::shared_ptr<VideoDecoder>> datamoshDecoders;
