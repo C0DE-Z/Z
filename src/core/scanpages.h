@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <cmath>
 
-// Split only edited pages so undo and duplicate clips can share the rest.
+// split only edited pages so undo and duplicate clips can share the rest
 namespace ScanPages {
 constexpr int capacity = 64;
 inline double timeOf(const QJsonValue& row) { return row.toArray().at(0).toDouble(); }
@@ -130,8 +130,8 @@ inline double overlap(const QJsonArray& a, const QJsonArray& b) {
     return area / std::max(1e-12, a.at(5).toDouble()*a.at(6).toDouble() + b.at(5).toDouble()*b.at(6).toDouble() - area);
 }
 
-// Only accept unambiguous, reciprocal matches. No order-dependent assignment
-// of two lookalike subjects to the same old identity.
+// only accept unambiguous, reciprocal matches. no order-dependent assignment
+// of two lookalike subjects to the same old identity
 inline int match(const QJsonArray& box, const QJsonArray& candidates) {
     int id = 0;
     double first = 0, second = 0;
@@ -172,7 +172,7 @@ inline QJsonObject replace(const QJsonObject& base, const View& fresh, double st
             }
         }
     };
-    // Check both seams, preferring the old observation at the very same PTS.
+    // check both seams, preferring the old observation at the very same pts
     const auto nearest = [&](double t) {
         const auto r = old.lower(t);
         return r && (r == old.size() || t - timeOf(old.at(r-1)) < timeOf(old.at(r)) - t) ? r-1 : r;

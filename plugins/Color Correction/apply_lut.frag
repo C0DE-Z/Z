@@ -21,7 +21,7 @@ void main() {
         return;
     }
     vec3 x = clamp((c.rgb - lutDomainMin) / max(lutDomainMax - lutDomainMin, vec3(1e-6)), 0.0, 1.0);
-    // Sample at the centres of the first and last entries.
+    // sample at the centres of the first and last entries
     vec3 coord = x * ((lutSize - 1.0) / lutSize) + 0.5 / lutSize;
     vec3 graded = texture(lutTexture, coord).rgb;
     FragColor = vec4(mix(c.rgb, graded, clamp(intensity / 100.0, 0.0, 1.0)), c.a);

@@ -12,7 +12,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #if __has_include(<opencv2/geometry.hpp>)
-// OpenCV 5 moved contourArea/approxPolyDP/arcLength out of imgproc.
+// OpenCV 5 moved contourArea/approxPolyDP/arcLength out of imgproc
 #include <opencv2/geometry.hpp>
 #endif
 #endif
@@ -158,7 +158,7 @@ uint64_t MaskGenerator::selectionSignature(
     mixValue(width);
     mixValue(height);
     mixValue(pixelScale);
-    // Share rasters across effects using the same mask set.
+    // share rasters across effects using the same mask set
     for (const auto& use : uses) {
         const ClipMask& m = *use.mask;
         mix(m.id.data(), m.id.size());
@@ -198,7 +198,7 @@ std::vector<uint8_t> MaskGenerator::renderSelection(
 ) {
     if (width <= 0 || height <= 0 || uses.empty()) return {};
 
-    // Exclusions subtract from the full frame if no keep masks apply.
+    // exclusions subtract from the full frame if no keep masks apply
     std::vector<const ClipMask*> keepMasks;
     std::vector<const ClipMask*> excludeMasks;
     for (const auto& use : uses) {
@@ -210,7 +210,7 @@ std::vector<uint8_t> MaskGenerator::renderSelection(
     std::vector<uint8_t> layerData(pixelCount);
 
     const auto combineGroup = [&](const std::vector<const ClipMask*>& group) {
-        // Subtract/Intersect as the first operation act on the whole frame.
+        // subtract/intersect as the first operation act on the whole frame
         const MaskMode firstMode = group.front()->mode;
         const uint8_t initial = (firstMode == MaskMode::Subtract || firstMode == MaskMode::Intersect) ? 255 : 0;
         std::vector<uint8_t> composite(pixelCount, initial);
@@ -229,7 +229,7 @@ std::vector<uint8_t> MaskGenerator::renderSelection(
                 painter.drawPath(path);
             }
 
-            // Copy row by row: QImage scanlines can include padding.
+            // copy row by row: QImage scanlines can include padding
             for (int y = 0; y < height; ++y) {
                 std::copy_n(layer.constScanLine(y), width,
                     layerData.begin() + static_cast<size_t>(y) * static_cast<size_t>(width));
@@ -247,8 +247,8 @@ std::vector<uint8_t> MaskGenerator::renderSelection(
                 for (auto& value : layerData) value = static_cast<uint8_t>(value * op);
             }
 
-            // The first mask combines with an empty (Add/Difference) or full
-            // (Subtract/Intersect) selection, which reduces to a copy.
+            // the first mask combines with an empty (add/difference) or full
+            // (subtract/intersect) selection, which reduces to a copy
             if (mask == group.front()) {
                 if (mask->mode == MaskMode::Subtract) {
                     for (size_t i = 0; i < pixelCount; ++i) composite[i] = static_cast<uint8_t>(255 - layerData[i]);
@@ -412,8 +412,8 @@ std::vector<MaskPoint> MaskGenerator::traceObjectOutline(
                 }
             }
         } catch (const cv::Exception&) {
-            // Segmentation may fail on low-texture or degenerate selections;
-            // the editable detector geometry below is the deliberate fallback.
+            // segmentation may fail on low-texture or degenerate selections;
+            // the editable detector geometry below is the deliberate fallback
         }
     }
 #else
@@ -437,7 +437,7 @@ std::vector<MaskPoint> MaskGenerator::traceObjectOutline(
 }
 
 namespace {
-// Row/column split for the feather passes (see core/parallel.h).
+// row/column split for the feather passes (see core/parallel.h)
 template <typename Body>
 void parallelRanges(int count, size_t workPerItem, const Body& body) {
     Parallel::forRanges(static_cast<size_t>(std::max(count, 0)), workPerItem,
@@ -452,7 +452,7 @@ void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float fea
     if (radius <= 0 || width <= 0 || height <= 0) return;
     radius = std::min(radius, std::min(width, height) / 2);
     const int count = 2 * radius + 1;
-    // The reciprocal is exact for the bounded sum of byte values.
+    // the reciprocal is exact for the bounded sum of byte values
     const uint64_t reciprocal = ((uint64_t{1} << 40) + static_cast<uint64_t>(count) - 1) / static_cast<uint64_t>(count);
     const auto average = [reciprocal](int sum) {
         return static_cast<uint8_t>((static_cast<uint64_t>(sum) * reciprocal) >> 40);
@@ -460,7 +460,7 @@ void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float fea
     const size_t stride = static_cast<size_t>(width);
     std::vector<uint8_t> temp(stride * static_cast<size_t>(height));
 
-    // Horizontal box pass (clamped edges); rows are independent.
+    // horizontal box pass (clamped edges); rows are independent
     parallelRanges(height, stride, [&](int firstRow, int lastRow) {
         for (int y = firstRow; y < lastRow; ++y) {
             const uint8_t* row = data + static_cast<size_t>(y) * stride;
@@ -474,7 +474,7 @@ void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float fea
         }
     });
 
-    // Update column sums a row at a time for sequential reads.
+    // update column sums a row at a time for sequential reads
     parallelRanges(width, static_cast<size_t>(height), [&](int firstColumn, int lastColumn) {
         const int span = lastColumn - firstColumn;
         std::vector<int> sums(static_cast<size_t>(span), 0);

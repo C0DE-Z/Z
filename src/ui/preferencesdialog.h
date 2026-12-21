@@ -24,9 +24,9 @@ public:
     static int getTimecodeFormat();
     static QString getDefaultExportResolution();
     static int getDefaultExportCrf();
-    // Minutes between autosave snapshots; 0 turns autosave off.
+    // minutes between autosave snapshots; 0 turns autosave off
     static int getAutosaveMinutes();
-    // Audio output device name; empty = system default.
+    // audio output device name; empty = system default
     static QString getAudioOutputDevice();
 
 public slots:

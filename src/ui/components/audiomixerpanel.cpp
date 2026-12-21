@@ -37,7 +37,7 @@ public:
         setToolTip("Peak level, \xE2\x88\x92" "60 to 0 dBFS. Click to reset the clip indicator.");
     }
 
-    // Peaks since the previous call (linear), one per channel.
+    // peaks since the previous call (linear), one per channel
     void push(const float* peaks, qint64 nowMs, bool clipped = false) {
         const double dt = lastMs > 0 ? std::clamp((nowMs - lastMs) / 1000.0, 0.0, 0.5) : 0.033;
         lastMs = nowMs;
@@ -53,7 +53,7 @@ public:
             } else if (nowMs > meter.holdUntil) {
                 meter.hold = std::max(meter.level, meter.hold * release);
             }
-            // `clipped` (a master sample hit full scale) lights both master channels.
+            // `clipped` (a master sample hit full scale) lights both master channels
             if (peak >= 1.0f || (clipped && channels.size() > 1)) meter.clip = true;
             if (meter.level < 1e-5f) meter.level = 0.0f;
             if (meter.hold < 1e-5f) meter.hold = 0.0f;
@@ -85,7 +85,7 @@ protected:
             const QRect rect(c * (columnWidth + gap), 0, columnWidth, height());
             painter.fillRect(rect, QColor(8, 8, 10));
             const QRect bars = rect.adjusted(0, 4, 0, 0);
-            // Scale marks every 6 dB (0 dB at the top).
+            // scale marks every 6 dB (0 dB at the top)
             for (int db = -6; db > -60; db -= 6) {
                 const int y = bars.bottom() - static_cast<int>(std::round((db + 60.0) / 60.0 * (bars.height() - 1)));
                 painter.fillRect(QRect(bars.left(), y, bars.width(), 1), QColor(36, 36, 42));
@@ -124,7 +124,7 @@ private:
 
 namespace {
 
-// Pan: L100 … C … R100 (also accepts -100 … 100).
+// pan: l100 … C … r100 (also accepts -100 … 100)
 class PanSpinBox : public FocusWheel<QSpinBox> {
 public:
     using FocusWheel<QSpinBox>::FocusWheel;
@@ -290,7 +290,7 @@ QWidget* AudioMixerPanel::makeMasterStrip() {
     loudnessLabel->setAlignment(Qt::AlignCenter);
     loudnessLabel->setWordWrap(true);
     loudnessLabel->setProperty("zRole", "meta");
-    loudnessLabel->setText(QString::fromUtf8("â")); // —
+    loudnessLabel->setText(QString::fromUtf8("—"));
     layout->addWidget(loudnessLabel);
 
     connect(masterFaderSlider, &QSlider::valueChanged, this, [this](int tenths) { applyMasterVolume(tenths); });
@@ -381,8 +381,8 @@ AudioMixerPanel::Strip AudioMixerPanel::makeStrip(int trackIndex) {
     strip.dbValue = makeDbBox(widget, "mixerDb");
     layout->addWidget(strip.dbValue, 0, Qt::AlignHCenter);
 
-    // Track indices can shift without a rebuild (a video track added above):
-    // the strip's current track is looked up when a control is used.
+    // track indices can shift without a rebuild (a video track added above):
+    // the strip's current track is looked up when a control is used
     const auto trackOf = [this, widget]() {
         for (const Strip& s : strips) {
             if (s.widget == widget) return s.trackIndex;
@@ -426,7 +426,7 @@ void AudioMixerPanel::rebuild(const std::vector<int>& trackIndices) {
         strip.widget->deleteLater();
     }
     strips.clear();
-    // The trailing stretch (if any) goes too; the note stays first.
+    // the trailing stretch (if any) goes too; the note stays first
     for (int i = stripLayout->count() - 1; i >= 0; --i) {
         QLayoutItem* item = stripLayout->itemAt(i);
         if (item && item->spacerItem()) delete stripLayout->takeAt(i);
@@ -489,8 +489,8 @@ void AudioMixerPanel::updateStrip(Strip& strip) {
 
 void AudioMixerPanel::refresh() {
     const auto& tracks = Project::instance().getTracks();
-    // The tracks that carry sound (AudioTimeline::build): audio tracks, or
-    // the video tracks of an older project that has none.
+    // the tracks that carry sound (AudioTimeline::build): audio tracks, or
+    // the video tracks of an older project that has none
     const bool dedicatedAudio = std::any_of(tracks.begin(), tracks.end(), [](const TimelineTrack& track) {
         return track.type == TimelineTrackType::Audio;
     });
@@ -665,7 +665,7 @@ void AudioMixerPanel::applyMasterVolume(int tenths) {
 
 bool AudioMixerPanel::eventFilter(QObject* watched, QEvent* event) {
     if (event->type() == QEvent::MouseButtonDblClick) {
-        // Double-click: back to 0 dB / centre, as its own undo step.
+        // double-click: back to 0 dB / centre, as its own undo step
         if (watched == masterFaderSlider) {
             applyMasterVolume(0);
             finishGesture();

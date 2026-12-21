@@ -34,7 +34,7 @@ QCursor razorCursor(qreal scale) {
     pixels.fill(Qt::transparent);
     QPainter p(&pixels);
     p.setRenderHint(QPainter::Antialiasing);
-    // A two-tone hairline stays visible over both bright and dark footage.
+    // a two-tone hairline stays visible over both bright and dark footage
     p.setPen(QPen(Qt::black, 3, Qt::SolidLine, Qt::RoundCap));
     p.drawLine(2, 2, 2, 22);
     p.setPen(QPen(Qt::white, 1));
@@ -433,8 +433,8 @@ static void renderVectorShape(QPainter& p, Type type, const QRectF& r, const QCo
     }
 }
 
-// Resolve colour on paint, not construction: theme previews and changes
-// must also update icons that are already attached to actions.
+// resolve colour on paint, not construction: theme previews and changes
+// must also update icons that are already attached to actions
 class IconEngine final : public QIconEngine {
 public:
     IconEngine(Type shape, Tone tone) : shape(shape), tone(tone) {}

@@ -7,25 +7,25 @@
 
 class GLWidget;
 
-// Keep the footage aspect ratio so overlay coordinates stay aligned.
+// keep the footage aspect ratio so overlay coordinates stay aligned
 class ProgramMonitor : public QScrollArea {
     Q_OBJECT
 public:
     static constexpr int kFit = 0;
-    // Longest side of the zoomed preview, in logical pixels (bounds memory).
+    // longest side of the zoomed preview, in logical pixels (bounds memory)
     static constexpr int kMaxSide = 8192;
 
     explicit ProgramMonitor(QWidget* parent = nullptr);
 
     GLWidget* view() const { return glView; }
 
-    // kFit, or a percentage of the source's own size (one of zoomLevels()).
+    // kFit, or a percentage of the source's own size (one of zoomLevels())
     void setZoom(int percent);
     int zoom() const { return zoomPercent; }
-    // Picture size on screen / source size (what "Fit" currently amounts to;
-    // below the chosen level when kMaxSide limits it).
+    // picture size on screen / source size (what "Fit" currently amounts to;
+    // below the chosen level when kMaxSide limits it)
     double effectiveZoom() const;
-    // The shown footage's own size: sets the aspect ratio and what 100% is.
+    // the shown footage's own size: sets the aspect ratio and what 100% is
     void setSourceSize(int width, int height);
     QSize sourceSize() const { return source; }
     static const QList<int>& zoomLevels();
@@ -33,7 +33,7 @@ public:
 
 signals:
     void zoomChanged(int percent);
-    // The picture's size on screen changed (zoom, panel size or footage).
+    // the picture's size on screen changed (zoom, panel size or footage)
     void displayChanged();
 
 protected:

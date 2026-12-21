@@ -18,8 +18,8 @@ uniform float threshold;
 uniform int passIndex;
 uniform sampler2D originalTexture;
 
-// One Gaussian pass along `direction` (pixels), premultiplied so transparent
-// pixels do not darken the edges. Sigma is in render pixels.
+// one gaussian pass along `direction` (pixels), premultiplied so transparent
+// pixels do not darken the edges. sigma is in render pixels
 vec4 gaussian1D(sampler2D image, vec2 uv, vec2 direction, float sigma) {
     if (sigma < 0.3) return texture(image, uv);
     float radius = ceil(3.0 * sigma);

@@ -6,8 +6,8 @@
 #include <QWheelEvent>
 #include <utility>
 
-// Moving through a panel must not change an edit under the pointer.
-// WheelFocus would focus an unfocused control before wheelEvent runs.
+// moving through a panel must not change an edit under the pointer.
+// WheelFocus would focus an unfocused control before wheelEvent runs
 template<class Control>
 class FocusWheel : public Control {
 public:
@@ -32,7 +32,7 @@ void enableClearButton(Editor* editor, const QString& label) {
     }
 }
 
-// The text property and accessibility tree keep the full user-supplied name.
+// the text property and accessibility tree keep the full user-supplied name
 class ElidedLabel final : public QLabel {
 public:
     explicit ElidedLabel(const QString& name, QWidget* parent) : QLabel(name, parent) {

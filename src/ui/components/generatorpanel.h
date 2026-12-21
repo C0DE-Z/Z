@@ -16,8 +16,8 @@ class QPlainTextEdit;
 class QSpinBox;
 class QToolButton;
 
-// Generated clip settings in Effect Controls. Hidden
-// for media clips. Emits the whole settings object on every change.
+// generated clip settings in effect controls. hidden
+// for media clips. emits the whole settings object on every change
 class GeneratorPanel : public QWidget {
     Q_OBJECT
 public:

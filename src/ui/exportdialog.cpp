@@ -97,10 +97,18 @@ public:
 
         encoderCombo = new FocusWheel<QComboBox>(this);
         encoderCombo->setObjectName("exportEncoder");
-        encoderCombo->addItem("Auto (GPU when available)", static_cast<int>(ExportEncoder::Auto));
+#ifdef Q_OS_MACOS
+        encoderCombo->addItem("Auto", static_cast<int>(ExportEncoder::Auto));
+        encoderCombo->addItem("GPU: Apple VideoToolbox", static_cast<int>(ExportEncoder::VideoToolbox));
+#else
+        encoderCombo->addItem("Auto (NVENC when available)", static_cast<int>(ExportEncoder::Auto));
         encoderCombo->addItem("GPU: NVIDIA NVENC", static_cast<int>(ExportEncoder::Nvenc));
+        encoderCombo->addItem("GPU: Intel Quick Sync", static_cast<int>(ExportEncoder::QuickSync));
+        encoderCombo->addItem("GPU: AMD AMF", static_cast<int>(ExportEncoder::Amf));
+#endif
         encoderCombo->addItem("CPU: x264", static_cast<int>(ExportEncoder::X264));
-        encoderCombo->setToolTip("Use NVENC when available. If unavailable, Z uses x264. Transparent video uses ProRes 4444.");
+        encoderCombo->setToolTip("GPU encoders are much faster. x264 is slower and makes smaller files at the same quality. "
+                                 "A GPU encoder this computer cannot run falls back to x264. Transparent video uses ProRes 4444.");
         detail->addRow("Encoder:", encoderCombo);
 
         rangeCombo = new FocusWheel<QComboBox>(this);
@@ -117,7 +125,7 @@ public:
         includeAudioCheck->setChecked(true);
         form->addRow("", includeAudioCheck);
 
-        // Loudness normalization of the soundtrack (EBU R128 / ITU-R BS.1770).
+        // loudness normalization of the soundtrack (ebu r128 / itu-r bs.1770)
         auto* loudnessRow = new QHBoxLayout();
         normalizeLoudnessCheck = new QCheckBox("Normalize loudness to", this);
         normalizeLoudnessCheck->setObjectName("exportNormalizeLoudness");
@@ -273,7 +281,9 @@ private:
         else {
             fields << "H.264" << qualityCombo->currentText().section(" (", 0, 0);
             const auto choice = static_cast<ExportEncoder>(encoderCombo->currentData().toInt());
-            fields << (choice == ExportEncoder::Auto ? "Auto encoder" : choice == ExportEncoder::Nvenc ? "Prefer NVENC" : "x264");
+            fields << (choice == ExportEncoder::Auto ? QStringLiteral("Auto encoder")
+                       : choice == ExportEncoder::X264 ? QStringLiteral("x264")
+                       : "Prefer " + ExportEncoding::label(choice));
         }
         fields << (audio ? "Stereo AAC if available" : "No audio");
         if (normalize) fields << loudnessTargetSpin->text() + " target";
@@ -286,7 +296,7 @@ private:
         const QString preset = presetCombo->currentData().toString();
         if (preset == "custom") return;
         struct Values {
-            int resolution;   // index in resCombo: 0 source, 1 1080p, 2 4K, 3 720p
+            int resolution;   // index in resCombo: 0 source, 1 1080p, 2 4k, 3 720p
             int crf;
             bool loudness;
             double target;

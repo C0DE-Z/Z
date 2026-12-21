@@ -15,8 +15,8 @@ uniform float time;
 uniform float corner;
 uniform float border;
 
-// Weight of B for a reveal driven by `value` (0..1 over the frame): B where
-// value is below the moving edge. Exactly A at progress 0, B at progress 1.
+// weight of B for a reveal driven by `value` (0..1 over the frame): B where
+// value is below the moving edge. exactly A at progress 0, B at progress 1
 float reveal(float value, float soft) {
     float s = max(soft, 1e-4);
     float edge = mix(-s, 1.0 + s, progress);
@@ -40,7 +40,7 @@ void main() {
     float extent = max(p.x, p.y);
     float inside = 1.0 - step(progress, extent);
     if (progress >= 1.0) inside = 1.0;
-    // An optional white frame around the growing picture.
+    // an optional white frame around the growing picture
     float edge = step(progress - border, extent) * inside * step(1e-4, border) * step(progress, 0.9999);
     vec4 color = mix(sampleA(TexCoord), sampleB(TexCoord), inside);
     FragColor = mix(color, vec4(1.0), edge);

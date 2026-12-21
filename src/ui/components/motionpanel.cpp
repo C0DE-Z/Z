@@ -48,7 +48,7 @@ QLabel* sectionLabel(QWidget* parent, const QString& text) {
 
 constexpr double kLaneMargin = 8.0; // keeps keyframes at the clip's ends whole
 
-// One side of a keyframe icon (right: the outgoing side).
+// one side of a keyframe icon (right: the outgoing side)
 void addHalf(QPainterPath& path, QPointF c, double r, InterpolationMode mode, bool right) {
     const double s = right ? 1.0 : -1.0;
     switch (mode) {
@@ -152,7 +152,7 @@ void KeyframeLane::paintEvent(QPaintEvent*) {
     if (!panel->clipShown || panel->span <= 0.0) return;
     const double middle = height() / 2.0;
     if (property < 0) {
-        // Keep time labels apart even on a very narrow, multi-hour clip.
+        // keep time labels apart even on a very narrow, multi-hour clip
         const double pixelsPerSecond = std::max(1.0, width() - 2.0 * kLaneMargin) / panel->span;
         double tick = 300.0 * std::ceil(40.0 / (300.0 * pixelsPerSecond));
         for (const double candidate : {0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0}) {
@@ -162,6 +162,7 @@ void KeyframeLane::paintEvent(QPaintEvent*) {
             }
         }
         QFont font("Consolas");
+        font.setStyleHint(QFont::Monospace);
         font.setPixelSize(std::clamp(fontMetrics().height() - 2, 11, 13));
         painter.setFont(font);
         for (int i = 0; i * tick <= panel->span + 1e-9; ++i) {
@@ -234,7 +235,7 @@ void KeyframeLane::mousePressEvent(QMouseEvent* event) {
             pressedTime = time;
         }
     } else {
-        // The ruler keeps the selection; an empty lane click clears it.
+        // the ruler keeps the selection; an empty lane click clears it
         if (property >= 0 && !toggle && !add) panel->clearSelection();
         scrubbing = true;
         emit panel->scrubRequested(std::clamp(timeAt(x), 0.0, panel->span));
@@ -281,8 +282,8 @@ void KeyframeLane::mouseDoubleClickEvent(QMouseEvent* event) {
 }
 
 bool KeyframeLane::event(QEvent* event) {
-    // With keyframes selected, Delete / Backspace remove them, not the clip:
-    // the lane takes the key before the window's shortcuts see it.
+    // with keyframes selected, delete / backspace remove them, not the clip:
+    // the lane takes the key before the window's shortcuts see it
     if (event->type() == QEvent::ShortcutOverride && !panel->selection.empty()) {
         auto* key = static_cast<QKeyEvent*>(event);
         if ((key->key() == Qt::Key_Delete || key->key() == Qt::Key_Backspace) && key->modifiers() == Qt::NoModifier) {
@@ -312,7 +313,7 @@ MotionPanel::MotionPanel(QWidget* parent) : QWidget(parent) {
     layout->addWidget(title);
 
     controls = new QWidget(this);
-    // The dock can shrink horizontally; additional rows should scroll vertically.
+    // the dock can shrink horizontally; additional rows should scroll vertically
     controls->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
     auto* grid = new QGridLayout(controls);
     grid->setContentsMargins(0, 0, 0, 0);
@@ -324,7 +325,7 @@ MotionPanel::MotionPanel(QWidget* parent) : QWidget(parent) {
         header->addWidget(sectionLabel(this, text));
         header->addStretch();
         if (motion) {
-            // Direct manipulation: the clip's box in the Program Monitor.
+            // direct manipulation: the clip's box in the program monitor
             directManipulation = smallButton(this, VectorIcon::Type::Transform,
                                              "Edit Motion in the Program Monitor: drag the clip to move it, a handle to scale, "
                                              "the round handle (or just outside a corner) to rotate, the crosshair to move the anchor point",
@@ -488,8 +489,8 @@ void MotionPanel::arrangeRows() {
     if (mode == rowLayout) return;
     rowLayout = mode;
 
-    // Keep the ruler and lanes in the same expanding column. No button shares
-    // a cell with the value editor, even during a live dock resize.
+    // keep the ruler and lanes in the same expanding column. no button shares
+    // a cell with the value editor, even during a live dock resize
     grid->setColumnStretch(1, wide ? 0 : 1);
     grid->setColumnStretch(3, wide ? 1 : 0);
     grid->addWidget(ruler, wide ? 0 : 1, wide ? 3 : 1, 1, -1);
@@ -543,14 +544,14 @@ void MotionPanel::setClip(const ClipTransform* transform, double contentTime, do
     clipShown = transform != nullptr;
     reversePlayback = clipShown && reversed;
     controls->setVisible(clipShown);
-    // Lanes: a copy of the keyframes; the selection survives refreshes of
-    // the same clip for keyframes that still exist.
+    // lanes: a copy of the keyframes; the selection survives refreshes of
+    // the same clip for keyframes that still exist
     if (transform != shownTransform) selection.clear();
     shownTransform = transform;
     for (int p = 0; p < ClipTransform::PropertyCount; ++p) {
         auto& lane = laneCurves[p];
         lane = transform ? transform->curves[p] : AnimationCurve();
-        // Hidden control keys shape the curve but aren't editable in this piece.
+        // hidden control keys shape the curve but aren't editable in this piece
         std::erase_if(lane.getKeyframes(), [contentSpan, reversed](const Keyframe& key) {
             return !ClipTime::visibleKey(key.time, contentSpan, reversed);
         });
@@ -677,9 +678,9 @@ QPoint MotionPanel::lanePoint(int property, double contentTime) const {
 
 void MotionPanel::dragTo(double delta, double pressedTime, double pixelsPerSecond) {
     if (selection.empty()) return;
-    // The pressed keyframe snaps to the playhead within 5 pixels.
+    // the pressed keyframe snaps to the playhead within 5 pixels
     if (std::abs(pressedTime + delta - playhead) * pixelsPerSecond <= 5.0) delta = playhead - pressedTime;
-    // Every selected keyframe stays inside the clip.
+    // every selected keyframe stays inside the clip
     double earliest = std::numeric_limits<double>::infinity();
     double latest = -std::numeric_limits<double>::infinity();
     for (const auto& key : selection) {
@@ -700,7 +701,7 @@ void MotionPanel::finishDrag() {
     dragDelta = 0.0;
     if (std::abs(delta) > 1e-6 && !selection.empty()) {
         const KeyRefs keys = selectedKeys();
-        // The moved keyframes stay selected once the panel shows them again.
+        // the moved keyframes stay selected once the panel shows them again
         std::set<std::pair<int, double>> moved;
         for (const auto& key : selection) moved.insert({key.first, key.second + delta});
         selection = std::move(moved);
@@ -714,7 +715,7 @@ void MotionPanel::showKeyMenu(const QPoint& globalPos) {
     QMenu menu(this);
     menu.setObjectName("motionKeyMenu");
     menu.addSection("Temporal Interpolation");
-    // A check mark on the command every selected keyframe already has.
+    // a check mark on the command every selected keyframe already has
     bool same = true;
     bool first = true;
     KeyframeInterpolation shared = KeyframeInterpolation::Linear;

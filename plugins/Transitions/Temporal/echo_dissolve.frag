@@ -19,7 +19,7 @@ void main() {
     float t = mix(progress, progress * progress * (3.0 - 2.0 * progress), smoothness);
     vec4 current = mix(texture(videoTexture, TexCoord), texture(videoTexture2, TexCoord), t);
     vec4 previous = texture(feedbackTexture, TexCoord);
-    // No history at the ends, so the transition starts on A and lands on B.
+    // no history at the ends, so the transition starts on A and lands on B
     float keep = persistence * sin(progress * 3.14159265);
     FragColor = vec4(mix(current.rgb, previous.rgb, keep), 1.0);
 }

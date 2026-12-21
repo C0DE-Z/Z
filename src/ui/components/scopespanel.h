@@ -9,20 +9,20 @@
 class QComboBox;
 class QLabel;
 
-// Scopes sample a downscaled monitor image composited over black.
+// scopes sample a downscaled monitor image composited over black
 class ScopesPanel : public QWidget {
     Q_OBJECT
 public:
     enum Mode { Waveform, Parade, Vectorscope, Histogram, ModeCount };
 
-    // What the scopes measured (also used by the tests).
+    // what the scopes measured (also used by the tests)
     struct Stats {
         int pixels = 0;
         double lumaMean = 0.0;      // BT.709 Y', 0..1
         double lumaMin = 1.0;
         double lumaMax = 0.0;
-        double chromaMean = 0.0;    // mean |(Cb, Cr)|, 0..~0.6
-        double hueDegrees = 0.0;    // angle of the mean (Cb, Cr): 0 = +Cb (blue), 90 = +Cr (red)
+        double chromaMean = 0.0;    // mean |(cb, cr)|, 0..~0.6
+        double hueDegrees = 0.0;    // angle of the mean (cb, cr): 0 = +cb (blue), 90 = +cr (red)
         std::array<int, 256> luma{};
         std::array<int, 256> red{};
         std::array<int, 256> green{};
@@ -31,15 +31,15 @@ public:
 
     explicit ScopesPanel(QWidget* parent = nullptr);
 
-    // A new frame (top-down RGBA, straight alpha; composited over black).
+    // a new frame (top-down rgba, straight alpha; composited over black)
     void setFrame(const QImage& frame);
     void setMode(Mode mode);
     Mode mode() const { return current; }
     const Stats& stats() const { return measured; }
     static Stats analyze(const QImage& frame);
-    // Where a colour lands on the vectorscope, as (Cb, Cr) in -0.5..0.5.
+    // where a colour lands on the vectorscope, as (cb, cr) in -0.5..0.5
     static QPointF chromaOf(double r, double g, double b);
-    // The scope as drawn (tests and screenshots).
+    // the scope as drawn (tests and screenshots)
     QImage render(QSize size) const;
 
 signals:

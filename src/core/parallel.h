@@ -8,7 +8,7 @@
 
 namespace Parallel {
 
-// Dynamic chunks keep slower cores from holding up the entire loop.
+// dynamic chunks keep slower cores from holding up the entire loop
 template <typename Body>
 void forRanges(std::size_t count, std::size_t workPerItem, const Body& body,
                int maxThreads = 8, std::size_t minWork = 150000) {

@@ -4,24 +4,35 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QProcessEnvironment>
+#include <QStandardPaths>
 
 namespace FFmpegProcess {
+
+// the ffmpeg cli does the encoding. the copy shipped with the app wins
 inline QString executable() {
-#ifdef _WIN32
-    const QString bundled = QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe");
-    return QFileInfo(bundled).isFile() ? bundled : QStringLiteral("ffmpeg.exe");
+#ifdef Q_OS_WIN
+    const QString name = QStringLiteral("ffmpeg.exe");
 #else
-    return QStringLiteral("ffmpeg");
+    const QString name = QStringLiteral("ffmpeg");
 #endif
+    const QDir appDir(QCoreApplication::applicationDirPath());
+    // a mac bundle may keep helpers in resources next to the shaders
+    for (const QString& bundled : {appDir.filePath(name), appDir.filePath("../Resources/" + name)}) {
+        if (QFileInfo(bundled).isFile()) return QDir::cleanPath(bundled);
+    }
+    QString found = QStandardPaths::findExecutable(name);
+#ifndef Q_OS_WIN
+    // apps started from finder or a launcher dont get the shells path
+    if (found.isEmpty()) {
+        found = QStandardPaths::findExecutable(name, {"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/local/bin"});
+    }
+#endif
+    // let QProcess report the failure if its nowhere to be found
+    return found.isEmpty() ? name : found;
 }
 
 inline QProcessEnvironment environment() {
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-#ifdef _WIN32
-    env.insert("PATH", "C:\\msys64\\mingw64\\bin;C:\\msys64\\usr\\bin;" + env.value("PATH"));
-#else
-    env.insert("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:" + env.value("PATH"));
-#endif
-    return env;
+    return QProcessEnvironment::systemEnvironment();
 }
+
 } // namespace FFmpegProcess

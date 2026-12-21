@@ -30,7 +30,7 @@ double numberSetting(const QJsonObject& settings, const char* key, double fallba
 
 void drawBars(QPainter& painter, QSize size) {
     // SMPTE-style 75% bars: seven bars, a reversed strip, then the
-    // -I / white / +Q / black / PLUGE row.
+    // -I / white / +Q / black / pluge row
     const int w = size.width();
     const int h = size.height();
     const QColor top[7] = {QColor(191, 191, 191), QColor(191, 191, 0), QColor(0, 191, 191), QColor(0, 191, 0),
@@ -58,8 +58,8 @@ void drawBars(QPainter& painter, QSize size) {
 }
 
 void drawShape(QPainter& painter, QSize size, const QJsonObject& settings) {
-    // Sizes are fractions of the frame; pixel values (radius, stroke) are at
-    // 1080 lines and scale with the sequence height.
+    // sizes are fractions of the frame; pixel values (radius, stroke) are at
+    // 1080 lines and scale with the sequence height
     const double scale = size.height() / 1080.0;
     const double w = numberSetting(settings, "width", 0.4, 0.0, 4.0) * size.width();
     const double h = numberSetting(settings, "height", 0.2, 0.0, 4.0) * size.height();
@@ -84,7 +84,7 @@ void drawShape(QPainter& painter, QSize size, const QJsonObject& settings) {
     }
     const double strokeWidth = numberSetting(settings, "strokeWidth", 0.0, 0.0, 400.0) * scale;
     if (settings.value("stroke").toBool(false) && strokeWidth > 0.0) {
-        // Centred on the outline.
+        // centred on the outline
         QPen pen(colorSetting(settings, "strokeColor", Qt::white), strokeWidth);
         pen.setJoinStyle(Qt::MiterJoin);
         painter.strokePath(path, pen);
@@ -143,8 +143,8 @@ void drawText(QPainter& painter, QSize size, double t, double duration, const QJ
     const double blockHeight = lineHeight * lines.size();
     const QString align = settings.value("align").toString("center");
 
-    // The text block's anchor: its center at (x, y) of the frame, or moving
-    // for rolls (bottom to top) and crawls (right to left).
+    // the text block's anchor: its center at (x, y) of the frame, or moving
+    // for rolls (bottom to top) and crawls (right to left)
     double cx = numberSetting(settings, "x", 0.5, -1.0, 2.0) * size.width();
     double cy = numberSetting(settings, "y", 0.5, -1.0, 2.0) * size.height();
     const QString animation = settings.value("animation").toString("none");
@@ -179,7 +179,7 @@ void drawText(QPainter& painter, QSize size, double t, double duration, const QJ
         shadow.setAlphaF(numberSetting(settings, "shadowOpacity", 0.75, 0.0, 1.0));
         const double distance = numberSetting(settings, "shadowDistance", 6, 0, 200) * scale;
         const double softness = numberSetting(settings, "shadowSoftness", 6, 0, 100) * scale;
-        // A soft shadow: the text drawn small, then scaled back up smoothly.
+        // a soft shadow: the text drawn small, then scaled back up smoothly
         const double factor = std::clamp(1.0 / std::max(1.0, softness / 2.0), 0.1, 1.0);
         QImage small((size * factor).expandedTo(QSize(1, 1)), QImage::Format_RGBA8888_Premultiplied);
         small.fill(Qt::transparent);
@@ -313,7 +313,7 @@ DecodedVideoFrame toFrame(const QImage& source, double timestamp) {
     frame.rgbData.resize(pixels * 3);
     frame.alphaData.resize(pixels);
     bool anyTransparent = false;
-    // Decoded frames are stored bottom row first.
+    // decoded frames are stored bottom row first
     for (int y = 0; y < frame.height; ++y) {
         const uchar* row = image.constScanLine(frame.height - 1 - y);
         uint8_t* rgb = frame.rgbData.data() + static_cast<size_t>(y) * frame.width * 3;
@@ -333,7 +333,7 @@ DecodedVideoFrame toFrame(const QImage& source, double timestamp) {
 
 std::shared_ptr<const DecodedVideoFrame> renderFrame(const std::string& id, const QJsonObject& settings,
                                                      double contentTime, double clipDuration, QSize size) {
-    // Static pictures are cached once; animated ones per 1/60 s.
+    // static pictures are cached once; animated ones per 1/60 s
     const bool animated = isAnimated(id, settings);
     const double bucket = animated ? std::floor(contentTime * 60.0) / 60.0 : 0.0;
     const QString key = QString("%1|%2|%3x%4|%5|%6")

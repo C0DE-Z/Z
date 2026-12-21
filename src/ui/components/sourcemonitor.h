@@ -16,24 +16,24 @@
 class QLabel;
 class QToolButton;
 
-// The monitor emits edit requests without changing the project.
+// the monitor emits edit requests without changing the project
 class SourceMonitor : public QWidget {
     Q_OBJECT
 public:
-    // Runs serially on a worker; do not capture a widget or mutable project data.
+    // runs serially on a worker; do not capture a widget or mutable project data
     using FrameProvider = std::function<QImage(double, QSize, const std::function<bool()>&)>;
 
     explicit SourceMonitor(QWidget* parent = nullptr);
     ~SourceMonitor() override;
 
-    // Follow the audible media clock unless start returns false.
+    // follow the audible media clock unless start returns false
     void setAudioHooks(std::function<bool(double)> start, std::function<void()> stop, std::function<double()> clock) {
         audioStart = std::move(start);
         audioStop = std::move(stop);
         audioClock = std::move(clock);
     }
     bool playingWithSound() const { return audioActive; }
-    // Shows a media item; an empty id clears the monitor.
+    // shows a media item; an empty id clears the monitor
     void setMedia(const std::string& id, const QString& name, double duration, double fps, double markIn, double markOut,
                   bool hasAudio, FrameProvider provider = {});
     const std::string& mediaId() const { return media; }
@@ -44,14 +44,14 @@ public:
     double position() const { return playhead; }
     double markIn() const { return inPoint; }
     double markOut() const { return outPoint; }
-    // The range Insert / Overwrite use: In to Out, the start or the end of
-    // the media standing in for a missing mark.
+    // the range insert / overwrite use: in to out, the start or the end of
+    // the media standing in for a missing mark
     double rangeStart() const;
     double rangeEnd() const;
 
     void setPosition(double time);
-    // Marks at media times; Out is exclusive (the Out button and key mark
-    // the end of the frame under the playhead).
+    // marks at media times; out is exclusive (the out button and key mark
+    // the end of the frame under the playhead)
     void setMarkIn(double time);
     void setMarkOut(double time);
     void clearMarks();
@@ -59,7 +59,7 @@ public:
     void togglePlayback();
     bool isPlaying() const { return playTimer.isActive(); }
     void setTimecodeStyle(int style);
-    // Keys the monitor answers while it has focus (from the shortcut set).
+    // keys the monitor answers while it has focus (from the shortcut set)
     void setKeys(const QKeySequence& play, const QKeySequence& markIn, const QKeySequence& markOut,
                  const QKeySequence& stepBack, const QKeySequence& stepForward, const QKeySequence& insert,
                  const QKeySequence& overwrite);
@@ -126,7 +126,7 @@ private:
     void updateTitle();
     void onPlayTick();
     double frameStep() const { return 1.0 / std::max(1.0, rate); }
-    // The key matches one of the monitor's keys: which one (or -1).
+    // the key matches one of the monitor's keys: which one (or -1)
     int keyAction(const QKeyEvent* event) const;
 };
 

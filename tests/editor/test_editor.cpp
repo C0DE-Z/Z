@@ -18,6 +18,7 @@
 #include "engine/pluginmanager.h"
 #include "engine/videodecoder.h"
 #include "engine/videoengine.h"
+#include "engine/shutdown.h"
 #include "engine/yolomodel.h"
 #include "engine/maskgenerator.h"
 #include "engine/generators.h"
@@ -124,7 +125,7 @@ int failuresAtLastResult = 0;
         }                                                                                      \
     } while (0)
 
-// Reports a test's result: PASS only if none of its CHECKs failed.
+// reports a test's result: pass only if none of its CHECKs failed
 void pass(const char* name) {
     const int failed = failures - failuresAtLastResult;
     failuresAtLastResult = failures;
@@ -244,7 +245,7 @@ int runCrashChild(const QString& workDir) {
     h.setDialogPolicy(EditorHarness::DialogPolicy::Discard);
     h.pump(500);
     if (!h.openProject(workDir + "/project.json")) return 10;
-    // An edit: split the first clip at 1.0 s.
+    // an edit: split the first clip at 1.0 s
     h.selectClip(0, 0);
     h.scrub(1.0);
     h.cutAtPlayhead();
@@ -255,7 +256,7 @@ int runCrashChild(const QString& workDir) {
         if (!out.open(QIODevice::WriteOnly)) return 11;
         out.write(QJsonDocument(expected).toJson());
     }
-    // Wait for the autosave snapshot, then die without any cleanup.
+    // wait for the autosave snapshot, then die without any cleanup
     if (!h.waitUntil([&] { return h.autosavedEditCounter() == h.editCounter(); }, 10000)) return 12;
     std::fflush(stdout);
 #ifdef _WIN32
@@ -280,8 +281,8 @@ bool spawnCrashChild(const QString& self, const QString& workDir, const QString&
 
 void testRecoveryAfterCrash(EditorHarness& h, const QString& self, const QString& workDir, const QString& project,
                             const QString& originalHash) {
-    // The window was created after the crash child: its startup check must
-    // have offered recovery, and the harness accepted ("Recover").
+    // the window was created after the crash child: its startup check must
+    // have offered recovery, and the harness accepted ("Recover")
     const bool offered = h.waitUntil([&] {
         for (const QString& d : h.dialogLog()) if (d.contains("Recover Unsaved Work")) return true;
         return false;
@@ -301,7 +302,7 @@ void testRecoveryAfterCrash(EditorHarness& h, const QString& self, const QString
     CHECK(h.recovery()->orphanedSnapshots().empty(), "recovered snapshot consumed");
     pass("Recovery after a crash restores the last autosave");
 
-    // "Not Now" keeps the snapshot; "Discard" removes it.
+    // "Not Now" keeps the snapshot; "Discard" removes it
     CHECK(spawnCrashChild(self, workDir, project), "second crash child");
     h.setDialogPolicy(EditorHarness::DialogPolicy::Reject);
     h.clearDialogLog();
@@ -343,14 +344,14 @@ void testAutosave(EditorHarness& h, const QString& dir, const Media& media) {
 void testSaveFailureAndBackup(EditorHarness& h, const QString& dir, const Media& media) {
     const QString project = standardProject(dir, media);
     CHECK(h.openProject(project), "open");
-    // Two saves leave the previous version as .bak.
+    // two saves leave the previous version as .bak
     h.selectClip(0, 0);
     h.scrub(1.5);
     h.cutAtPlayhead();
     const QByteArray firstVersion = fileHash(project);
     CHECK(h.saveProjectTo(project), "save 1");
     CHECK(fileHash(project + ".bak") == firstVersion, ".bak holds the previous version");
-    // Saving to an impossible location fails without touching anything.
+    // saving to an impossible location fails without touching anything
     h.clearDialogLog();
     h.selectClip(0, 0);
     CHECK(h.timeline()->primaryClip() == "a", "reselecting the left half replaces the previous right-half selection");
@@ -364,7 +365,7 @@ void testSaveFailureAndBackup(EditorHarness& h, const QString& dir, const Media&
     CHECK(h.dialogLog().join(" ").contains("Save Failed"), "failure explained to the user");
     CHECK(h.projectModified(), "project still marked unsaved after a failed save");
     CHECK(fileHash(project) == before, "existing project file untouched by the failed save");
-    // A read-only destination.
+    // a read-only destination
     const QString readOnly = dir + "/readonly.json";
     CHECK(h.saveProjectTo(readOnly), "save copy");
     QFile::setPermissions(readOnly, QFileDevice::ReadOwner | QFileDevice::ReadUser);
@@ -379,7 +380,7 @@ void testSaveFailureAndBackup(EditorHarness& h, const QString& dir, const Media&
     QFile::setPermissions(readOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     pass("Saves are atomic; failures explain themselves and keep the old file");
 
-    // A damaged project file offers the backup.
+    // a damaged project file offers the backup
     QFile damaged(project);
     CHECK(damaged.open(QIODevice::WriteOnly | QIODevice::Truncate), "damage project");
     damaged.write("{ this is not json");
@@ -550,7 +551,7 @@ void testUndoRedo(EditorHarness& h, const QString& dir, const Media& media) {
         h.keyframeMask();
     });
     {
-        // An effect on the first clip, then a parameter edit as its own step.
+        // an effect on the first clip, then a parameter edit as its own step
         auto& clip = Project::instance().getTracks()[0].clips[0];
         for (const auto& plugin : PluginManager::instance().getPlugins()) {
             if (plugin.parameters.empty() || QString::fromStdString(plugin.category).startsWith("Transitions")) continue;
@@ -753,8 +754,8 @@ void testDemoRoundTrip(EditorHarness& h, const QString& dir, const QString& demo
                      "-pix_fmt", "rgb24", "-f", "rawvideo", "-"}, &rgb)) return QByteArray();
         return rgb;
     };
-    // Before the cut the image must match; afterwards it must come from
-    // four seconds later in the source, with Invert applied exactly once.
+    // before the cut the image must match; afterwards it must come from
+    // four seconds later in the source, with invert applied exactly once
     for (int second : {1, 3}) {
         const auto reference = sample(footage, second == 1 ? 1 : 7);
         const auto encoded = sample(request.output, second);
@@ -775,7 +776,7 @@ void testDemoRoundTrip(EditorHarness& h, const QString& dir, const QString& demo
     h.setMarks(-1.0, -1.0);
 }
 
-// First bright frame (video) and first loud sample (audio) of an export.
+// first bright frame (video) and first loud sample (audio) of an export
 bool flashAndBeep(const QString& file, double& flashTime, double& beepTime) {
     flashTime = beepTime = -1.0;
     VideoDecoder decoder;
@@ -938,7 +939,7 @@ void testExportFaults(EditorHarness& h, const QString& dir, const Media& media) 
 }
 
 void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) {
-    // Edited timeline: the flash/beep (source 2.0 s) is placed at timeline 0.5 s.
+    // edited timeline: the flash/beep (source 2.0 s) is placed at timeline 0.5 s
     TimelineTrack v = track(1);
     v.clips.push_back(clip(media.flash, "cut", 1.5, 2.5, 0.0));
     v.clips.push_back(clip(media.tone, "tail", 0.0, 2.0, 2.5));
@@ -1042,14 +1043,14 @@ void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) 
     h.setMarks(-1.0, -1.0);
     pass("Protected source, explicit transparency and nonmodal export receipt");
 
-    // Cancel while rendering, with an existing file at the destination.
+    // cancel while rendering, with an existing file at the destination
     const QString existing = outDir + "/existing.mp4";
     QFile::copy(media.tone, existing);
     const QByteArray existingHash = fileHash(existing);
     ExportRequest cancel;
     cancel.encoder = ExportEncoder::X264;
     cancel.output = existing;
-    // Mid-render: once some frames are encoded (a fixed delay raced fast exports).
+    // mid-render: once some frames are encoded (a fixed delay raced fast exports)
     cancel.cancelAfterFrames = 10;
     const auto previewChoice = h.qualityCombo()->currentIndex();
     auto& engine = VideoEngine::instance();
@@ -1090,7 +1091,7 @@ void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) 
           "a colliding work file is never truncated");
     h.setMarks(-1.0, -1.0);
 
-    // Failure: the temporary output name is blocked by a folder.
+    // failure: the temporary output name is blocked by a folder
     QDir().mkpath(outDir + "/blocked.partial.mp4");
     ExportRequest failing;
     failing.encoder = ExportEncoder::X264;
@@ -1138,7 +1139,7 @@ void testExportDialog(EditorHarness& h, const QString& dir, const Media& media) 
 }
 
 void testInvalidData(EditorHarness& h, const QString& dir, const Media& media) {
-    // Broken shader plugin.
+    // broken shader plugin
     const QString pluginDir = dir + "/plugins";
     QDir().mkpath(pluginDir);
     QFile broken(pluginDir + "/broken_test.frag");
@@ -1178,7 +1179,7 @@ void testInvalidData(EditorHarness& h, const QString& dir, const Media& media) {
         h.pump(100);
     }
     h.gl()->repaint();
-    // Put the application's plugins back (the registry is shared state).
+    // put the application's plugins back (the registry is shared state)
     QString appPlugins = QCoreApplication::applicationDirPath() + "/plugins";
     if (!QDir(appPlugins).exists() && QDir(QDir::currentPath() + "/plugins").exists()) {
         appPlugins = QDir::currentPath() + "/plugins";
@@ -1266,11 +1267,11 @@ void testNewDecoderQuality(EditorHarness& h, const QString& dir, const Media& me
     pass("Quality inheritance, repeated frames and source-mask changes");
 }
 
-// A decode at the old scale must not re-enter the cache after a quality change.
+// a decode at the old scale must not re-enter the cache after a quality change
 void testQualitySwitchDuringDecode(EditorHarness& h, const QString& dir) {
     const QString uhd = dir + "/uhd.mp4";
-    // One keyframe for 2 s of 4K: decoding the frame at 1.9 s takes ~57
-    // frames, i.e. a few hundred milliseconds in flight.
+    // one keyframe for 2 s of 4k: decoding the frame at 1.9 s takes ~57
+    // frames, i.e. a few hundred milliseconds in flight
     CHECK(ffmpeg({"-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=30:d=2", "-c:v", "libx264", "-preset", "ultrafast",
               "-g", "60", "-pix_fmt", "yuv420p", uhd}),
         "make 4K clip");
@@ -1444,15 +1445,15 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
     Timeline* tl = h.timeline();
     h.pump(200);
 
-    // Selecting either side selects both.
+    // selecting either side selects both
     h.click(tl, h.clipPoint(1, 0, 1.0));
     CHECK(tl->selectedClips() == std::set<std::string>({"v", "va"}), "clicking the audio clip selects the linked pair");
 
-    // Dragging one side moves both, in sync, as one undo step.
+    // dragging one side moves both, in sync, as one undo step
     const QPoint from = h.clipPoint(0, 0, 1.0);
-    // A one-second drag at the actual zoom, including after a fitted first import.
+    // a one-second drag at the actual zoom, including after a fitted first import
     const int oneSecondPx = static_cast<int>(std::lround(tl->scale()));
-    h.drag(tl, from, from + QPoint(oneSecondPx, 0), Qt::ShiftModifier); // Shift: no snapping
+    h.drag(tl, from, from + QPoint(oneSecondPx, 0), Qt::ShiftModifier); // shift: no snapping
     h.pump(100);
     const double moved = clipStart("v") - 1.0;
     CHECK(std::abs(moved - 1.0) <= 1.0 / tl->scale() && std::abs(clipStart("va") - clipStart("v")) < 1e-9,
@@ -1462,7 +1463,7 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
     CHECK(std::abs(clipStart("v") - 1.0) < 1e-9 && std::abs(clipStart("va") - 1.0) < 1e-9, "one undo restores the pair");
     CHECK(tl->selectedClips().size() == 2, "selection survives undo");
 
-    // Ctrl+click adds the other clip; the group keeps its spacing.
+    // ctrl+click adds the other clip; the group keeps its spacing
     h.clickWith(tl, h.clipPoint(0, 1, 1.0), Qt::ControlModifier);
     CHECK(tl->selectedClips().size() == 3, "Ctrl+click adds to the selection");
     h.drag(tl, h.clipPoint(0, 0, 1.0), h.clipPoint(0, 0, 1.0) + QPoint(40, 0), Qt::ShiftModifier);
@@ -1471,7 +1472,7 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
     h.undo()->trigger();
     h.pump(100);
 
-    // Linked trim: dragging the video's right edge trims the audio too.
+    // linked trim: dragging the video's right edge trims the audio too
     {
         double durationV = 0.0;
         double durationA = 0.0;
@@ -1494,13 +1495,13 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
         CHECK(std::abs(durationV - 3.0) < 1e-9 && std::abs(durationA - 3.0) < 1e-9, "undo restores the trim");
     }
 
-    // Marquee: drag over empty space at the top of both tracks' clips.
+    // marquee: drag over empty space at the top of both tracks' clips
     tl->clearSelection();
     const QPoint emptyStart = h.clipPoint(0, 0, -1.0) + QPoint(-30, -8);
     h.drag(tl, QPoint(Timeline::kHeaderWidth + 5, emptyStart.y()), h.clipPoint(1, 0, 2.0));
     CHECK(tl->selectedClips() == std::set<std::string>({"v", "va"}), "selection box selects the clips it touches");
 
-    // Unlink, then each side selects alone; relink.
+    // unlink, then each side selects alone; relink
     h.click(tl, h.clipPoint(0, 0, 1.0));
     h.editCommand("unlink");
     h.click(tl, h.clipPoint(0, 0, 1.0));
@@ -1511,7 +1512,7 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
     h.click(tl, h.clipPoint(0, 0, 1.0));
     CHECK(tl->selectedClips() == std::set<std::string>({"v", "va"}), "relinked clips select together");
 
-    // Copy/paste keeps the pair linked to each other only.
+    // copy/paste keeps the pair linked to each other only
     h.editCommand("copy");
     h.scrub(10.0);
     h.editCommand("paste");
@@ -1524,7 +1525,7 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
             if (pasted.count(c.id)) pastedLinks.insert(c.linkId);
     CHECK(pastedLinks.size() == 1 && !pastedLinks.begin()->empty(), "pasted clips share one new link");
 
-    // Delete removes the whole selection; undo brings it back.
+    // delete removes the whole selection; undo brings it back
     h.deleteSelection();
     h.pump(100);
     int count = 0;
@@ -1536,7 +1537,7 @@ void testTimelineLinkingAndSelection(EditorHarness& h, const QString& dir, const
     for (const auto& t : Project::instance().getTracks()) count += static_cast<int>(t.clips.size());
     CHECK(count == 5, "undo restored them");
 
-    // Save and reopen keeps link groups.
+    // save and reopen keeps link groups
     CHECK(h.saveProjectTo(dir + "/linked_saved.json"), "save");
     CHECK(h.openProject(dir + "/linked_saved.json"), "reopen");
     h.click(h.timeline(), h.clipPoint(1, 0, 1.0));
@@ -1568,7 +1569,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
     CHECK(tl->trackHeight(1) == Timeline::kAudioTrackHeight && tl->trackHeight(0) == Timeline::kVideoTrackHeight,
           "audio tracks are taller by default (room for the waveform)");
 
-    // Waveform peaks decode in the background (sine at -18 dBFS).
+    // waveform peaks decode in the background (sine at -18 dBFS)
     CHECK(h.waitUntil([&] {
         const auto peaks = WaveformCache::instance().peaks(find("va")->filePath);
         return peaks && peaks->complete();
@@ -1581,7 +1582,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         CHECK(ok && high > 0.10f && high < 0.16f && low < -0.10f, "waveform shows the tone's level (0.125 peak)");
     }
 
-    // Fade-in handle: drag it 0.5 s into the clip. The clip neither moves nor trims.
+    // fade-in handle: drag it 0.5 s into the clip. the clip neither moves nor trims
     {
         const QPoint handle = h.fadeHandlePoint(1, 0, true);
         h.drag(tl, handle, handle + QPoint(static_cast<int>(std::round(0.5 * pps)), 0));
@@ -1602,7 +1603,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         CHECK(within(find("va")->fadeIn, 0.5, 1.5 / pps), "redo restores it");
     }
 
-    // Fade-out handle with the keyboard: select it, Left arrow lengthens it by 10 ms.
+    // fade-out handle with the keyboard: select it, left arrow lengthens it by 10 ms
     {
         const QPoint handle = h.fadeHandlePoint(1, 0, false);
         h.drag(tl, handle, handle - QPoint(static_cast<int>(std::round(0.25 * pps)), 0));
@@ -1614,7 +1615,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         CHECK(within(before, 0.25, 1.5 / pps) && within(after - before, 0.11, 1e-6), "fade handles are adjustable with the arrow keys");
     }
 
-    // Volume line: drag it down 12 px -> clip gain in dB from the line scale.
+    // volume line: drag it down 12 px -> clip gain in dB from the line scale
     const int midX = h.timeX(3.0);
     {
         const int y0 = h.volumeLineY(1, 0, 0.0);
@@ -1631,26 +1632,26 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         CHECK(within(find("va")->volume, 1.0, 1e-9), "undo restores the clip gain");
     }
 
-    // Double-click the line: a keyframe at the current level (nothing audible changes).
+    // double-click the line: a keyframe at the current level (nothing audible changes)
     {
         h.doubleClick(tl, QPoint(midX, h.volumeLineY(1, 0, 0.0)));
         h.pump(50);
         ProjectClip* c = find("va");
         CHECK(c->gainKeys.size() == 1 && within(c->gainKeys[0].gainDb, 0.0, 1e-6) &&
               within(c->gainKeys[0].sourceTime, c->sourceAtTimeline(3.0), 2.0 / pps), "double-click adds a volume keyframe at the line's level");
-        // Drag it down (Shift: vertical only).
+        // drag it down (shift: vertical only)
         const QPoint key(midX, h.volumeLineY(1, 0, 0.0));
         h.drag(tl, key, key + QPoint(0, 100), Qt::ShiftModifier);
         h.pump(50);
         c = find("va");
         std::printf("keyframe drag (fine): %.2f dB\n", c->gainKeys.empty() ? 99.0 : c->gainKeys[0].gainDb);
         CHECK(c->gainKeys.size() == 1 && c->gainKeys[0].gainDb < -5.0 && c->gainKeys[0].gainDb > -40.0, "keyframe dragged down");
-        // A second keyframe later; the level between them is interpolated.
+        // a second keyframe later; the level between them is interpolated
         h.doubleClick(tl, QPoint(h.timeX(4.0), h.volumeLineY(1, 0, find("va")->envelope().levelDb(3.0))));
         h.pump(50);
         c = find("va");
         CHECK(c->gainKeys.size() == 2, "second keyframe added");
-        // Delete removes the selected keyframe.
+        // delete removes the selected keyframe
         h.keyPress(tl, Qt::Key_Delete);
         h.pump(50);
         c = find("va");
@@ -1658,7 +1659,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         CHECK(find("v") != nullptr, "the clips are still there");
     }
 
-    // Track header: mute, solo, fader, resize.
+    // track header: mute, solo, fader, resize
     {
         h.click(tl, h.headerButtonPoint(1, "mute"));
         h.pump(50);
@@ -1689,7 +1690,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         CHECK(within(Project::instance().getMasterVolume(), 1.0, 1e-9), "double-click resets the master volume");
     }
 
-    // Speed dialog: 2x with the linked audio preserving pitch.
+    // speed dialog: 2x with the linked audio preserving pitch
     const auto runSpeedDialog = [&](double speed, int audioMode, bool reverse) {
         h.setDialogHandler([&](QWidget* widget) {
             auto* dialog = qobject_cast<QDialog*>(widget);
@@ -1739,7 +1740,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         h.pump(50);
     }
 
-    // Speed curve: double-click adds a point; dragging it up speeds the clip up.
+    // speed curve: double-click adds a point; dragging it up speeds the clip up
     {
         tl->setSpeedCurveVisible("v", true);
         CHECK(tl->trackHeight(0) >= 96, "showing a speed curve gives a short track room for it");
@@ -1766,8 +1767,8 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         tl->setSpeedCurveVisible("v", false);
     }
 
-    // What playback hears: the fade in and the clip keyframe level, through
-    // the device path (capture tap), against the envelope.
+    // what playback hears: the fade in and the clip keyframe level, through
+    // the device path (capture tap), against the envelope
     const auto status = AudioEngine::instance().status();
     if (status.streamOpen) {
         ProjectClip* c = find("va");
@@ -1807,7 +1808,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         std::printf("[SKIP] audio timeline playback check (no output device)\n");
     }
 
-    // Save and reopen keeps fades, keyframes, heights and the pitch mode.
+    // save and reopen keeps fades, keyframes, heights and the pitch mode
     {
         ProjectClip* c = find("va");
         c->fadeIn = 0.4;
@@ -1839,8 +1840,8 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         h.pump(100);
     }
 
-    // Paint cost on a busier timeline: 6 audio tracks x 10 clips with
-    // waveforms, keyframes and fades, plus the video track (info only).
+    // paint cost on a busier timeline: 6 audio tracks x 10 clips with
+    // waveforms, keyframes and fades, plus the video track (info only)
     {
         auto tracksBackup = Project::instance().getTracks();
         auto& tracks = Project::instance().getTracks();
@@ -1863,13 +1864,13 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         std::printf("timeline paint, 7 tracks / 61 clips with waveforms and automation (%d x %d px view): %.2f ms per frame\n",
                     tl->visibleRegion().boundingRect().width(), tl->visibleRegion().boundingRect().height(),
                     paintTimer.nsecsElapsed() / 1.0e6 / 20.0);
-        // Whole widget (every track drawn, as when the timeline panel is tall).
+        // whole widget (every track drawn, as when the timeline panel is tall)
         paintTimer.restart();
         QSize full;
         for (int i = 0; i < 5; ++i) full = tl->grab().size();
         std::printf("timeline full render, 7 tracks / 61 clips (%d x %d px): %.2f ms per frame\n", full.width(), full.height(),
                     paintTimer.nsecsElapsed() / 1.0e6 / 5.0);
-        // What playback repaints per frame: the strips under the old and new playhead.
+        // what playback repaints per frame: the strips under the old and new playhead
         paintTimer.restart();
         for (int i = 0; i < 40; ++i) {
             const int x = h.timeX(2.0 + i * 0.033);
@@ -1881,7 +1882,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         h.pump(100);
     }
 
-    // Opt-in screenshots of the timeline (Z_EDITOR_SCREENSHOTS=<folder>).
+    // opt-in screenshots of the timeline (Z_EDITOR_SCREENSHOTS=<folder>)
     const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
     if (!shots.isEmpty()) {
         QDir().mkpath(shots);
@@ -1899,7 +1900,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         h.scrub(2.0);
         h.pump(400);
         tl->grab().save(shots + "/timeline_audio.png");
-        // A speed ramp on the linked pair (slow into 0.4x, then 2x).
+        // a speed ramp on the linked pair (slow into 0.4x, then 2x)
         ClipSpeed ramp;
         ramp.points = {{0.8, 1.0}, {1.6, 0.4}, {2.6, 2.0}};
         for (const char* id : {"v", "va"}) {
@@ -1913,7 +1914,7 @@ void testAudioTimelineEditing(EditorHarness& h, const QString& dir, const Media&
         h.pump(400);
         tl->grab().save(shots + "/timeline_speed.png");
         std::printf("screenshots saved to %s\n", qPrintable(shots));
-        // Paint cost of the visible timeline with waveforms, keys and a speed curve.
+        // paint cost of the visible timeline with waveforms, keys and a speed curve
         QElapsedTimer paintTimer;
         paintTimer.start();
         for (int i = 0; i < 20; ++i) tl->repaint();
@@ -1975,7 +1976,7 @@ void testAudioPlaybackInEditor(EditorHarness& h, const QString& dir, const Media
     pass("Audio plays inside the editor (mixed timeline clips)");
 }
 
-// Z_EDITOR_TESTS=audiodiag; adjust Z_AUDIO_TRIALS and Z_AUDIO_SETTLE_MS to reproduce underruns.
+// Z_EDITOR_TESTS=audiodiag; adjust Z_AUDIO_TRIALS and Z_AUDIO_SETTLE_MS to reproduce underruns
 static void diagnoseAudioUnderruns(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v = track(1);
     TimelineTrack a = track(2, TimelineTrackType::Audio);
@@ -2290,8 +2291,8 @@ static void testClipScan(EditorHarness& h, const QString& dir) {
     if (!start || !cancel || !bar || !objects || !rename) return;
     const auto reference = qEnvironmentVariable("Z_SCAN_REFERENCE");
     const QString testVideo = dir + "/scan.mp4";
-    // Known high-contrast target on the first frame for the region detector;
-    // real named-image fixtures are also supported with Z_TEST_YOLO_MODELS.
+    // known high-contrast target on the first frame for the region detector;
+    // real named-image fixtures are also supported with Z_TEST_YOLO_MODELS
     const auto input = reference.isEmpty()
         ? QStringList{"-f", "lavfi", "-i", "nullsrc=s=640x360:r=30,geq=lum='if(between(X,100,280)*between(Y,80,260),255*mod(floor(X/3)+floor(Y/3),2),0)':cb=128:cr=128"}
         : QStringList{"-loop", "1", "-i", reference};
@@ -2409,7 +2410,7 @@ static void testClipScan(EditorHarness& h, const QString& dir) {
     pass("testClipScan");
 }
 
-// Z_EDITOR_TESTS=maskmodes requires Z_MASK_FOOTAGE and Z_TEST_YOLO_MODELS.
+// Z_EDITOR_TESTS=maskmodes requires Z_MASK_FOOTAGE and Z_TEST_YOLO_MODELS
 
 namespace maskmodes {
 
@@ -2442,7 +2443,7 @@ Frame fromImage(const QImage& source) {
     return frame;
 }
 
-// The export render path (same pipeline as preview) at an exact size.
+// the export render path (same pipeline as preview) at an exact size
 Frame render(EditorHarness& h, QSize size) {
     Frame frame;
     frame.width = size.width();
@@ -2451,8 +2452,8 @@ Frame render(EditorHarness& h, QSize size) {
     return frame;
 }
 
-// Share of the effect in each pixel of `out`: 0 = untouched source, 1 = the
-// full-frame effect. NaN where the effect hardly changes the pixel.
+// share of the effect in each pixel of `out`: 0 = untouched source, 1 = the
+// full-frame effect. NaN where the effect hardly changes the pixel
 std::vector<float> effectShare(const Frame& source, const Frame& effected, const Frame& out) {
     std::vector<float> share(size_t(source.width) * size_t(source.height), std::numeric_limits<float>::quiet_NaN());
     if (!source.valid() || !effected.valid() || !out.valid()) return share;
@@ -2474,7 +2475,7 @@ std::vector<float> effectShare(const Frame& source, const Frame& effected, const
     return share;
 }
 
-// Detector boxes are normalized with y=0 at the bottom; frames are top-down.
+// detector boxes are normalized with y=0 at the bottom; frames are top-down
 struct PixelBox {
     double left = 0.0;
     double top = 0.0;
@@ -2487,8 +2488,8 @@ PixelBox pixelBox(const DetectionBox& box, int width, int height, double padding
             (box.x + box.w) * width + padding, (1.0 - box.y) * height + padding};
 }
 
-// Positive: distance from the pixel centre to the nearest edge, inside the
-// box. Negative: distance to the box, outside it.
+// positive: distance from the pixel centre to the nearest edge, inside the
+// box. negative: distance to the box, outside it
 double depth(const PixelBox& b, int x, int y) {
     const double px = x + 0.5;
     const double py = y + 0.5;
@@ -2515,7 +2516,7 @@ struct Region {
     double mean() const { return measured ? shareSum / double(measured) : 0.0; }
 };
 
-// Pixels whose depth relative to `box` lies in [lo, hi).
+// pixels whose depth relative to `box` lies in [lo, hi)
 Region band(const std::vector<float>& share, int width, int height, const PixelBox& box, double lo, double hi) {
     Region region;
     for (int y = 0; y < height; ++y) {
@@ -2533,7 +2534,7 @@ Region whole(const std::vector<float>& share) {
     return region;
 }
 
-// Mean |inverted - (1 - normal)| and the fraction of pixels within 0.1.
+// mean |inverted - (1 - normal)| and the fraction of pixels within 0.1
 std::pair<double, double> complementError(const std::vector<float>& inverted, const std::vector<float>& normal) {
     double sum = 0.0;
     long count = 0;
@@ -2548,7 +2549,7 @@ std::pair<double, double> complementError(const std::vector<float>& inverted, co
     return {count ? sum / double(count) : 1.0, count ? double(close) / double(count) : 0.0};
 }
 
-// Estimate border thickness from the median run on the middle half of both sides.
+// estimate border thickness from the median run on the middle half of both sides
 double borderThickness(const std::vector<float>& share, int width, int height, const PixelBox& box) {
     std::vector<int> runs;
     const int top = std::max(0, int(std::floor(box.top + (box.bottom - box.top) * 0.25)));
@@ -2579,7 +2580,7 @@ double borderThickness(const std::vector<float>& share, int width, int height, c
     return runs[runs.size() / 2];
 }
 
-// Area-averages a full-size share map to another size (NaNs skipped).
+// area-averages a full-size share map to another size (NaNs skipped)
 std::vector<float> resample(const std::vector<float>& share, QSize from, QSize to) {
     std::vector<float> out(size_t(to.width()) * size_t(to.height()), std::numeric_limits<float>::quiet_NaN());
     for (int y = 0; y < to.height(); ++y) {
@@ -2632,7 +2633,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         if (!outDir.isEmpty() && !image.isNull()) image.save(outDir + "/" + name + ".png");
     };
 
-    // Choose the model in the Detect panel, as a user would.
+    // choose the model in the detect panel, as a user would
     auto* dock = h.window().findChild<QDockWidget*>("panelDetect");
     auto* combo = h.window().findChild<QComboBox*>("yoloModelCombo");
     CHECK(dock && combo, "Detect panel exists");
@@ -2659,7 +2660,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
     CHECK(!footageClip().effects.empty() && footageClip().effects.front().pluginId == "thermal_vision",
         "Thermal Vision applied to the clip");
 
-    // Every source frame, so the mask is frame-accurate.
+    // every source frame, so the mask is frame-accurate
     auto* everyFrame = h.window().findChild<QComboBox*>("scanSampling");
     auto* scanButton = h.window().findChild<QPushButton*>("scanEntireClip");
     auto* objects = h.window().findChild<QListWidget*>("scanObjects");
@@ -2681,7 +2682,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
     CHECK(scan.size() >= qsizetype(length * fps) - 1, "every source frame scanned");
     if (scan.isEmpty()) return;
 
-    // The person present in most frames is the subject.
+    // the person present in most frames is the subject
     std::map<int, int> personFrames;
     for (qsizetype i = 0; i < scan.size(); ++i) {
         for (const auto& value : ScanPages::boxes(scan.at(i))) {
@@ -2697,8 +2698,8 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
     if (subject <= 0) return;
     std::printf("[MASK] subject #%d in %d of %d frames\n", subject, personFrames[subject], int(scan.size()));
 
-    // Test frames: the largest fully visible subject box, a frame without the
-    // subject, and a frame where its box meets the frame edge.
+    // test frames: the largest fully visible subject box, a frame without the
+    // subject, and a frame where its box meets the frame edge
     double mainTime = -1.0;
     double absentTime = -1.0;
     double edgeTime = -1.0;
@@ -2742,7 +2743,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
     guides->setChecked(false); // guides are drawn lines, not the mask under test
 
     const auto maskCurrent = [&] { return h.waitUntil([&] { return h.trackedMaskCurrent(); }, 30000); };
-    // Hide every other subject visible at the playhead, as in Subjects.
+    // hide every other subject visible at the playhead, as in subjects
     const auto solo = [&] {
         for (int guard = 0; guard < 64; ++guard) {
             QListWidgetItem* other = nullptr;
@@ -2761,8 +2762,8 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         const qint64 painted = h.waitForPaint(since, [&](const EditorHarness::Paint& paint) {
             return EditorHarness::covers(paint.pts, sourceStart + time, fps);
         }, 30000);
-        // The frame on screen can predate a reopen (same timestamp), so also
-        // wait for the scan sample of exactly this source time.
+        // the frame on screen can predate a reopen (same timestamp), so also
+        // wait for the scan sample of exactly this source time
         const bool applied = h.waitUntil([&] {
             return h.showingScan() && std::abs(h.detectionSourceTime() - (sourceStart + time)) < 1e-6;
         }, 30000);
@@ -2798,7 +2799,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         DetectionBox box;
         bool present = false;
     };
-    // Untouched source and full-frame effect for the frame at `time`.
+    // untouched source and full-frame effect for the frame at `time`
     const auto capture = [&](double time, Shot& shot) {
         shot.time = time;
         if (!settle(time)) return false;
@@ -2836,7 +2837,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         {"subject", subject}};
     std::printf("[MASK] main box %.1f,%.1f - %.1f,%.1f px\n", box.left, box.top, box.right, box.bottom);
 
-    // Box border
+    // box border
     {
         const auto share = measure(main, {DetectionShape::Outline, false, 6, 0, 0}, "border_w6");
         const Region core = band(share, W, H, box, 1.0, 5.0);
@@ -2852,7 +2853,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["border_w6"] = QJsonObject{{"core", regionJson(core)}, {"interior", regionJson(interior)},
             {"exterior", regionJson(exterior)}, {"thickness", thickness}};
     }
-    // Border padding
+    // border padding
     {
         const auto share = measure(main, {DetectionShape::Outline, false, 8, 0, 10}, "border_w8_pad10");
         const PixelBox padded = pixelBox(main.box, W, H, 10.0);
@@ -2869,7 +2870,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["border_w8_pad10"] = QJsonObject{{"core", regionJson(core)}, {"interior", regionJson(interior)},
             {"exterior", regionJson(exterior)}, {"thickness", thickness}};
     }
-    // Feathering should preserve the centre of the band.
+    // feathering should preserve the centre of the band
     {
         const auto share = measure(main, {DetectionShape::Outline, false, 4, 16, 0}, "border_w4_feather16");
         const Region core = band(share, W, H, box, 1.0, 3.0);
@@ -2886,7 +2887,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["border_w4_feather16"] = QJsonObject{{"core", regionJson(core)}, {"innerHalf", regionJson(innerHalf)},
             {"outerHalf", regionJson(outerHalf)}, {"interior", regionJson(interior)}, {"exterior", regionJson(exterior)}};
     }
-    // Invert must complement each mode.
+    // invert must complement each mode
     {
         QJsonObject inverted;
         struct Case { const char* name; Mode mode; };
@@ -2920,10 +2921,10 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         }
         metrics["invert"] = inverted;
     }
-    // Tracer
+    // tracer
     {
-        // Mask build cost for this subject (the worker builds one per frame;
-        // export builds it synchronously).
+        // mask build cost for this subject (the worker builds one per frame;
+        // export builds it synchronously)
         std::vector<DetectionBox> subjects;
         DetectionBox one;
         if (subjectBox(one)) subjects.push_back(one);
@@ -2954,7 +2955,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         std::printf("[MASK] tracer midpoint mean %.3f (%ld px)\n", line.mean(), line.measured);
         CHECK(line.measured == 0 || line.mean() > 0.5, "tracer reaches from the frame to the subject");
     }
-    // Preview parity
+    // preview parity
     {
         const Mode mode{DetectionShape::Outline, true, 8, 0, 10};
         const auto full = measure(main, mode, "preview_reference");
@@ -2996,7 +2997,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["preview"] = QJsonObject{{"width", previewSize.width()}, {"height", previewSize.height()},
             {"meanError", meanError}, {"agreement", agreement}};
     }
-    // Guides must follow the padded mask.
+    // guides must follow the padded mask
     {
         CHECK(apply({DetectionShape::Outline, false, 8, 0, 10}), "padded border for the guide check");
         const Frame clean = render(h, main.size);
@@ -3027,7 +3028,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         CHECK(guideLeft >= 0 && std::abs(guideLeft - padded.left) <= 3.0, "Match mask guide follows the mask padding");
         metrics["guide"] = QJsonObject{{"left", guideLeft}, {"paddedLeft", padded.left}, {"boxLeft", box.left}};
     }
-    // An absent subject leaves only the background.
+    // an absent subject leaves only the background
     if (absentTime >= 0.0) {
         Shot absent;
         CHECK(capture(absentTime, absent), "rendered the frame without the subject");
@@ -3046,7 +3047,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
     } else {
         std::printf("[MASK] subject never leaves this clip; absent-frame case not measured\n");
     }
-    // Clip at the frame edge without adding a border.
+    // clip at the frame edge without adding a border
     if (edgeTime >= 0.0) {
         Shot edge;
         CHECK(capture(edgeTime, edge), "rendered the frame-edge subject");
@@ -3061,15 +3062,15 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
                 exterior.untouchedFraction());
             CHECK(interior.untouchedFraction() >= 0.99, "frame edge: no border drawn along the frame");
             CHECK(exterior.untouchedFraction() >= 0.999, "frame edge: nothing outside the box");
-            // Padding pushes the box past the frame: the off-frame part of the
-            // border is simply not visible, and a box keeps full strength there.
+            // padding pushes the box past the frame: the off-frame part of the
+            // border is simply not visible, and a box keeps full strength there
             const PixelBox paddedEdge = pixelBox(edge.box, W, H, 10.0);
             const auto paddedShare = measure(edge, {DetectionShape::Outline, false, 6, 0, 10}, "edge_border_pad10");
             const Region paddedInterior = band(paddedShare, W, H, paddedEdge, 7.0, 1e9);
             const auto boxShare = measure(edge, {DetectionShape::Rectangle, false, 6, 6, 10}, "edge_box_feather6_pad10");
             const Region boxCore = band(boxShare, W, H, paddedEdge, 7.0, 1e9);
-            // The strip along the frame edge is 8+ px inside the padded box,
-            // deeper than the 6 px feather: it must not fade at the frame.
+            // the strip along the frame edge is 8+ px inside the padded box,
+            // deeper than the 6 px feather: it must not fade at the frame
             Region frameStrip;
             const bool leftEdge = paddedEdge.left < 0.0;
             const int stripTop = std::max(0, int(paddedEdge.top + (paddedEdge.bottom - paddedEdge.top) * 0.25));
@@ -3081,8 +3082,8 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
                 }
             }
             const auto ellipseShare = measure(edge, {DetectionShape::Ellipse, false, 6, 0, 10}, "edge_ellipse_pad10");
-            // Ellipse inscribed in the padded box: its centre and its full
-            // height at the centre column must be covered.
+            // ellipse inscribed in the padded box: its centre and its full
+            // height at the centre column must be covered
             Region ellipseCentre;
             const int centreX = std::clamp(int((paddedEdge.left + paddedEdge.right) * 0.5), 0, W - 1);
             const int centreY = std::clamp(int((paddedEdge.top + paddedEdge.bottom) * 0.5), 0, H - 1);
@@ -3108,7 +3109,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         }
     }
 
-    // Export an inverted padded border.
+    // export an inverted padded border
     const Mode exportMode{DetectionShape::Outline, true, 8, 0, 10};
     {
         const int mainFrame = int(std::floor(mainTime * fps));
@@ -3131,7 +3132,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
             qPrintable(dialogs.join(" | ").left(160)));
         CHECK(exportFrame.valid(), "export frame readable");
         if (exportFrame.valid()) {
-            // Reference renders at the export size, for the same frame.
+            // reference renders at the export size, for the same frame
             const QSize exportSize(exportFrame.width, exportFrame.height);
             CHECK(settle(mainTime), "main frame after export");
             h.parameterChanged("thermal_vision", "active", 0.0);
@@ -3202,7 +3203,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
         metrics["reopen"] = QJsonObject{{"maxDifference", maxDifference}};
     }
 
-    // Object Mask must apply the tracked mask exactly once.
+    // object mask must apply the tracked mask exactly once
     {
         CHECK(settle(mainTime), "main frame for Object Mask");
         h.parameterChanged("thermal_vision", "active", 0.0);
@@ -3221,7 +3222,7 @@ static void testTrackedMaskModes(EditorHarness& h, const QString& dir, const QSt
             [](const AppliedEffect& effect) { return effect.pluginId == "object_mask"; });
         CHECK(added, "Object Mask applied");
         const auto luminance = [](const uint8_t* p) { return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]; };
-        // Mean output/source luminance inside the subject box and outside it.
+        // mean output/source luminance inside the subject box and outside it
         const auto keptRatio = [&](const Frame& out, bool insideBox) {
             double outSum = 0.0;
             double sourceSum = 0.0;
@@ -4092,7 +4093,7 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     CHECK(source.valid() && full.valid(), "frames render");
     if (!source.valid() || !full.valid()) return;
 
-    // Mean share of the effect in the left and right thirds of a frame.
+    // mean share of the effect in the left and right thirds of a frame
     const auto sides = [&](const Frame& out) {
         const auto share = effectShare(source, full, out);
         double sums[2] = {0, 0};
@@ -4111,7 +4112,7 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     const auto [fullLeft, fullRight] = sides(full);
     CHECK(fullLeft > 0.95 && fullRight > 0.95, "whole clip: the effect covers the frame");
 
-    // A new mask on the left half limits the existing effect (as "All effects" did).
+    // a new mask on the left half limits the existing effect (as "All effects" did)
     h.addMask(MaskShapeType::Rectangle, 0.25, 0.5, 1.0, 2.0);
     h.pump(200);
     const std::string maskId = clipA().masks.empty() ? std::string() : clipA().masks.front().id;
@@ -4127,7 +4128,7 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     std::printf("[REGION] inside mask: left %.3f right %.3f\n", insideLeft, insideRight);
     CHECK(insideLeft > 0.95 && insideRight < 0.05, "inside the mask: the effect is on the left only");
 
-    // Outside the same mask, from the dropdown.
+    // outside the same mask, from the dropdown
     CHECK(h.chooseEffectRegion(0, QString::fromStdString("out:" + maskId)), "choose outside the mask");
     CHECK(effectRefs("thermal_vision") == (std::vector<EffectMaskRef>{{maskId, true}}), "outside reference stored");
     const auto [outsideLeft, outsideRight] = sides(frameAt());
@@ -4142,8 +4143,8 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     h.pump(150);
     CHECK(effectRefs("thermal_vision") == (std::vector<EffectMaskRef>{{maskId, true}}), "redo restores outside");
 
-    // A new effect starts with the masks every effect uses; then it is set
-    // independently: one mask, two effects on opposite sides.
+    // a new effect starts with the masks every effect uses; then it is set
+    // independently: one mask, two effects on opposite sides
     h.applyEffect("solarize");
     h.pump(150);
     CHECK(effectRefs("solarize") == (std::vector<EffectMaskRef>{{maskId, true}}), "a new effect inherits the shared mask");
@@ -4156,8 +4157,8 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     CHECK(h.maskList() && h.maskList()->count() == 1 && h.maskList()->item(0)->text().contains("fx in/out"),
         "mask list shows mixed use");
 
-    // Opt-in screenshots (Z_EDITOR_SCREENSHOTS=<folder>): the rows, an open
-    // dropdown and the Masks panel showing the same mask's use.
+    // opt-in screenshots (Z_EDITOR_SCREENSHOTS=<folder>): the rows, an open
+    // dropdown and the masks panel showing the same mask's use
     const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
     if (!shots.isEmpty()) {
         QDir().mkpath(shots);
@@ -4183,7 +4184,7 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
         std::printf("screenshots saved to %s\n", qPrintable(shots));
     }
 
-    // Everything on the layer, and back to the clip.
+    // everything on the layer, and back to the clip
     CHECK(h.chooseEffectRegion(1, "layer"), "move the second effect to the layer");
     const auto& layerEffects = Project::instance().getTracks()[0].layerEffects;
     CHECK(layerEffects.size() == 1 && layerEffects[0].pluginId == "solarize" && layerEffects[0].maskRefs.empty(),
@@ -4197,7 +4198,7 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
         "back on the clip, whole clip");
     CHECK(h.effectScopeCombo() && h.effectScopeCombo()->currentIndex() == 0, "Active Effects back on the clip");
 
-    // References survive save and reopen.
+    // references survive save and reopen
     const QString path = dir + "/regions.json";
     CHECK(Project::instance().save(path.toStdString()), "save");
     CHECK(h.openProject(path), "reopen");
@@ -4207,7 +4208,7 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     CHECK(h.activeEffectsText().contains("Thermal Vision → Outside “Rectangle 1”"),
         qPrintable("reopened row shows outside: " + h.activeEffectsText()));
 
-    // Duplicating a mask duplicates its use; deleting removes it.
+    // duplicating a mask duplicates its use; deleting removes it
     if (h.maskList() && h.maskList()->count() > 0) h.maskList()->setCurrentRow(0);
     h.duplicateSelectedMask();
     h.pump(100);
@@ -4219,8 +4220,8 @@ static void testActiveEffectRegions(EditorHarness& h, const QString& dir, const 
     CHECK(clipA().masks.empty() && effectRefs("thermal_vision").empty(), "deleting masks frees the effect");
     CHECK(h.activeEffectsText().contains("Thermal Vision → Whole clip"), "row back to whole clip");
 
-    // The tracked-subject mask: turning it on limits the clip's effects;
-    // each can be set inside/outside the subjects or freed.
+    // the tracked-subject mask: turning it on limits the clip's effects;
+    // each can be set inside/outside the subjects or freed
     auto* subjects = h.window().findChild<QCheckBox*>("maskTrackedSubjects");
     CHECK(subjects != nullptr, "tracked-subject mask control exists");
     if (subjects) {
@@ -4282,8 +4283,8 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
         return nullptr;
     };
 
-    // Ripple Delete: blocked while the sync-locked V2 has a clip in that time,
-    // done once V2's Sync Lock is off (V2 then stays put).
+    // ripple delete: blocked while the sync-locked v2 has a clip in that time,
+    // done once v2's sync lock is off (v2 then stays put)
     h.click(tl, h.clipPoint(0, 0));
     h.pump(50);
     CHECK(tl->selectedClips() == std::set<std::string>({"v", "va"}), "clicking a linked clip selects both");
@@ -4300,7 +4301,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     h.pump(50);
     CHECK(find("v") && find("va") && approx(find("w")->timelineStart, 4.0), "undo restores the clips and the gap");
 
-    // Gap ripple delete.
+    // gap ripple delete
     double g0 = 0.0;
     double g1 = 0.0;
     CHECK(TimelineEdit::gapAt(Project::instance().getTracks(), 0, 3.5, g0, g1) && approx(g0, 3.0) && approx(g1, 4.0), "gap found");
@@ -4310,7 +4311,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     h.undo()->trigger();
     h.pump(50);
 
-    // Enable / Disable: a disabled clip is neither shown nor heard.
+    // enable / disable: a disabled clip is neither shown nor heard
     h.scrub(1.0);
     h.pump(100);
     CHECK(h.activeClipId() == "top", "the front clip is shown");
@@ -4332,7 +4333,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     h.pump(50);
     CHECK(find("va")->enabled && find("v")->enabled, "undo re-enables");
 
-    // Q / W at the playhead (selected v + va).
+    // Q / W at the playhead (selected v + va)
     h.scrub(1.0);
     h.click(tl, h.clipPoint(0, 0));
     trigger("Ripple Trim Next Edit to Playhead");
@@ -4349,7 +4350,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     h.undo()->trigger();
     h.pump(50);
 
-    // Lift / Extract with In and Out.
+    // lift / extract with in and out
     h.setMarks(1.0, 2.0);
     trigger("Extract");
     const ProjectClip* extracted = clipStartingAt(0, 1.0);
@@ -4364,7 +4365,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     h.undo()->trigger();
     h.pump(50);
 
-    // Add Edit to All Tracks.
+    // add edit to all tracks
     h.scrub(1.0);
     trigger("Add Edit to All Tracks");
     const auto& cutTracks = Project::instance().getTracks();
@@ -4373,19 +4374,19 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     h.undo()->trigger();
     h.pump(50);
 
-    // Razor tool: click cuts the clip there; Shift-click cuts every track.
+    // razor tool: click cuts the clip there; shift-click cuts every track
     trigger("Razor Tool");
     CHECK(tl->tool() == Timeline::Tool::Razor, "Tools > Razor Tool selects the razor");
     h.click(tl, h.clipPoint(0, 1, 1.0));
     h.pump(50);
-    // The click lands within a pixel of 5.0 s; the cut is on a frame boundary.
+    // the click lands within a pixel of 5.0 s; the cut is on a frame boundary
     const ProjectClip* razored = clipStartingAt(0, 5.0, 0.06);
     CHECK(Project::instance().getTracks()[0].clips.size() == 3 && razored &&
           std::abs(razored->timelineStart * 30.0 - std::round(razored->timelineStart * 30.0)) < 1e-6,
           "a razor click cuts the clip there, on a frame boundary");
     h.undo()->trigger();
     h.pump(50);
-    // Shift: every track. Near the playhead the razor snaps to it.
+    // shift: every track. near the playhead the razor snaps to it
     h.scrub(1.4);
     h.clickWith(tl, h.clipPoint(0, 0, 1.5), Qt::ShiftModifier);
     h.pump(50);
@@ -4396,7 +4397,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     trigger("Selection Tool");
     CHECK(tl->tool() == Timeline::Tool::Selection, "V returns to the Selection tool");
 
-    // Snap and Linked Selection toggles.
+    // snap and linked selection toggles
     trigger("Snap in Timeline");
     CHECK(!tl->snappingEnabled(), "S turns snapping off");
     trigger("Snap in Timeline");
@@ -4410,7 +4411,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     h.pump(50);
     CHECK(tl->selectedClips() == std::set<std::string>({"v", "va"}), "Linked Selection on again");
 
-    // Edit points, Mark Clip, Go to In / Out.
+    // edit points, mark clip, go to in / out
     h.scrub(0.2);
     trigger("Go to Next Edit Point");
     CHECK(approx(h.playhead(), 0.5), "next edit point");
@@ -4429,7 +4430,7 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
     CHECK(approx(h.playhead(), 6.0), "Go to Out");
     h.setMarks(-1.0, -1.0);
 
-    // Paste Attributes: copy v's effect to w.
+    // paste attributes: copy v's effect to w
     h.selectClip(0, 0);
     h.scrub(2.5); // only v is under the playhead there
     h.applyEffect("thermal_vision");
@@ -4448,12 +4449,12 @@ static void testPremiereEditing(EditorHarness& h, const QString& dir, const Medi
         static_cast<QDialog*>(modal)->accept();
         return true;
     });
-    trigger("Paste Attributes...");
+    trigger("Paste Attributes…");
     h.setDialogHandler({});
     CHECK(sawDialog && !find("w")->effects.empty() && find("w")->effects.back().pluginId == "thermal_vision" &&
           find("w")->effects.back().instanceId != find("v")->effects.back().instanceId, "Paste Attributes copies the effect");
 
-    // Export Frame: the full-size frame at the playhead.
+    // export frame: the full-size frame at the playhead
     h.scrub(2.5);
     h.pump(200);
     QString error;
@@ -4528,7 +4529,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     Timeline* tl = h.timeline();
     const int oneSecond = h.timeX(1.0) - h.timeX(0.0);
 
-    // Ripple Edit: drag v's right edge 1 s left; w and x follow, va too.
+    // ripple edit: drag v's right edge 1 s left; w and x follow, va too
     CHECK(open("trimtools.json"), "open");
     trigger("Snap in Timeline"); // exact mouse positions for the checks below
     CHECK(!tl->snappingEnabled(), "snapping off for the drags");
@@ -4543,7 +4544,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     h.pump(50);
     CHECK(approx(find("w")->timelineStart, 3.0, 1e-6), "undo the ripple edit");
 
-    // Rolling Edit: drag the cut between v and w half a second right.
+    // rolling edit: drag the cut between v and w half a second right
     trigger("Rolling Edit Tool");
     edge = h.clipEdgePoint(0, 0, true);
     h.drag(tl, edge, edge + QPoint(oneSecond / 2, 0));
@@ -4554,7 +4555,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     h.undo()->trigger();
     h.pump(50);
 
-    // Slip: drag w half a second right: earlier footage, same place.
+    // slip: drag w half a second right: earlier footage, same place
     trigger("Slip Tool");
     QPoint body = h.clipPoint(0, 1);
     h.drag(tl, body, body + QPoint(oneSecond / 2, 0));
@@ -4564,7 +4565,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     h.undo()->trigger();
     h.pump(50);
 
-    // Slide: drag w half a second right: v longer, x shorter, x's end fixed.
+    // slide: drag w half a second right: v longer, x shorter, x's end fixed
     trigger("Slide Tool");
     body = h.clipPoint(0, 1);
     h.drag(tl, body, body + QPoint(oneSecond / 2, 0));
@@ -4578,7 +4579,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     trigger("Selection Tool");
     trigger("Snap in Timeline");
 
-    // Frame holds at the playhead.
+    // frame holds at the playhead
     h.scrub(1.0);
     h.click(tl, h.clipPoint(0, 0));
     trigger("Add Frame Hold");
@@ -4603,7 +4604,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     h.undo()->trigger();
     h.pump(50);
 
-    // Group: select w and x, group them; clicking x selects both.
+    // group: select w and x, group them; clicking x selects both
     h.click(tl, h.clipPoint(0, 1));
     h.clickWith(tl, h.clipPoint(0, 2), Qt::ControlModifier);
     trigger("Group");
@@ -4620,7 +4621,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     h.pump(50);
     CHECK(tl->selectedClips() == std::set<std::string>({"x"}), "ungrouped");
 
-    // Typing a time into the timecode field.
+    // typing a time into the timecode field
     auto* field = h.window().findChild<QLineEdit*>("timecodeField");
     CHECK(field != nullptr, "timecode field");
     if (field) {
@@ -4642,7 +4643,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
         CHECK(approx(h.playhead(), 5.0, 1e-3) && !field->hasFocus(), "an unreadable time leaves the playhead");
     }
 
-    // Audio Gain: adjust by -6 dB, then normalize the peak.
+    // audio gain: adjust by -6 dB, then normalize the peak
     WaveformCache::instance().peaks(find("va")->filePath);
     WaveformCache::instance().waitIdle(10000);
     h.click(tl, h.clipPoint(1, 0));
@@ -4658,7 +4659,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
             static_cast<QDialog*>(modal)->accept();
             return true;
         });
-        trigger("Audio Gain...");
+        trigger("Audio Gain…");
         h.setDialogHandler({});
         return seen;
     };
@@ -4670,7 +4671,7 @@ static void testPremiereTrimTools(EditorHarness& h, const QString& dir, const Me
     const bool havePeaks = peaks && peaks->range(0.0, 3.0, -1, low, high);
     const double footageDb = ClipGain::linearToDb(std::max(std::abs(low), std::abs(high)));
     std::printf("[TRIMTOOLS] tone peak %.2f dBFS\n", footageDb);
-    // The tone peaks at about -16 dBFS: -8 dBFS is within the +12 dB limit.
+    // the tone peaks at about -16 dBFS: -8 dBFS is within the +12 dB limit
     CHECK(havePeaks && gainDialog("gainNormalizeMax", -8.0) &&
           approx(footageDb + TimelineEdit::clipLevelDb(*find("va")), -8.0, 0.05),
           "Audio Gain: Normalize Max Peak brings the peak to -8 dBFS");
@@ -4725,7 +4726,7 @@ static void testHistoryShuttleThumbnails(EditorHarness& h, const QString& dir, c
     auto* history = h.window().findChild<QListWidget*>("historyList");
     CHECK(history && history->count() == 1 && history->item(0)->text() == "Open", "a freshly opened project has no steps");
 
-    // Three edits: their names come from what they did.
+    // three edits: their names come from what they did
     h.click(tl, h.clipPoint(0, 1));
     trigger("Enable / Disable Clip");
     h.click(tl, h.clipPoint(0, 0));
@@ -4739,7 +4740,7 @@ static void testHistoryShuttleThumbnails(EditorHarness& h, const QString& dir, c
           steps[2] == "Move clip", "each step is named after its edit");
     CHECK(history && history->count() == 4 && history->currentRow() == 3, "the History panel lists them; the last is current");
 
-    // Click "Open": back to the start; click the second step: forward again.
+    // click "Open": back to the start; click the second step: forward again
     if (history) {
         const QRect first = history->visualItemRect(history->item(0));
         h.click(history->viewport(), first.center());
@@ -4790,8 +4791,8 @@ static void testHistoryShuttleThumbnails(EditorHarness& h, const QString& dir, c
     trigger("Shuttle Stop");
     CHECK(!h.isPlaying(), "K stops again");
 
-    // Thumbnails: the painted clip requests its frames; they decode in the
-    // background and show the picture (colour bars), not the plain tint.
+    // thumbnails: the painted clip requests its frames; they decode in the
+    // background and show the picture (colour bars), not the plain tint
     CHECK(h.openProject(writeProjectFile(dir + "/history_thumbs.json", {v1, a1})), "reopen for thumbnails");
     h.pump(150);
     tl->setThumbnailMode(Timeline::Thumbnails::Continuous);
@@ -4835,7 +4836,7 @@ static void testHistoryShuttleThumbnails(EditorHarness& h, const QString& dir, c
 }
 
 static void testProgramMonitor(EditorHarness& h, const QString& dir, const Media& media) {
-    // A 4:3 clip after the 16:9 one.
+    // a 4:3 clip after the 16:9 one
     const QString narrowFile = dir + "/four_three.mp4";
     CHECK(ffmpeg({"-y", "-f", "lavfi", "-i", "testsrc2=s=480x360:r=30:d=2", "-c:v", "libx264", "-preset", "veryfast",
                   "-pix_fmt", "yuv420p", narrowFile}), "make a 4:3 clip");
@@ -4873,14 +4874,14 @@ static void testProgramMonitor(EditorHarness& h, const QString& dir, const Media
     h.scrub(0.5);
     h.pump(100);
 
-    // Fit: the picture keeps its own shape, centred, touching two edges.
+    // fit: the picture keeps its own shape, centred, touching two edges
     const QRect area = monitor->viewport()->rect();
     std::printf("[MONITOR] panel %dx%d, 16:9 picture %dx%d\n", area.width(), area.height(), view->width(), view->height());
     CHECK(monitor->sourceSize() == QSize(640, 360), "the monitor knows the footage's size");
     CHECK(aspectIs(16.0 / 9.0) && centred() &&
           (std::abs(view->width() - area.width()) <= 1 || std::abs(view->height() - area.height()) <= 1),
           "Fit letterboxes the 16:9 picture instead of stretching it");
-    // A wide and a tall panel (the layout puts it back afterwards).
+    // a wide and a tall panel (the layout puts it back afterwards)
     monitor->resize(1000, 300);
     h.pump(30);
     CHECK(view->size() == QSize(533, 300) && centred(), "a wide panel: pillarboxed");
@@ -4892,8 +4893,8 @@ static void testProgramMonitor(EditorHarness& h, const QString& dir, const Media
     h.pump(60);
     const QImage fitFrame = grabPreview();
 
-    // The 4:3 clip: the monitor keeps the sequence frame (set by the first
-    // clip) and the clip is fitted inside it.
+    // the 4:3 clip: the monitor keeps the sequence frame (set by the first
+    // clip) and the clip is fitted inside it
     h.scrub(2.5);
     h.pump(150);
     CHECK(monitor->sourceSize() == QSize(640, 360) && aspectIs(16.0 / 9.0) && centred(),
@@ -4905,8 +4906,8 @@ static void testProgramMonitor(EditorHarness& h, const QString& dir, const Media
         monitor->grab().save(shots + "/program_monitor_fit.png");
     }
 
-    // Zoom levels: 100% is the footage's own pixels; above it the effects
-    // still render at the source size and the picture is scaled up.
+    // zoom levels: 100% is the footage's own pixels; above it the effects
+    // still render at the source size and the picture is scaled up
     const double ratio = view->devicePixelRatioF();
     setZoom(100);
     CHECK(std::abs(view->width() - 640 / ratio) <= 1 && std::abs(view->height() - 360 / ratio) <= 1, "100% is the sequence frame size");
@@ -4969,7 +4970,7 @@ static void testMarkersPanel(EditorHarness& h, const QString& dir, const Media& 
         }
         return nullptr;
     };
-    // The panel can be short: scroll a row into view before clicking it.
+    // the panel can be short: scroll a row into view before clicking it
     const auto rowPoint = [&](QTreeWidgetItem* item) {
         list->scrollToItem(item);
         h.pump(10);
@@ -4984,7 +4985,7 @@ static void testMarkersPanel(EditorHarness& h, const QString& dir, const Media& 
     h.pump(30);
     CHECK(rows() == QStringList({"Marker 1", "Marker 2", "Marker 3"}), "the panel lists the markers in time order");
 
-    // Double-click a row: the dialog turns it into a coloured range marker.
+    // double-click a row: the dialog turns it into a coloured range marker
     h.setDialogHandler([](QWidget* widget) {
         if (widget->objectName() != "markerDialog") return false;
         auto* dialog = qobject_cast<QDialog*>(widget);
@@ -5019,13 +5020,13 @@ static void testMarkersPanel(EditorHarness& h, const QString& dir, const Media& 
     CHECK(chorus && !chorus->text(2).isEmpty() && !chorus->text(3).isEmpty() && chorus->text(4) == "Lift the music here",
           "the row shows In, Out, duration and the comment's first line");
 
-    // Click a row: the playhead goes there and the ruler selects the marker.
+    // click a row: the playhead goes there and the ruler selects the marker
     h.scrub(0.0);
     if (QTreeWidgetItem* third = rowOf("Marker 3")) h.click(list->viewport(), rowPoint(third));
     h.pump(50);
     CHECK(std::abs(h.playhead() - 4.0) < 1e-6 && tl->selectedMarker() == markers[2].id, "a click jumps to the marker");
 
-    // Search (names and comments) and the colour filter.
+    // search (names and comments) and the colour filter
     search->setText("music");
     h.pump(20);
     CHECK(rows() == QStringList({"Chorus"}), "search finds text in comments");
@@ -5040,11 +5041,11 @@ static void testMarkersPanel(EditorHarness& h, const QString& dir, const Media& 
     h.pump(20);
     CHECK(rows().size() == 3, "all colors again");
 
-    // Set In/Out to a range marker.
+    // set in/out to a range marker
     h.setInOutToMarker(QString::fromStdString(markers[1].id));
     CHECK(std::abs(h.markInPoint() - 2.5) < 1e-9 && std::abs(h.markOutPoint() - 3.75) < 1e-9, "Set In/Out to Marker spans the range");
 
-    // Delete in the list removes the selected markers (never clips); undo restores them.
+    // delete in the list removes the selected markers (never clips); undo restores them
     list->clearSelection();
     if (QTreeWidgetItem* first = rowOf("Marker 1")) first->setSelected(true);
     if (QTreeWidgetItem* third = rowOf("Marker 3")) third->setSelected(true);
@@ -5059,7 +5060,7 @@ static void testMarkersPanel(EditorHarness& h, const QString& dir, const Media& 
     h.pump(50);
     CHECK(Project::instance().getMarkers().size() == 3 && rows().size() == 3, "undo brings them back and the panel follows");
 
-    // The range survives save and reopen.
+    // the range survives save and reopen
     const QString saved = dir + "/markers_saved.json";
     CHECK(h.saveProjectTo(saved), "save");
     CHECK(h.openProject(saved), "reopen");
@@ -5482,7 +5483,7 @@ static void testStackPreview(EditorHarness& h, const QString& dir, const Media& 
     render->trigger();
     CHECK(h.stackRanges() == marked, "repeated command reuses the marked frames");
 
-    // Cancellation of a second, larger batch leaves the first range usable.
+    // cancellation of a second, larger batch leaves the first range usable
     bool cancelled = false;
     QTimer cancel;
     cancel.setSingleShot(true);
@@ -5626,7 +5627,7 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
         h.pump(60);
     };
 
-    // The black clip covers the bars: nothing is composited.
+    // the black clip covers the bars: nothing is composited
     h.scrub(0.5);
     h.pump(100);
     CHECK(view->underlayCount() == 0, "an opaque full-frame clip hides the tracks below without rendering them");
@@ -5634,7 +5635,7 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
     const QImage barsOnly = grab();
     setHidden(1, false);
 
-    // Opacity 50%: the bars show through at half brightness.
+    // opacity 50%: the bars show through at half brightness
     h.click(tl, h.clipPoint(1, 0));
     h.pump(60);
     opacity->setValue(50.0);
@@ -5649,7 +5650,7 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
     h.pump(80);
     CHECK(view->underlayCount() == 0, "back to 100%: the bars are hidden again");
 
-    // Scale 50% at the centre: black in the middle, bars in the corners.
+    // scale 50% at the centre: black in the middle, bars in the corners
     scale->setValue(50.0);
     h.pump(80);
     const QImage small = grab();
@@ -5657,7 +5658,7 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
                 int(brightness(at(small, 0.1, 0.1))), int(brightness(at(barsOnly, 0.1, 0.1))));
     CHECK(brightness(at(small, 0.5, 0.5)) < 20 && std::abs(brightness(at(small, 0.1, 0.1)) - brightness(at(barsOnly, 0.1, 0.1))) < 25,
           "a half-size clip shows the track below around it");
-    // Position: the half-size picture moves to the top-left quadrant.
+    // position: the half-size picture moves to the top-left quadrant
     const QSize frame(640, 360);
     positionX->setValue(frame.width() * 0.25);
     positionY->setValue(frame.height() * 0.25);
@@ -5665,8 +5666,8 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
     const QImage moved = grab();
     CHECK(brightness(at(moved, 0.25, 0.25)) < 20 && std::abs(brightness(at(moved, 0.75, 0.75)) - brightness(at(barsOnly, 0.75, 0.75))) < 25,
           "Position moves the picture (bars where it was)");
-    // Rotation 90 degrees about its centre (160, 90): the 320x180 picture
-    // becomes 180 wide (x 70..250) and 320 tall (y -70..250).
+    // rotation 90 degrees about its centre (160, 90): the 320x180 picture
+    // becomes 180 wide (x 70..250) and 320 tall (y -70..250)
     rotation->setValue(90.0);
     h.pump(80);
     const QImage turned = grab();
@@ -5674,7 +5675,7 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
                 int(brightness(at(turned, 0.47, 0.25))));
     CHECK(brightness(at(turned, 0.25, 0.61)) < 20 && brightness(at(turned, 0.47, 0.25)) > 20,
           "Rotation turns the picture about its anchor");
-    // Undo the motion edits (one undo step per property).
+    // undo the motion edits (one undo step per property)
     for (int i = 0; i < 4; ++i) {
         h.undo()->trigger();
         h.pump(40);
@@ -5683,7 +5684,7 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
     CHECK(black.transform.values[ClipTransform::Scale] == 100.0 && black.transform.values[ClipTransform::Rotation] == 0.0 &&
           black.transform.values[ClipTransform::PositionX] == 0.5, "undo restores Motion step by step");
 
-    // Difference of identical layers is black.
+    // difference of identical layers is black
     h.scrub(2.0);
     h.pump(100);
     h.click(tl, h.clipPoint(1, 1));
@@ -5699,7 +5700,7 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
     CHECK(Project::instance().getTracks()[1].clips[1].transform.blend == BlendMode::Difference && peak < 12.0,
           "Difference blend of the same footage is black");
 
-    // Keyframed opacity: 0% at the clip start, 100% one second later.
+    // keyframed opacity: 0% at the clip start, 100% one second later
     h.click(tl, h.clipPoint(1, 0));
     h.scrub(0.0);
     h.pump(60);
@@ -5716,17 +5717,17 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
           std::abs(faded.at(ClipTransform::Opacity, 0.5) - 50.0) < 1.0 && std::abs(opacity->value() - 50.0) < 1.0,
           "opacity keyframes interpolate (50% half way)");
 
-    // A 4:3 clip in the 16:9 sequence is fitted inside it (transparent bars).
+    // a 4:3 clip in the 16:9 sequence is fitted inside it (transparent bars)
     h.scrub(2.8);
     h.pump(120);
     const QImage fitted = grab();
     std::printf("[COMPOSITE] 4:3 clip: left edge alpha %d, centre alpha %d\n", at(fitted, 0.02, 0.5).alpha(), at(fitted, 0.5, 0.5).alpha());
     CHECK(view->topComposite().sourceWidth == 480, "the top layer knows the clip's own size");
-    // The bars track below shows at the sides (alpha) of the fitted 4:3 picture.
+    // the bars track below shows at the sides (alpha) of the fitted 4:3 picture
     CHECK(at(fitted, 0.02, 0.5).alpha() == 255 && std::abs(brightness(at(fitted, 0.02, 0.5)) - brightness(at(barsOnly, 0.02, 0.5))) < 30,
           "a 4:3 clip is fitted, with the track below visible at the sides");
 
-    // Export renders the same composite as the preview.
+    // export renders the same composite as the preview
     h.scrub(0.5);
     h.pump(100);
     const QImage previewFrame = grab();
@@ -5742,7 +5743,7 @@ static void testCompositing(EditorHarness& h, const QString& dir, const Media& m
     }
     CHECK(exported && exportMatches, "the export composite matches the preview");
 
-    // Saved and reopened.
+    // saved and reopened
     const QString saved = dir + "/composite_saved.json";
     CHECK(h.saveProjectTo(saved) && h.openProject(saved), "save and reopen");
     h.pump(100);
@@ -5794,7 +5795,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
         double fraction = 0.0; // of the sampled pixels
         int width = 0;         // horizontal extent of the changed pixels
     };
-    // Pixels of `a` that differ from `b` inside `region` (frame fractions).
+    // pixels of `a` that differ from `b` inside `region` (frame fractions)
     const auto changed = [](const QImage& a, const QImage& b, const QRectF& region, int threshold) {
         Change result;
         if (a.size() != b.size() || a.isNull()) return result;
@@ -5831,7 +5832,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     h.pump(100);
     const QImage barsOnly = grab();
 
-    // Text
+    // text
     auto* newText = h.window().findChild<QAction*>("newTextAction");
     CHECK(newText != nullptr, "File > New > Text exists");
     if (!newText) return;
@@ -5854,7 +5855,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     CHECK(view->underlayCount() == 1, "the title is composited over the track below");
     CHECK(middle.fraction > 0.03 && corner.fraction < 0.01, "the text is drawn in the middle and the footage shows around it");
 
-    // Effect Controls edits the title (one undo step per gesture).
+    // effect controls edits the title (one undo step per gesture)
     auto* panel = h.window().findChild<QWidget*>("generatorPanel");
     auto* textEdit = h.window().findChild<QPlainTextEdit*>("generatorText");
     auto* sizeBox = h.window().findChild<QDoubleSpinBox*>("generatorSize");
@@ -5893,7 +5894,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     CHECK(title->generatorSettings.value("text").toString() == "Hello Z\nSecond line" &&
               title->generatorSettings.value("size").toDouble() == 200.0, "redo reapplies both edits");
 
-    // The picture itself: transparent around the text.
+    // the picture itself: transparent around the text
     const QImage picture = Generators::renderImage(Generators::kText, title->generatorSettings, 0.0, 5.0, QSize(640, 360));
     int opaqueInMiddle = 0;
     for (int y = 120; y < 240; ++y) {
@@ -5902,7 +5903,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     CHECK(picture.pixelColor(5, 5).alpha() == 0 && opaqueInMiddle > 500,
           "a title's picture is transparent away from its text");
 
-    // Saved and reopened: generated clips need no media and load no files.
+    // saved and reopened: generated clips need no media and load no files
     const QString saved = dir + "/generators_saved.json";
     h.clearDialogLog();
     CHECK(h.saveProjectTo(saved) && h.openProject(saved), "save and reopen");
@@ -5916,7 +5917,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     h.pump(100);
     CHECK(changed(grab(), bigger, QRectF(0.0, 0.0, 1.0, 1.0), 60).fraction < 0.01, "the reopened title renders the same");
 
-    // Color matte
+    // color matte
     QJsonObject red;
     red["color"] = "#FF0000";
     h.scrub(0.5);
@@ -5934,7 +5935,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
           "an opaque full-frame matte covers the frame and nothing below is rendered");
     CHECK(Project::instance().getTracks()[2].clips[0].name == "Color Matte", "named Color Matte");
 
-    // Bars and counting leader
+    // bars and counting leader
     CHECK(h.openProject(writeProjectFile(dir + "/generators_bars.json", {track(1)})), "open an empty sequence");
     h.pump(100);
     h.selectTrack(0);
@@ -5979,7 +5980,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
         CHECK(sweep > 0.1 && digit > 0.05, "the leader's wipe sweeps and its number counts down");
     }
 
-    // Adjustment layer
+    // adjustment layer
     v1 = track(1);
     v1.clips.push_back(clip(media.tone, "bars", 0.0, 4.0, 0.0));
     CHECK(h.openProject(writeProjectFile(dir + "/generators_adjust.json", {v1})), "open");
@@ -6010,7 +6011,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     }
     std::printf("[GENERATORS] adjustment layer: %d of %d colourful samples turned grey\n", greySamples, colourfulSamples);
     CHECK(colourfulSamples > 5 && greySamples == colourfulSamples, "an adjustment layer's effect changes the track below");
-    // At 0% opacity the adjustment does nothing.
+    // at 0% opacity the adjustment does nothing
     auto* opacity = h.window().findChild<QDoubleSpinBox*>("motion_opacity");
     if (opacity) {
         opacity->setValue(0.0);
@@ -6025,7 +6026,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
         CHECK(stillColourful == colourfulSamples, "an adjustment layer at 0% opacity leaves the picture unchanged");
     }
 
-    // Apply Default Video Transition
+    // apply default video transition
     v1 = track(1);
     v1.clips.push_back(clip(media.tone, "left", 0.0, 2.0, 0.0));
     v1.clips.push_back(clip(media.flash, "right", 0.0, 2.0, 2.0));
@@ -6046,7 +6047,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     h.pump(60);
     CHECK(Project::instance().getTracks()[0].transitions.empty(), "undo removes it");
 
-    // Export
+    // export
     {
         TimelineTrack base = track(1);
         TimelineTrack over = track(2);
@@ -6146,7 +6147,7 @@ static void testGenerators(EditorHarness& h, const QString& dir, const Media& me
     pass("Generated clips: titles, mattes, bars, leader, adjustment layers, default transition; saved and exported");
 }
 
-// Project panel, Source Monitor, Insert / Overwrite and drags from the bin.
+// project panel, source monitor, insert / overwrite and drags from the bin
 static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media& media) {
     {
         std::atomic<int> reads{0};
@@ -6191,7 +6192,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     toneVideo.linkId = toneAudio.linkId = "LT";
     v1.clips.push_back(toneVideo);
     a1.clips.push_back(toneAudio);
-    // A project whose media list also holds a file no clip uses.
+    // a project whose media list also holds a file no clip uses
     Project::instance().clear();
     Project::instance().getTracks() = {v1, a1};
     MediaItem flashItem;
@@ -6214,7 +6215,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
           "the Project panel lists every media item, the sequence's with its length, size and audio");
     CHECK(!h.projectModified(), "filling in what the decoders know about the media is not an edit");
 
-    // Source Monitor
+    // source monitor
     SourceMonitor* monitor = h.sourceMonitor();
     CHECK(monitor != nullptr, "the Source Monitor exists");
     if (!monitor) return;
@@ -6258,7 +6259,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
               std::abs(monitor->rangeEnd() - monitor->rangeStart() - 1.0) < 1e-6,
           "the marks are kept with the media item");
 
-    // Overwrite at the playhead
+    // overwrite at the playhead
     auto* overwriteButton = monitor->findChild<QToolButton*>("sourceOverwrite");
     auto* insertButton = monitor->findChild<QToolButton*>("sourceInsert");
     CHECK(overwriteButton && insertButton, "Insert and Overwrite buttons");
@@ -6298,7 +6299,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     h.pump(80);
     CHECK(tracks[0].clips.size() == 1 && tracks[1].clips.size() == 1, "undo removes the overwrite");
 
-    // Insert at 1.0 s
+    // insert at 1.0 s
     h.scrub(1.0);
     insertButton->click();
     h.pump(100);
@@ -6313,7 +6314,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     h.undo()->trigger();
     h.pump(80);
 
-    // Drag from the Project panel to the timeline
+    // drag from the project panel to the timeline
     {
         QMimeData mime;
         mime.setData(MediaPool::kMediaMime, QByteArray("m_flash"));
@@ -6329,7 +6330,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     CHECK(dropped && dropped->mediaId == "m_flash" && std::abs(dropped->sourceStart - 1.5) < 1e-6 &&
               std::abs(dropped->timelineStart - 3.5) < 0.05 && clipAt(1, 3.6), "dragging media from the bin places its In to Out there");
 
-    // Saved and reopened
+    // saved and reopened
     const QString saved = dir + "/source_saved.json";
     CHECK(h.saveProjectTo(saved) && h.openProject(saved), "save and reopen");
     h.pump(100);
@@ -6338,7 +6339,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
               std::abs(flash->markOut - 2.5) < 1e-6 && std::abs(flash->duration - 6.0) < 0.1,
           "media, metadata and source marks are saved");
 
-    // Remove Unused
+    // remove unused
     for (const auto& t : Project::instance().getTracks()) {
         std::set<std::string> doomed;
         for (const auto& c : t.clips) {
@@ -6356,7 +6357,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     h.pump(60);
     CHECK(Project::instance().media().size() == 2, "undo brings it back");
 
-    // Match Frame
+    // match frame
     h.scrub(1.25);
     h.pump(40);
     h.editCommand("match_frame");
@@ -6364,7 +6365,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     CHECK(monitor->mediaId() == "m_tone" && std::abs(monitor->position() - 1.25) < 0.02 && std::abs(monitor->markIn()) < 1e-6 &&
               std::abs(monitor->markOut() - 3.0) < 1e-6, "Match Frame opens the clip's media at the same frame with its In and Out");
 
-    // Source playback with sound
+    // source playback with sound
     monitor->setPosition(1.0);
     AudioEngine::instance().setOutputCapture(96000);
     monitor->togglePlayback();
@@ -6383,7 +6384,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     CHECK(pictureTime > 1.3 && std::abs(pictureTime - audioClock) < 0.1, "the picture follows the sound");
     CHECK(!AudioEngine::instance().isPlaying() && !monitor->isPlaying(), "pausing the source stops its sound");
 
-    // Video Options
+    // video options
     const QString narrow = dir + "/composite_43.mp4";
     if (!QFileInfo::exists(narrow)) {
         ffmpeg({"-y", "-f", "lavfi", "-i", "testsrc2=s=480x360:r=30:d=2", "-c:v", "libx264", "-preset", "veryfast",
@@ -6430,7 +6431,7 @@ static void testSourceMonitor(EditorHarness& h, const QString& dir, const Media&
     pass("Project panel, Source Monitor, Insert, Overwrite and drags from the bin");
 }
 
-// Direct manipulation: the clip's box in the Program Monitor.
+// direct manipulation: the clip's box in the program monitor
 static void testDirectManipulation(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "tone", 0.0, 3.0, 0.0));
@@ -6456,8 +6457,8 @@ static void testDirectManipulation(EditorHarness& h, const QString& dir, const M
     const auto& names = [] { return AppState::instance().undoStepNames(); };
     const int stepsBefore = static_cast<int>(names().size());
 
-    // Move: a quarter of the width right, an eighth of the height down
-    // (grabbed away from the anchor point in the middle).
+    // move: a quarter of the width right, an eighth of the height down
+    // (grabbed away from the anchor point in the middle)
     const QPoint grabAt(int(w * 0.35), int(hgt * 0.6));
     h.drag(overlay, grabAt, grabAt + QPoint(w / 4, hgt / 8));
     h.pump(80);
@@ -6472,7 +6473,7 @@ static void testDirectManipulation(EditorHarness& h, const QString& dir, const M
     const QColor left = moved.pixelColor(int(moved.width() * 0.1), moved.height() / 2);
     CHECK((left.red() + left.green() + left.blue()) / 3 < 20, "the preview shows the clip moved (nothing at the left)");
 
-    // Scale: the bottom-right handle half way to the anchor point.
+    // scale: the bottom-right handle half way to the anchor point
     QPointF anchor = overlay->anchorScreenPoint();
     const QPointF corner = overlay->pictureToScreen(1, 1);
     h.drag(overlay, corner.toPoint(), (anchor + (corner - anchor) * 0.5).toPoint());
@@ -6480,7 +6481,7 @@ static void testDirectManipulation(EditorHarness& h, const QString& dir, const M
     std::printf("[DIRECT] scale %.1f%%\n", value(ClipTransform::Scale));
     CHECK(std::abs(value(ClipTransform::Scale) - 50.0) < 2.0, "dragging a corner handle scales about the anchor point");
 
-    // Rotate: the round handle a quarter turn clockwise about the anchor.
+    // rotate: the round handle a quarter turn clockwise about the anchor
     anchor = overlay->anchorScreenPoint();
     const QPointF handle = overlay->rotationHandlePoint();
     const QPointF arm = handle - anchor;
@@ -6489,7 +6490,7 @@ static void testDirectManipulation(EditorHarness& h, const QString& dir, const M
     std::printf("[DIRECT] rotation %.1f deg\n", value(ClipTransform::Rotation));
     CHECK(std::abs(value(ClipTransform::Rotation) - 90.0) < 2.0, "the rotation handle turns the clip");
 
-    // Anchor point to the picture's top-left corner: the picture stays put.
+    // anchor point to the picture's top-left corner: the picture stays put
     const QPointF farCorner = overlay->pictureToScreen(1, 1);
     h.drag(overlay, overlay->anchorScreenPoint().toPoint(), overlay->pictureToScreen(0, 0).toPoint());
     h.pump(80);
@@ -6498,13 +6499,13 @@ static void testDirectManipulation(EditorHarness& h, const QString& dir, const M
     CHECK(std::abs(value(ClipTransform::AnchorX)) < 0.03 && std::abs(value(ClipTransform::AnchorY)) < 0.03 &&
               dist(overlay->pictureToScreen(1, 1), farCorner) < 2.0, "moving the anchor point keeps the picture where it is");
 
-    // A press away from the box reaches the preview: nothing changes.
+    // a press away from the box reaches the preview: nothing changes
     const auto snapshot = Project::instance().getTracks()[0].clips[0].transform.values;
     h.click(overlay, QPoint(3, 3));
     h.pump(40);
     CHECK(Project::instance().getTracks()[0].clips[0].transform.values == snapshot, "a press away from the box goes to the preview");
 
-    // With the stopwatch on, a drag keys the playhead (and only what moved).
+    // with the stopwatch on, a drag keys the playhead (and only what moved)
     if (auto* stopwatch = h.window().findChild<QToolButton*>("motionStopwatch_positionX")) stopwatch->click();
     h.pump(40);
     h.scrub(2.0);
@@ -6523,7 +6524,7 @@ static void testDirectManipulation(EditorHarness& h, const QString& dir, const M
     h.pump(60);
     CHECK(Project::instance().getTracks()[0].clips[0].transform.isDefault(), "undo restores Motion drag by drag");
 
-    // The toggle in Effect Controls hides the box.
+    // the toggle in effect controls hides the box
     auto* toggle = h.window().findChild<QToolButton*>("motionDirectManipulation");
     CHECK(toggle && toggle->isChecked(), "the box toggle is in the Motion header");
     if (toggle) {
@@ -6553,7 +6554,7 @@ static void testDirectManipulation(EditorHarness& h, const QString& dir, const M
     pass("Direct manipulation: move, scale, rotate and anchor point in the Program Monitor");
 }
 
-// Lumetri Scopes: waveform, parade, vectorscope and histogram of the output.
+// lumetri scopes: waveform, parade, vectorscope and histogram of the output
 static void testScopes(EditorHarness& h, const QString& dir) {
     CHECK(h.openProject(writeProjectFile(dir + "/scopes.json", {track(1)})), "open an empty sequence");
     h.pump(100);
@@ -6583,7 +6584,7 @@ static void testScopes(EditorHarness& h, const QString& dir) {
     CHECK(std::abs(redStats.hueDegrees - redHue) < 3.0 && redStats.chromaMean > 0.45, "the vectorscope puts it on the red axis");
     CHECK(redStats.red[255] > redStats.pixels * 0.95 && redStats.green[0] > redStats.pixels * 0.95, "the histogram: red full, green empty");
 
-    // A mid-grey matte: no chroma, 50% luma.
+    // a mid-grey matte: no chroma, 50% luma
     auto* color = h.window().findChild<QToolButton*>("generatorMatteColor");
     (void)color;
     Project::instance().getTracks()[0].clips[0].generatorSettings["color"] = "#808080";
@@ -6596,7 +6597,7 @@ static void testScopes(EditorHarness& h, const QString& dir) {
     std::printf("[SCOPES] grey matte: luma %.3f, chroma %.4f\n", grey.lumaMean, grey.chromaMean);
     CHECK(std::abs(grey.lumaMean - 128.0 / 255.0) < 0.02 && grey.chromaMean < 0.01, "grey has no chroma and 50% luma");
 
-    // Bars: every mode draws a trace.
+    // bars: every mode draws a trace
     Project::instance().getTracks()[0].clips[0].generator = Generators::kBars;
     h.scrub(1.0);
     h.pump(120);
@@ -6611,7 +6612,7 @@ static void testScopes(EditorHarness& h, const QString& dir) {
         scopes->setMode(static_cast<ScopesPanel::Mode>(mode));
         h.pump(30);
         const QImage drawn = scopes->render(QSize(400, 300));
-        // The trace: what differs from the same scope with no picture.
+        // the trace: what differs from the same scope with no picture
         ScopesPanel empty;
         empty.setMode(static_cast<ScopesPanel::Mode>(mode));
         const QImage graticule = empty.render(QSize(400, 300));
@@ -7017,8 +7018,8 @@ static void benchmarkEngine(EditorHarness& h, const QString& dir, bool opaqueSta
     pass("measured preview workloads");
 }
 
-// Both linked pairs reference one imported item. A second media ID would
-// silently give the overlay its own decoder and hide the contention.
+// both linked pairs reference one imported item. a second media id would
+// silently give the overlay its own decoder and hide the contention
 static QString sameSourceStack(const QString& dir, const QString& path, double offset, double duration,
                                double backgroundTail = 0.0, double insetStart = 0.0) {
     auto base = track(1);
@@ -7046,8 +7047,8 @@ static void testShadowDecoders(EditorHarness& h, const QString& dir, const Media
             return !h.pendingPreview() && !engine.previewMetrics().outstanding;
         }, 6000);
     };
-    // The source is black except for a flash at 2.0–2.1 seconds. Offset the
-    // inset so its flash and the full-size background's flash never coincide.
+    // the source is black except for a flash at 2.0–2.1 seconds. offset the
+    // inset so its flash and the full-size background's flash never coincide
     CHECK(h.openProject(sameSourceStack(dir, media.flash, 2.0, 3.0, 1.0)), "open offset clips with linked audio");
     CHECK(settled(), "initial same-source stack ready");
     const auto checkPicture = [&](double time, bool centerWhite) {
@@ -7092,8 +7093,8 @@ static void testShadowDecoders(EditorHarness& h, const QString& dir, const Media
     h.scrub(0.75);
     CHECK(settled() && !engine.previewMetrics().shadowLanes && engine.previewMetrics().shadowOpens == old.shadowOpens,
           "synchronized copies use the original video reader only");
-    // A single-layer run may prepare the next inset, but the prepared
-    // picture must stay private and must not survive a pause or a seek.
+    // a single-layer run may prepare the next inset, but the prepared
+    // picture must stay private and must not survive a pause or a seek
     CHECK(h.openProject(sameSourceStack(dir, media.flash, 3.0, 1.5, 1.0, 1.0)),
           "open a same-source inset starting a second into playback");
     auto& tracks = Project::instance().getTracks();
@@ -7150,8 +7151,8 @@ static void testShadowDecoders(EditorHarness& h, const QString& dir, const Media
     pass("shadow decoders: offset frames, rapid seeks, synchronized copies, quality and cut preparation");
 }
 
-// Opt-in: Z_EDITOR_TESTS=shadowbench or shadowcutbench. Measure distinct presented pictures,
-// not paints (a repaint of a held frame is not a new frame).
+// opt-in: Z_EDITOR_TESTS=shadowbench or shadowcutbench. measure distinct presented pictures,
+// not paints (a repaint of a held frame is not a new frame)
 static void benchmarkSameSource(EditorHarness& h, const QString& dir, bool coldCut) {
     const auto movie = dir + "/long_gop.mp4";
     const bool generated = ffmpeg({"-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=8",
@@ -7159,8 +7160,8 @@ static void benchmarkSameSource(EditorHarness& h, const QString& dir, bool coldC
         "-g", "120", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", movie});
     CHECK(generated, "generate long-GOP audio/video fixture");
     if (!generated) return;
-    // Also cross a cut into the middle of a long GOP during normal playback.
-    // Neither the second reader nor the inset picture exists on project open.
+    // also cross a cut into the middle of a long gop during normal playback.
+    // neither the second reader nor the inset picture exists on project open
     const double sourceIn = coldCut ? 6.4 : 4.0;
     const auto project = coldCut ? sameSourceStack(dir, movie, sourceIn, 1.5, 1.5, 1.0)
                                  : sameSourceStack(dir, movie, sourceIn, 4.0);
@@ -7284,7 +7285,7 @@ static void benchmarkLayerPlayback(EditorHarness& h, const QString& dir) {
     h.markSaved();
 }
 
-// Scene Edit Detection: hard cuts found in flattened footage.
+// scene edit detection: hard cuts found in flattened footage
 static void testSceneDetection(EditorHarness& h, const QString& dir, const Media& media) {
     const QString shots = dir + "/shots.mp4";
     if (!QFileInfo::exists(shots)) {
@@ -7303,7 +7304,7 @@ static void testSceneDetection(EditorHarness& h, const QString& dir, const Media
                                                            SceneDetect::Options{});
     CHECK(moving.ok && moving.cuts.empty() && moving.framesAnalysed >= 170, "moving footage without cuts gives none");
 
-    // In the editor: source 0.2..2.8 placed at 0.5 s, so the cuts land at 1.3 and 2.3 s.
+    // in the editor: source 0.2..2.8 placed at 0.5 s, so the cuts land at 1.3 and 2.3 s
     TimelineTrack v1 = track(1);
     TimelineTrack a1 = track(2, TimelineTrackType::Audio);
     ProjectClip video = clip(shots, "shots", 0.2, 2.6, 0.5);
@@ -7336,10 +7337,10 @@ static void testSceneDetection(EditorHarness& h, const QString& dir, const Media
     pass("Scene Edit Detection: finds hard cuts, ignores motion, cuts clips and adds markers");
 }
 
-// Warp Stabilizer: known shake in, smoothed path and steady pictures out.
+// warp stabilizer: known shake in, smoothed path and steady pictures out
 static void testStabilizer(EditorHarness& h, const QString& dir) {
-    // A still picture filmed by a shaking camera: the crop window moves by a
-    // known amount, nothing in the picture moves by itself.
+    // a still picture filmed by a shaking camera: the crop window moves by a
+    // known amount, nothing in the picture moves by itself
     const QString still = dir + "/shaky_still.png";
     const QString shaky = dir + "/shaky.mp4";
     if (!QFileInfo::exists(shaky)) {
@@ -7356,8 +7357,8 @@ static void testStabilizer(EditorHarness& h, const QString& dir) {
     const Stabilizer::Result result = Stabilizer::analyze(path, 0.0, 4.0, Stabilizer::Options{});
     CHECK(result.ok && result.frames.size() >= 118, "the shaky clip is analysed frame by frame");
     if (!result.ok) return;
-    // The crop window moves by x(t); the picture content moves the other way.
-    // The still is cropped in RGB, at the nearest whole pixel.
+    // the crop window moves by x(t); the picture content moves the other way.
+    // the still is cropped in rgb, at the nearest whole pixel
     const auto cropX = [](double t) { return std::round(160.0 + 24.0 * std::sin(2.0 * 3.14159265358979323846 * 3.0 * t)); };
     const auto cropY = [](double t) { return std::round(90.0 + 16.0 * std::sin(2.0 * 3.14159265358979323846 * 2.0 * t + 1.0)); };
     double stepError = 0.0;
@@ -7381,7 +7382,7 @@ static void testStabilizer(EditorHarness& h, const QString& dir) {
     CHECK(ratio < 0.25, "the smoothed path removes most of the shake");
     CHECK(result.autoScale > 1.02 && result.autoScale < 1.25, "auto-scale zooms just enough to hide the borders");
 
-    // In the editor: Motion keyframes, and steadier pictures.
+    // in the editor: motion keyframes, and steadier pictures
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(shaky, "shaky", 0.0, 4.0, 0.0));
     CHECK(h.openProject(writeProjectFile(dir + "/shaky.json", {v1})), "open");
@@ -7401,7 +7402,7 @@ static void testStabilizer(EditorHarness& h, const QString& dir) {
             cv::Mat grey(frame.height(), frame.width(), CV_8UC1, const_cast<uchar*>(frame.constBits()), frame.bytesPerLine());
             cv::Mat floating;
             grey.convertTo(floating, CV_32F);
-            // The middle of the picture (borders and zoom edges aside).
+            // the middle of the picture (borders and zoom edges aside)
             const cv::Rect middle(floating.cols / 4, floating.rows / 4, floating.cols / 2, floating.rows / 2);
             cv::Mat crop = floating(middle).clone();
             if (first.empty()) first = crop;
@@ -7441,7 +7442,7 @@ static void testStabilizer(EditorHarness& h, const QString& dir) {
     pass("Warp Stabilizer: measures shake, smooths the path, writes Motion keyframes");
 }
 
-// Captions: SubRip in as caption text clips, and back out.
+// captions: SubRip in as caption text clips, and back out
 static void testCaptions(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "footage", 0.0, 6.0, 0.0));
@@ -7484,7 +7485,7 @@ static void testCaptions(EditorHarness& h, const QString& dir, const Media& medi
     pass("Captions: SubRip import as caption clips, export back to SubRip");
 }
 
-// The Rate Stretch tool (R) on the timeline.
+// the rate stretch tool (R) on the timeline
 static void testRateStretchTool(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "a", 0.0, 2.0, 0.0));
@@ -7512,7 +7513,7 @@ static void testRateStretchTool(EditorHarness& h, const QString& dir, const Medi
     pass("Rate Stretch tool: a dragged edge changes the speed, the footage fills the new length");
 }
 
-// Apply LUT: .cube files graded on the GPU, in preview and export.
+// apply lut: .cube files graded on the gpu, in preview and export
 static void testApplyLut(EditorHarness& h, const QString& dir) {
     const auto writeCube = [&](const QString& name, int size, const std::function<void(double, double, double, double*)>& map) {
         QFile file(dir + "/" + name);
@@ -7602,8 +7603,8 @@ static void testApplyLut(EditorHarness& h, const QString& dir) {
     pass("Apply LUT: .cube files, trilinear lookup, intensity, saved with the effect");
 }
 
-// Audio Track Mixer: pan, faders, mute/solo per audio track and the master,
-// heard through the shared mixer; one undo step per gesture.
+// audio track mixer: pan, faders, mute/solo per audio track and the master,
+// heard through the shared mixer; one undo step per gesture
 static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "v", 0.0, 3.0, 0.0));
@@ -7629,7 +7630,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
     };
     const int steps0 = static_cast<int>(stepCount());
 
-    // Pan A1 hard left (a drag on the knob), A2 to -6 dB.
+    // pan a1 hard left (a drag on the knob), a2 to -6 dB
     QDial* pan = mixer->panKnob(1);
     pan->setSliderDown(true);
     pan->setValue(-40);
@@ -7643,7 +7644,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
     CHECK(std::abs(tracks[2].volume - std::pow(10.0, -0.3)) < 1e-9 && lastStep() == "Track volume",
           "the fader sets the track volume in dB");
 
-    // What playback hears (the engine's timeline) and export renders.
+    // what playback hears (the engine's timeline) and export renders
     const auto segments = h.audibleSegments();
     const auto a1Segment = std::find_if(segments.begin(), segments.end(), [](const AudioTimelineSegment& s) { return s.clipId == "a1"; });
     CHECK(a1Segment != segments.end() && std::abs(a1Segment->trackPan + 1.0f) < 1e-6f,
@@ -7662,7 +7663,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
     std::printf("[MIXER] right/left RMS %.4f (expected %.4f)\n", ratio, expected);
     CHECK(left > 0.0 && std::abs(ratio - expected) < 0.01, "rendered mix: A1 only on the left, A2 at -6 dB on both sides");
 
-    // Wheel-like steps without a drag group into one undo step.
+    // wheel-like steps without a drag group into one undo step
     const int before = static_cast<int>(stepCount());
     mixer->volumeFader(1)->setValue(-10);
     mixer->volumeFader(1)->setValue(-20);
@@ -7672,7 +7673,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
     CHECK(static_cast<int>(stepCount()) == before + 1 && std::abs(tracks[1].volume - std::pow(10.0, -0.15)) < 1e-9,
           "three quick steps are one undo step");
 
-    // Master fader, mute button, double-click reset.
+    // master fader, mute button, double-click reset
     mixer->masterFader()->setValue(-120);
     mixer->finishGesture();
     CHECK(std::abs(Project::instance().getMasterVolume() - std::pow(10.0, -0.6)) < 1e-9 && lastStep() == "Master volume" &&
@@ -7688,7 +7689,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
     h.pump(30);
     CHECK(std::abs(tracks[1].pan) < 1e-12 && pan->value() == 0 && lastStep() == "Track pan", "double-click centres the pan");
 
-    // The timeline's header fader and the mixer show the same value.
+    // the timeline's header fader and the mixer show the same value
     if (Timeline* tl = h.timeline()) {
         const int stepsBeforeDrag = static_cast<int>(stepCount());
         const double volumeBeforeDrag = tracks[2].volume;
@@ -7704,7 +7705,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
         }
     }
 
-    // Undo walks back through the mixer edits; the strips follow.
+    // undo walks back through the mixer edits; the strips follow
     h.undo()->trigger(); // double-click reset
     h.pump(20);
     CHECK(std::abs(tracks[1].pan + 1.0) < 1e-12 && pan->value() == -100, "undo: pan back to L100");
@@ -7715,7 +7716,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
     h.pump(20);
     CHECK(std::abs(Project::instance().getMasterVolume() - 1.0) < 1e-12 && mixer->masterFader()->value() == 0, "undo: master 0 dB");
     h.undo()->trigger(); // the three steps
-    h.undo()->trigger(); // A2 volume
+    h.undo()->trigger(); // a2 volume
     h.pump(20);
     CHECK(std::abs(tracks[1].volume - 1.0) < 1e-12 && std::abs(tracks[2].volume - 1.0) < 1e-12 &&
               mixer->volumeFader(2)->value() == 0, "undo: faders back to 0 dB");
@@ -7723,7 +7724,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
     h.pump(20);
     CHECK(std::abs(tracks[2].volume - std::pow(10.0, -0.3)) < 1e-9 && mixer->volumeFader(2)->value() == -60, "redo");
 
-    // Saved with the project.
+    // saved with the project
     const QString saved = dir + "/mixer_saved.json";
     CHECK(h.saveProjectTo(saved) && h.openProject(saved), "save and reopen");
     h.pump(60);
@@ -7734,7 +7735,7 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
 
     const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
     if (!shots.isEmpty()) {
-        // Levels fed directly (the test runs muted): A1 -12 dBFS, A2 -3 dBFS.
+        // levels fed directly (the test runs muted): a1 -12 dBFS, a2 -3 dBFS
         std::array<float, 32> peaks{};
         peaks[1] = 0.25f;
         peaks[2] = 0.71f;
@@ -7748,8 +7749,8 @@ static void testAudioTrackMixer(EditorHarness& h, const QString& dir, const Medi
     pass("Audio Track Mixer: pan, faders, mute and master per gesture, heard by playback and export");
 }
 
-// Loudness: Audio Gain > Normalize Loudness, and the sequence measurement in
-// the Audio Track Mixer (ITU-R BS.1770 / EBU R128).
+// loudness: audio gain > normalize loudness, and the sequence measurement in
+// the audio track mixer (itu-r bs.1770 / ebu r128)
 static void testLoudnessTools(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     TimelineTrack a1 = track(2, TimelineTrackType::Audio);
@@ -7785,7 +7786,7 @@ static void testLoudnessTools(EditorHarness& h, const QString& dir, const Media&
         static_cast<QDialog*>(modal)->accept();
         return true;
     });
-    if (QAction* gain = h.action("Audio Gain...")) gain->trigger();
+    if (QAction* gain = h.action("Audio Gain…")) gain->trigger();
     h.setDialogHandler({});
     h.pump(30);
     const double after = clipLoudness();
@@ -7793,7 +7794,7 @@ static void testLoudnessTools(EditorHarness& h, const QString& dir, const Media&
     CHECK(seen && shownLoudness.contains("LUFS"), "Audio Gain shows the clip's measured loudness");
     CHECK(std::isfinite(before) && std::abs(after - (-23.0)) < 0.2, "Normalize Loudness brings the clip to -23 LUFS");
 
-    // Sequence loudness from the mixer (the same mix as playback and export).
+    // sequence loudness from the mixer (the same mix as playback and export)
     AudioMixerPanel* mixer = h.audioMixer();
     auto* measure = h.window().findChild<QToolButton*>("mixerMeasureLoudness");
     CHECK(mixer && measure, "the mixer has a loudness button");
@@ -7872,7 +7873,7 @@ static void testAudioCrossfades(EditorHarness& h, const QString& dir, const Medi
     CHECK(tracks[1].transitions.size() == 1 && tracks[1].transitions[0].pluginId == "audio_constant_gain",
           "a video transition is refused on an audio track");
 
-    // Drag the right handle 0.25 s to the left: duration 0.75 s, one undo step.
+    // drag the right handle 0.25 s to the left: duration 0.75 s, one undo step
     const int steps = static_cast<int>(AppState::instance().undoStepNames().size());
     const int laneY = tl->trackTop(1) + tl->trackHeight(1) - 9 + 3;
     const QPoint handle(h.timeX(2.5) - 2, laneY);
@@ -7908,11 +7909,11 @@ static void testAudioCrossfades(EditorHarness& h, const QString& dir, const Medi
     pass("Audio transitions: Constant Power / Constant Gain / Exponential crossfades through the handles");
 }
 
-// Measure the decoded export. The sample peak ceiling overrides the LUFS target.
+// measure the decoded export. the sample peak ceiling overrides the lufs target
 static void testExportLoudness(EditorHarness& h, const QString& dir, const Media& media) {
     const QString outDir = dir + "/exports";
     QDir().mkpath(outDir);
-    // Loudness and sample peak of an exported file, decoded by FFmpeg.
+    // loudness and sample peak of an exported file, decoded by FFmpeg
     const auto measureFile = [](const QString& file, double& lufs, double& peakDb) {
         QByteArray pcm;
         if (!ffmpeg({"-i", file, "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "-"}, &pcm)) return false;
@@ -7922,8 +7923,8 @@ static void testExportLoudness(EditorHarness& h, const QString& dir, const Media
         peakDb = meter.samplePeakDb();
         return true;
     };
-    // A steady tone (crest factor 3 dB) and a short beep in silence (the
-    // loudness of its gated blocks sits far below its peak).
+    // a steady tone (crest factor 3 dB) and a short beep in silence (the
+    // loudness of its gated blocks sits far below its peak)
     struct Case {
         const char* name;
         QString file;
@@ -8046,7 +8047,7 @@ static void testShapes(EditorHarness& h, const QString& dir) {
     pass("Shapes: rectangle, rounded rectangle and ellipse with fill and stroke");
 }
 
-// File > Export EDL (CMX 3600) from the open sequence.
+// file > export edl (cmx 3600) from the open sequence
 static void testExportEdl(EditorHarness& h, const QString& dir, const Media& media) {
     CHECK(h.openProject(standardProject(dir, media)), "open");
     h.pump(60);
@@ -8065,8 +8066,8 @@ static void testExportEdl(EditorHarness& h, const QString& dir, const Media& med
     pass("EDL export (CMX 3600) of the open sequence");
 }
 
-// Audio effects from the Audio Track Mixer: a compressor on a track and a
-// limiter on the master, heard by playback, one undo step each, saved.
+// audio effects from the audio track mixer: a compressor on a track and a
+// limiter on the master, heard by playback, one undo step each, saved
 static void testAudioEffectsDialog(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     TimelineTrack a1 = track(2, TimelineTrackType::Audio);
@@ -8149,7 +8150,7 @@ static void testAudioEffectsDialog(EditorHarness& h, const QString& dir, const M
     pass("Audio effects: EQ, filters, compressor, limiter and delay on tracks and the master");
 }
 
-// 32-bit float stereo WAV for the audio tests.
+// 32-bit float stereo wav for the audio tests
 static QString writeFloatWav(const QString& path, int rate, double seconds, const std::function<float(double)>& sample) {
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly)) return QString();
@@ -8173,7 +8174,7 @@ static QString writeFloatWav(const QString& path, int rate, double seconds, cons
     return QFileInfo(path).absoluteFilePath();
 }
 
-// Clip menu > Audio Channels & Pan.
+// clip menu > audio channels & pan
 static void testAudioChannelsDialog(EditorHarness& h, const QString& dir) {
     const QString lav = writeFloatWav(dir + "/lav.wav", 48000, 3.0, [](double t) {
         return static_cast<float>(0.25 * std::sin(2.0 * 3.14159265358979 * 400.0 * t));
@@ -8212,7 +8213,7 @@ static void testAudioChannelsDialog(EditorHarness& h, const QString& dir) {
     pass("Audio Channels & Pan: fill left/right, swap, mono and clip pan");
 }
 
-// Remove Silence: jump cuts on a linked video + audio pair, in sync.
+// remove silence: jump cuts on a linked video + audio pair, in sync
 static void testRemoveSilence(EditorHarness& h, const QString& dir, const Media& media) {
     const QString talk = writeFloatWav(dir + "/talk.wav", 48000, 5.0, [](double t) {
         const bool speaking = t < 1.0 || (t >= 2.0 && t < 3.0) || (t >= 3.2 && t < 4.0);
@@ -8257,7 +8258,7 @@ static void testRemoveSilence(EditorHarness& h, const QString& dir, const Media&
     pass("Remove Silence: quiet stretches cut out, picture and sound in sync");
 }
 
-// Auto Duck Under Dialogue: music volume keyframes wherever the dialogue speaks.
+// auto duck under dialogue: music volume keyframes wherever the dialogue speaks
 static void testAutoDuckEditor(EditorHarness& h, const QString& dir) {
     const QString voice = writeFloatWav(dir + "/duck_voice.wav", 48000, 5.0, [](double t) {
         const bool speaking = (t >= 1.0 && t < 2.0) || (t >= 3.0 && t < 3.5);
@@ -8304,7 +8305,7 @@ static void testAutoDuckEditor(EditorHarness& h, const QString& dir) {
     pass("Auto Duck: music ducked under the dialogue with volume keyframes");
 }
 
-// Track Select Forward (A) and Backward (Shift+A) tools.
+// track select forward (A) and backward (Shift+A) tools
 static void testTrackSelectTools(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "ta", 0.0, 2.0, 0.0));
@@ -8355,7 +8356,7 @@ static void testTrackSelectTools(EditorHarness& h, const QString& dir, const Med
     pass("Track Select Forward / Backward tools: select from a point on, Shift for one track, move together");
 }
 
-// Hand and Zoom tools, Paste Insert, Extend Edit, Alt+Up / Alt+Down.
+// hand and zoom tools, paste insert, extend edit, Alt+Up / Alt+Down
 static void testEditingBasicsMore(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "ea", 0.0, 2.0, 0.0));
@@ -8376,7 +8377,7 @@ static void testEditingBasicsMore(EditorHarness& h, const QString& dir, const Me
         return c ? c->timelineStart + c->sourceDuration : -1.0;
     };
 
-    // Zoom tool: click doubles the scale, Alt-click halves it.
+    // zoom tool: click doubles the scale, alt-click halves it
     auto* zoom = h.window().findChild<QAction*>("zoomToolAction");
     auto* hand = h.window().findChild<QAction*>("handToolAction");
     CHECK(zoom && hand && ShortcutManager::instance().displayText("tool.hand") == "H" &&
@@ -8394,7 +8395,7 @@ static void testEditingBasicsMore(EditorHarness& h, const QString& dir, const Me
     h.pump(40);
     CHECK(std::abs(zoomedIn - before * 2.0) < 1e-6 && std::abs(tl->scale() - before) < 1e-6,
           "Zoom tool: click zooms in 2x, Alt-click zooms back out");
-    // Hand tool: dragging moves the view.
+    // hand tool: dragging moves the view
     tl->zoomAt(8.0, h.timeX(0.0));
     h.pump(80);
     QScrollArea* area = nullptr;
@@ -8413,7 +8414,7 @@ static void testEditingBasicsMore(EditorHarness& h, const QString& dir, const Me
     tl->zoomFit(900);
     h.pump(40);
 
-    // Paste Insert: copy ec, insert at 1.0 s inside ea.
+    // paste insert: copy ec, insert at 1.0 s inside ea
     h.selectClip(0, 2);
     h.editCommand("copy");
     h.scrub(1.0);
@@ -8428,7 +8429,7 @@ static void testEditingBasicsMore(EditorHarness& h, const QString& dir, const Me
     h.pump(20);
     CHECK(tracks[0].clips.size() == 3 && std::abs(startOf("eb") - 2.0) < 1e-6, "undo restores the sequence");
 
-    // Extend Edit: ec's end to 8.0 s; its start to 4.5 s (media from 1.0 s allows it).
+    // extend edit: ec's end to 8.0 s; its start to 4.5 s (media from 1.0 s allows it)
     h.selectClip(0, 2);
     h.scrub(8.0);
     h.extendEdit();
@@ -8455,7 +8456,7 @@ static void testEditingBasicsMore(EditorHarness& h, const QString& dir, const Me
     pass("Hand and Zoom tools, Paste Insert, Extend Edit, move a track up / down");
 }
 
-// Export presets and chapters from markers; markers as CSV.
+// export presets and chapters from markers; markers as csv
 static void testExportPresetsAndChapters(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v = track(1);
     v.clips.push_back(clip(media.tone, "p", 0.0, 4.0, 0.0));
@@ -8521,7 +8522,7 @@ static void testExportPresetsAndChapters(EditorHarness& h, const QString& dir, c
     pass("Export presets, chapters from markers and markers as CSV");
 }
 
-// Duplicate frame markers, Delete Empty Tracks, Shift-snapping playhead.
+// duplicate frame markers, delete empty tracks, shift-snapping playhead
 static void testDuplicatesAndTracks(EditorHarness& h, const QString& dir, const Media& media) {
     TimelineTrack v1 = track(1);
     v1.clips.push_back(clip(media.tone, "u1", 0.0, 3.0, 0.0));
@@ -8578,7 +8579,7 @@ static void testDuplicatesAndTracks(EditorHarness& h, const QString& dir, const 
         CHECK(Project::instance().getTracks().size() == 4, "undo restores them");
     }
 
-    // Shift-drag on the ruler snaps the playhead to the cut at 4.0 s.
+    // shift-drag on the ruler snaps the playhead to the cut at 4.0 s
     const QPoint from(h.timeX(1.0), 10);
     const QPoint nearCut(h.timeX(4.0) + 3, 10);
     h.drag(tl, from, nearCut, Qt::ShiftModifier);
@@ -8600,7 +8601,7 @@ static void testDeNoiseEditor(EditorHarness& h, const QString& dir, const Media&
     std::vector<double> voice(static_cast<size_t>(6 * kRate));
     for (size_t f = 0; f < voice.size(); ++f) voice[f] = voiceAt(static_cast<double>(f) / kRate);
     uint32_t seed = 99;
-    const auto noise = [&seed]() { // uniform white noise, RMS 0.01 (-40 dBFS)
+    const auto noise = [&seed]() { // uniform white noise, rms 0.01 (-40 dBFS)
         seed = seed * 1664525u + 1013904223u;
         return (static_cast<double>(seed) / 4294967296.0 * 2.0 - 1.0) * 0.01 * std::sqrt(3.0);
     };
@@ -8651,8 +8652,8 @@ static void testDeNoiseEditor(EditorHarness& h, const QString& dir, const Media&
     const AudioBusConfig buses = h.audibleBuses();
     CHECK(buses.trackEffects.size() > 1 && buses.trackEffects[1] == tracks[1].audioEffects, "playback runs DeNoise on the track");
 
-    // Pause noise and voice level (left channel), and the voice's offset
-    // from where it belongs (cross-correlation with the clean voice).
+    // pause noise and voice level (left channel), and the voice's offset
+    // from where it belongs (cross-correlation with the clean voice)
     const auto windowRms = [](const float* stereo, size_t frames, double from, double to) {
         double sum = 0.0;
         size_t count = 0;
@@ -8803,7 +8804,7 @@ static void checkMotionLayout(EditorHarness& h, QDockWidget* dock, MotionPanel* 
     CHECK(Project::instance().toJson() == project && panel->selectedKeys() == selected,
           "resizing and restyling preserve the edit and key selection");
 
-    // A long clip, wider pixel values, and the longer non-uniform scale label.
+    // a long clip, wider pixel values, and the longer non-uniform scale label
     ClipTransform longClip;
     longClip.uniformScale = false;
     longClip.values[ClipTransform::PositionX] = -0.625;
@@ -8816,7 +8817,7 @@ static void checkMotionLayout(EditorHarness& h, QDockWidget* dock, MotionPanel* 
     h.pump(40);
     CHECK(Project::instance().toJson() == project, "displaying another transform does not edit the project");
 
-    // Click through the viewport, not just a programmatic button activation.
+    // click through the viewport, not just a programmatic button activation
     const auto press = [&](const char* id) {
         auto* button = panel->findChild<QToolButton*>(id);
         CHECK(button && button->isEnabled(), "keyframe action is available");
@@ -8878,7 +8879,7 @@ static void testKeyframeInterpolationEditor(EditorHarness& h, const QString& dir
         if (index < 0 || !now.describe(static_cast<size_t>(index), command)) return QString("?");
         return QString::fromLatin1(AnimationCurve::commandName(command));
     };
-    // 0.5 (centre) at 0 s, 0.75 at 2 s.
+    // 0.5 (centre) at 0 s, 0.75 at 2 s
     stopwatch->click();
     h.pump(20);
     h.scrub(2.0);
@@ -8933,7 +8934,7 @@ static void testKeyframeInterpolationEditor(EditorHarness& h, const QString& dir
               std::abs(quarter - 0.5390625) < 1e-9,
           "Ease Out on the first keyframe: an S-curve (0.625 half-way, 0.5391 at a quarter), the Ease In kept");
 
-    // Drag the 2 s keyframe to the playhead at 3 s: it snaps there exactly.
+    // drag the 2 s keyframe to the playhead at 3 s: it snaps there exactly
     h.scrub(3.0);
     h.pump(30);
     h.drag(lane, panel->lanePoint(ClipTransform::PositionX, 2.0), panel->lanePoint(ClipTransform::PositionX, 3.0) + QPoint(3, 0));
@@ -8953,7 +8954,7 @@ static void testKeyframeInterpolationEditor(EditorHarness& h, const QString& dir
     CHECK(interpolationOf(0.0) == "Ease Out" && interpolationOf(3.0) == "Ease In" && std::abs(curve().evaluate(1.5) - 0.625) < 1e-9,
           "Ease Out and Ease In survive saving and reopening");
 
-    // Ctrl-click both keyframes, Hold on both from the menu.
+    // ctrl-click both keyframes, hold on both from the menu
     h.click(lane, panel->lanePoint(ClipTransform::PositionX, 0.0));
     h.clickWith(lane, panel->lanePoint(ClipTransform::PositionX, 3.0), Qt::ControlModifier);
     h.pump(20);
@@ -8965,7 +8966,7 @@ static void testKeyframeInterpolationEditor(EditorHarness& h, const QString& dir
     CHECK(interpolationOf(0.0) == "Hold" && interpolationOf(3.0) == "Hold" && std::abs(curve().evaluate(2.9) - 0.5) < 1e-9,
           "Hold on both: the value stays at 0.5 until the next keyframe");
 
-    // Delete removes the selected keyframe; undo brings it back.
+    // delete removes the selected keyframe; undo brings it back
     h.click(lane, panel->lanePoint(ClipTransform::PositionX, 3.0));
     h.keyPress(lane, Qt::Key_Delete);
     h.pump(30);
@@ -8977,7 +8978,7 @@ static void testKeyframeInterpolationEditor(EditorHarness& h, const QString& dir
     h.pump(30);
     CHECK(interpolationOf(0.0) == "Ease Out" && interpolationOf(3.0) == "Ease In", "undo restores Ease Out and Ease In");
 
-    // Exercise all layout widths with keys in several lanes.
+    // exercise all layout widths with keys in several lanes
     {
         ProjectClip& anim = Project::instance().getTracks()[0].clips[0];
         AnimationCurve& scale = anim.transform.curves[ClipTransform::Scale];
@@ -9149,7 +9150,7 @@ static void testEditingWorkflow(EditorHarness& h, const QString& dir, const Medi
     auto& sm = ShortcutManager::instance();
     const auto original = sm.getShortcut("view.commands");
     sm.setShortcut("view.commands", QKeySequence("Ctrl+Alt+F9"));
-    sm.saveToSettings(); // Preferences publishes changes when the user saves them.
+    sm.saveToSettings(); // preferences publishes changes when the user saves them
     CHECK(find->text().contains(sm.displayText("view.commands")) && find->defaultAction()->shortcut() == sm.getShortcut("view.commands"),
           "command search follows rebindings");
     sm.setShortcut("view.commands", QKeySequence());
@@ -9411,8 +9412,8 @@ static void testEffectWorkflow(EditorHarness& h, const QString& dir, const Media
     h.keyPress(query, Qt::Key_Return);
     h.pump(80);
     CHECK(tracks[0].clips[0].effects.size() == 1 && tracks[1].clips[0].effects.empty(), "Enter targets selection, not the top composited clip");
-    // Inspecting or changing an effect under opaque footage must not
-    // temporarily replace the front clip's stack until the next seek.
+    // inspecting or changing an effect under opaque footage must not
+    // temporarily replace the front clip's stack until the next seek
     const auto topAfter = maskmodes::render(h, QSize(320, 180));
     CHECK(topBefore.valid() && topAfter.valid() && topAfter.rgba == topBefore.rgba,
           "the opaque upper clip keeps its own render when the lower clip is edited");
@@ -9523,7 +9524,7 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     };
     h.pump(150);
 
-    // Track name: double-click the header name, type, Enter. Esc cancels.
+    // track name: double-click the header name, type, enter. esc cancels
     const std::string oldName = tracks[0].name;
     h.doubleClick(tl, h.trackNamePoint(0));
     auto* editor = tl->findChild<QLineEdit*>("trackRenameEditor");
@@ -9548,15 +9549,15 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     }
     CHECK(Project::instance().getTracks()[0].name == "Interview" && !tl->renamingTrack(), "Esc cancels the rename");
 
-    // Track colour: the header strip and the clips without a label of their own.
+    // track colour: the header strip and the clips without a label of their own
     h.setTrackColor(0, "#29D698");
     CHECK(Project::instance().getTracks()[0].color == "#29D698", "track colour set");
     h.pump(100);
     tl->setSelection({}, std::string());
     const Timeline::Thumbnails thumbnailMode = tl->thumbnailMode();
     const QRect wRect = tl->clipRect(0, Project::instance().getTracks()[0].clips[1]);
-    // Without thumbnails the body is a tint of the colour; with them, the
-    // name band at the top carries it.
+    // without thumbnails the body is a tint of the colour; with them, the
+    // name band at the top carries it
     tl->setThumbnailMode(Timeline::Thumbnails::Off);
     tl->repaint();
     const QColor body = tl->grab().toImage().pixelColor(wRect.center().x(), wRect.bottom() - 3);
@@ -9569,7 +9570,7 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     CHECK(body.green() > body.red() + 15 && body.green() > body.blue(), "clips take the track colour");
     CHECK(band.green() > band.red() + 30 && band.green() > band.blue(), "with thumbnails, the name band shows the colour");
 
-    // Clip labels apply to the selection (with its linked partner).
+    // clip labels apply to the selection (with its linked partner)
     h.click(tl, h.clipPoint(0, 0));
     h.pump(50);
     h.setClipLabel("#F76FA4");
@@ -9583,7 +9584,7 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     h.redoAction()->trigger();
     h.pump(50);
 
-    // Markers: M adds a numbered one; M on it opens the dialog.
+    // markers: M adds a numbered one; M on it opens the dialog
     h.addMarker(1.0);
     h.addMarker(2.5);
     auto& markers = Project::instance().getMarkers();
@@ -9614,7 +9615,7 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     h.jumpToMarker(-1);
     CHECK(std::abs(h.playhead() - 1.0) < 1e-6, "previous marker");
 
-    // Drag a marker on the ruler (Ctrl: no snapping); click jumps to it.
+    // drag a marker on the ruler (ctrl: no snapping); click jumps to it
     const QPoint from = h.markerPoint(markers[1]);
     const QPoint to(h.timeX(3.5), from.y());
     h.drag(tl, from, to, Qt::ControlModifier);
@@ -9635,7 +9636,7 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     h.pump(50);
     CHECK(Project::instance().getMarkers().size() == 2, "undo restores the marker");
 
-    // Mask colours cycle; a copy gets its own; the colour can be changed.
+    // mask colours cycle; a copy gets its own; the colour can be changed
     h.selectClip(0, 0);
     h.addMask(MaskShapeType::Rectangle, 0.3, 0.5, 0.5, 1.0);
     h.addMask(MaskShapeType::Ellipse, 0.7, 0.5, 0.4, 0.6);
@@ -9650,7 +9651,7 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     h.pump(50);
     CHECK(findClip("v")->masks.back().color != "#3C3CFF", "undo restores the mask colour");
 
-    // Effects can be renamed; Active Effects shows the name.
+    // effects can be renamed; active effects shows the name
     h.selectClip(0, 0);
     h.applyEffect("solarize");
     h.pump(100);
@@ -9673,7 +9674,7 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     CHECK(findClip("v")->effects.back().name == "Glow Pass" && h.activeEffectsText().contains("Glow Pass →"),
         qPrintable("renamed effect listed by its name: " + h.activeEffectsText()));
 
-    // Everything survives save and reopen.
+    // everything survives save and reopen
     const QString path = dir + "/names_saved.json";
     CHECK(Project::instance().save(path.toStdString()), "save");
     CHECK(h.openProject(path), "reopen");
@@ -9684,7 +9685,7 @@ static void testNamesColorsMarkers(EditorHarness& h, const QString& dir, const M
     CHECK(Project::instance().getMarkers().size() == 2 && Project::instance().getMarkers()[0].name == "Intro" &&
           Project::instance().getMarkers()[0].color == "#EDA63B", "markers reopened");
 
-    // Opt-in screenshots of the timeline and the Masks panel.
+    // opt-in screenshots of the timeline and the masks panel
     const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
     if (!shots.isEmpty()) {
         QDir().mkpath(shots);
@@ -9773,7 +9774,7 @@ static void testScanEstimates() {
     pass("scan gaps: bounded source-time estimates, contours, provenance, no trailing ghosts");
 }
 
-// Z_SCAN_REFERENCE: the Ultralytics bus test photo, 810 × 1080.
+// Z_SCAN_REFERENCE: the ultralytics bus test photo, 810 × 1080
 static void testOccludedSubject(EditorHarness& h, const QString& dir, const QString& source) {
     const QString video = dir + "/occluded.mp4";
     CHECK(ffmpeg({"-loop", "1", "-framerate", "25", "-i", source,
@@ -10028,8 +10029,8 @@ static void testModelClasses(EditorHarness& h, const QStringList& paths) {
         CHECK(ready, "opening Detect or switching model activates the named class list without clicking Load");
         if (!ready) continue;
         CHECK(classes->isVisible() && classes->height() >= 150, "class checklist has room to display rows");
-        // A fixed-shape export (images[1,3,640,640]) only runs at its own size:
-        // the resolution menu must not offer sizes that cannot work.
+        // a fixed-shape export (images[1,3,640,640]) only runs at its own size:
+        // the resolution menu must not offer sizes that cannot work
         if (auto* sizes = h.window().findChild<QComboBox*>("yoloInputSize")) {
             const auto& dims = tensorInfo.inputs.front().dimensions;
             const auto numeric = [](const std::string& d) {
@@ -10079,7 +10080,7 @@ static void testModelClasses(EditorHarness& h, const QStringList& paths) {
     pass("testModelClasses");
 }
 
-// Opt-in offline benchmark, independent of the playback or export clock.
+// opt-in offline benchmark, independent of the playback or export clock
 static int benchmarkSubjects(const QString& source, const QString& output) {
     QFile file(output);
     if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return 2;
@@ -10186,10 +10187,10 @@ int main(int argc, char** argv) {
         std::printf("[FAIL] Could not create the editor fixtures. Check free space and FFmpeg with libx264 on PATH.\n");
         return 1;
     }
-    // Start from an empty recovery folder (this test's own app data).
+    // start from an empty recovery folder (this test's own app data)
     QDir(RecoveryManager::defaultDirectory()).removeRecursively();
 
-    // Z_EDITOR_TESTS=recovery,autosave,... runs a subset (default: all).
+    // Z_EDITOR_TESTS=recovery,autosave,... runs a subset (default: all)
     const QStringList only = qEnvironmentVariable("Z_EDITOR_TESTS").split(',', Qt::SkipEmptyParts);
     auto wants = [&](const char* name) { return only.isEmpty() || only.contains(QString::fromLatin1(name)); };
 
@@ -10205,8 +10206,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Crash a child editor first, so this process's window starts with a
-    // session to recover.
+    // crash a child editor first, so this process's window starts with a
+    // session to recover
     const QString crashDir = dir + "/crash";
     QDir().mkpath(crashDir);
     const QString crashProject = standardProject(dir, media);
@@ -10397,6 +10398,9 @@ int main(int argc, char** argv) {
     CHECK(ThumbnailCache::instance().waitIdle(5000) && WaveformCache::instance().waitIdle(5000),
           "media workers become idle when the window closes");
     CHECK(temp.remove(), "editor shutdown releases the temporary project and media");
+    shutdownEngines();
+    shutdownEngines();
+    CHECK(VideoEngine::instance().awakeDecoderCount() == 0, "engine shutdown closes every decoder and can run twice");
     std::printf(failures == 0 ? "[PASS] Editor tests\n" : "[FAIL] Editor tests: %d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

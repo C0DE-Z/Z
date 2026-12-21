@@ -16,10 +16,10 @@ class QMimeData;
 class MediaPool : public QWidget {
     Q_OBJECT
 public:
-    // The mime type of a media item dragged from the bin (its id as UTF-8).
+    // the mime type of a media item dragged from the bin (its id as utf-8)
     static constexpr const char* kMediaMime = "application/x-z-media";
 
-    // Project bin, empty monitor and timeline accept the same video formats.
+    // project bin, empty monitor and timeline accept the same video formats
     static QStringList droppedVideos(const QMimeData* data);
 
     struct Entry {
@@ -35,7 +35,7 @@ public:
 
     explicit MediaPool(QWidget* parent = nullptr);
     void setEntries(const std::vector<Entry>& entries);
-    // Selects the item without emitting signals.
+    // selects the item without emitting signals
     void selectMedia(const QString& id);
     QString currentMediaId() const;
     void clearMedia();
@@ -45,11 +45,11 @@ public:
 
 signals:
     void mediaSelected(const QString& id);
-    // Double-click or Enter: open in the Source Monitor.
+    // double-click or enter: open in the source monitor
     void mediaActivated(const QString& id);
     void filesDropped(const QStringList& paths);
     void importRequested();
-    // Right-click "Remove Unused" (media no clip uses).
+    // right-click "Remove Unused" (media no clip uses)
     void removeUnusedRequested();
 
 protected:

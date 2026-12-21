@@ -12,8 +12,22 @@ endif()
 
 project(z VERSION 1.1.28 LANGUAGES CXX)
 
+# single config generators build with no optimization at all unless a type is given
+get_property(Z_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT Z_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Debug, Release, RelWithDebInfo or MinSizeRel" FORCE)
+    message(STATUS "No build type given, using Release")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# bug hunting builds with gcc or clang, e.g. -DZ_SANITIZE=address,undefined
+set(Z_SANITIZE "" CACHE STRING "Sanitizers to build everything with, for example address,undefined")
+if(Z_SANITIZE AND NOT MSVC)
+    add_compile_options(-fsanitize=${Z_SANITIZE} -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=${Z_SANITIZE})
+endif()
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
@@ -25,9 +39,9 @@ include(Platform)
 
 include(Dependencies)
 
-# Keep region detection available without OpenCV DNN.
+# keep region detection available without OpenCV dnn
 find_package(OpenCV QUIET COMPONENTS core dnn imgproc)
-# OpenCV 5 moved contour geometry and feature tracking into separate modules.
+# OpenCV 5 moved contour geometry and feature tracking into separate modules
 if(OpenCV_FOUND AND TARGET opencv_geometry)
     list(APPEND OpenCV_LIBS opencv_geometry)
 endif()
@@ -109,6 +123,8 @@ set(Z_SOURCES
 
 set(Z_HEADERS
     src/core/logging.h
+    src/core/apppaths.h
+    src/core/utf8path.h
     src/core/keyframe.h
     src/core/maskpath.h
     src/core/project.h
@@ -150,6 +166,8 @@ set(Z_HEADERS
     src/engine/stabilizer.h
     src/engine/lut.h
     src/engine/ffmpeglock.h
+    src/engine/framepool.h
+    src/engine/shutdown.h
     src/engine/loudness.h
     src/engine/audiofx.h
     src/core/audioeffects.h
@@ -180,6 +198,12 @@ set(Z_HEADERS
 
 if(APPLE)
     add_executable(z MACOSX_BUNDLE ${Z_SOURCES} ${Z_HEADERS})
+    set_target_properties(z PROPERTIES
+        MACOSX_BUNDLE_BUNDLE_NAME "Z"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "dev.codezey.z"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    )
 else()
     add_executable(z ${Z_SOURCES} ${Z_HEADERS})
 endif()
@@ -187,7 +211,7 @@ endif()
 target_include_directories(z PRIVATE src)
 target_compile_definitions(z PRIVATE Z_APP_VERSION="${PROJECT_VERSION}")
 
-# Windowed release builds still log to disk.
+# windowed release builds still log to disk
 option(Z_DEVELOPER_BUILD "Developer build: show a console window with logs" ON)
 if(Z_DEVELOPER_BUILD)
     target_compile_definitions(z PRIVATE Z_DEVELOPER_BUILD=1)
@@ -195,7 +219,7 @@ elseif(WIN32)
     set_target_properties(z PROPERTIES WIN32_EXECUTABLE ON)
 endif()
 
-# Keep labels out of the numeric version used for update checks.
+# keep labels out of the numeric version used for update checks
 set(Z_BUILD_LABEL "" CACHE STRING "Build label shown next to the version; empty for releases")
 if(Z_BUILD_LABEL)
     target_compile_definitions(z PRIVATE Z_BUILD_LABEL="${Z_BUILD_LABEL}")
@@ -203,7 +227,7 @@ endif()
 
 include(CompilerOptions)
 
-# Private lossless frame store. Use Qt compression on systems without zstd.
+# private lossless frame store. use qt compression on systems without zstd
 add_library(z_stack_preview STATIC src/engine/stackpreview.cpp src/engine/stackpreview.h)
 target_include_directories(z_stack_preview PUBLIC src)
 target_link_libraries(z_stack_preview PUBLIC Qt6::Core Qt6::Gui)
@@ -247,24 +271,49 @@ set_target_properties(z PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
-# A source build needs the same effect library as the installed editor,
-# including when a shader changes without relinking the C++ executable.
+# a source build needs the same effect library as the installed editor,
+# including when a shader changes without relinking the C++ executable
 function(z_stage_plugins bundle target)
     if(CMAKE_VERSION VERSION_LESS 3.26)
         set(copy_command copy_directory)
     else()
         set(copy_command copy_directory_if_different)
     endif()
+    # only code may sit next to the executable in a mac bundle or signing fails
+    get_target_property(is_bundle ${target} MACOSX_BUNDLE)
+    if(APPLE AND is_bundle)
+        set(destination "$<TARGET_BUNDLE_CONTENT_DIR:${target}>/Resources/plugins")
+    else()
+        set(destination "$<TARGET_FILE_DIR:${target}>/plugins")
+    endif()
     add_custom_target(${bundle}
         COMMAND ${CMAKE_COMMAND} -E ${copy_command}
-            "${CMAKE_SOURCE_DIR}/plugins" "$<TARGET_FILE_DIR:${target}>/plugins"
+            "${CMAKE_SOURCE_DIR}/plugins" "${destination}"
         COMMENT "Staging Z shader library for ${target}"
         VERBATIM)
     add_dependencies(${target} ${bundle})
 endfunction()
 z_stage_plugins(z_app_plugins z)
 
-# Packaging builds disable test and benchmark targets.
+# cmake --install lays the app out the way each platform expects.
+# src/core/apppaths.h looks for the shaders in these same places
+include(GNUInstallDirs)
+if(APPLE)
+    # the staged shaders already sit in the bundle's resources
+    install(TARGETS z BUNDLE DESTINATION .)
+    install(FILES LICENSE DESTINATION z.app/Contents/Resources)
+elseif(WIN32)
+    install(TARGETS z RUNTIME DESTINATION .)
+    install(DIRECTORY plugins/ DESTINATION plugins)
+    install(FILES LICENSE DESTINATION . RENAME LICENSE.txt)
+else()
+    install(TARGETS z RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY plugins/ DESTINATION ${CMAKE_INSTALL_DATADIR}/z/plugins)
+    install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/z)
+    install(FILES installer/z.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+endif()
+
+# packaging builds disable test and benchmark targets
 option(Z_BUILD_TESTS "Build the unit tests, editor tests and benchmarks" ON)
 if(Z_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     enable_testing()

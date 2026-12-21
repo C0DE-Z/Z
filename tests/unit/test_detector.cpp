@@ -1,5 +1,6 @@
 #include "engine/detector.h"
 #include "engine/yolomodel.h"
+#include "core/utf8path.h"
 
 #include <cstdio>
 #include <fstream>
@@ -84,17 +85,17 @@ bool testMaskGeometry() {
     return true;
 }
 
-// Clip after padding so the frame edge does not become a border.
+// clip after padding so the frame edge does not become a border
 bool testMaskGeometryEdges() {
     const auto at = [](const std::vector<uint8_t>& mask, int x, int y) { return int(mask[size_t(y) * 64u + size_t(x)]); };
     const DetectionBox centre{.label = "person", .confidence = 0.9f, .x = 0.25f, .y = 0.25f, .w = 0.25f, .h = 0.25f};
 
-    // A 3 px border is exactly three pixels: columns 16, 17 and 18.
+    // a 3 px border is exactly three pixels: columns 16, 17 and 18
     const auto border = Detector::buildMaskFromBoxes(64, 64, {centre}, 0.0f, DetectionShape::Outline, 3.0f);
     if (!expect(at(border, 16, 24) == 255 && at(border, 18, 24) == 255, "border covers its width")) return false;
     if (!expect(at(border, 19, 24) == 0 && at(border, 15, 24) == 0, "border is not one pixel too wide")) return false;
 
-    // Feather softens both sides of a border without fading the border itself.
+    // feather softens both sides of a border without fading the border itself
     const auto soft = Detector::buildMaskFromBoxes(64, 64, {centre}, 8.0f, DetectionShape::Outline, 2.0f);
     if (!expect(at(soft, 16, 24) == 255 && at(soft, 17, 24) == 255, "feathered border keeps a solid band")) return false;
     if (!expect(at(soft, 12, 24) > 100 && at(soft, 12, 24) < 180, "feather ramps outside the box")) return false;
@@ -102,8 +103,8 @@ bool testMaskGeometryEdges() {
     if (!expect(at(soft, 7, 24) == 0, "feather ends after its width")) return false;
     if (!expect(at(soft, 24, 24) < at(soft, 19, 24), "feather keeps falling towards the box centre")) return false;
 
-    // Padding pushes this box 5 px past the left frame edge: its left border is
-    // off-frame, not redrawn along column 0.
+    // padding pushes this box 5 px past the left frame edge: its left border is
+    // off-frame, not redrawn along column 0
     const DetectionBox left{.label = "person", .confidence = 0.9f, .x = 0.0f, .y = 0.25f, .w = 0.25f, .h = 0.25f};
     const auto cut = Detector::buildMaskFromBoxes(64, 64, {left}, 0.0f, DetectionShape::Outline, 3.0f, 5.0f);
     if (!expect(at(cut, 0, 24) == 0 && at(cut, 1, 24) == 0, "off-frame border is not drawn at the frame edge")) return false;
@@ -111,16 +112,16 @@ bool testMaskGeometryEdges() {
     const auto filled = Detector::buildMaskFromBoxes(64, 64, {left}, 4.0f, DetectionShape::Rectangle, 3.0f, 5.0f);
     if (!expect(at(filled, 0, 24) == 255, "feathered box does not fade where it leaves the frame")) return false;
     const auto ellipse = Detector::buildMaskFromBoxes(64, 64, {left}, 0.0f, DetectionShape::Ellipse, 3.0f, 5.0f);
-    // Padded box spans x -5..21: the ellipse is centred at x=7.5 (not squeezed
-    // into 0..21), so it still covers this pixel near the frame edge.
+    // padded box spans x -5..21: the ellipse is centred at x=7.5 (not squeezed
+    // into 0..21), so it still covers this pixel near the frame edge
     if (!expect(at(ellipse, 0, 30) == 255, "padded ellipse keeps its centre at the frame edge")) return false;
 
-    // The tracer ends at the padded box, not inside it.
+    // the tracer ends at the padded box, not inside it
     const auto tracer = Detector::buildMaskFromBoxes(64, 64, {centre}, 0.0f, DetectionShape::EspLine, 3.0f, 5.0f);
     if (!expect(at(tracer, 24, 15) == 0, "tracer stops at the padded border")) return false;
     if (!expect(at(tracer, 27, 6) == 255, "tracer still reaches the padded box")) return false;
 
-    // Padding also grows a silhouette.
+    // padding also grows a silhouette
     DetectionBox silhouette = centre;
     silhouette.outlineIsSemantic = true;
     silhouette.outline = {{0.375f, 0.25f}, {0.5f, 0.375f}, {0.375f, 0.5f}, {0.25f, 0.375f}};
@@ -133,12 +134,12 @@ bool testMaskGeometryEdges() {
     return true;
 }
 
-// Compare against a direct per-pixel polygon and edge distance reference.
+// compare against a direct per-pixel polygon and edge distance reference
 bool testSilhouetteMatchesReference() {
     constexpr int kSize = 200;
     DetectionBox subject{.label = "person", .confidence = 0.9f, .x = 0.2f, .y = 0.15f, .w = 0.6f, .h = 0.7f};
     subject.outlineIsSemantic = true;
-    // Irregular, partly concave 14-point outline inside the box.
+    // irregular, partly concave 14-point outline inside the box
     const float points[][2] = {{0.50f, 0.15f}, {0.58f, 0.30f}, {0.78f, 0.32f}, {0.64f, 0.46f}, {0.80f, 0.70f},
                                {0.60f, 0.62f}, {0.52f, 0.85f}, {0.44f, 0.63f}, {0.21f, 0.74f}, {0.36f, 0.50f},
                                {0.22f, 0.31f}, {0.41f, 0.33f}, {0.47f, 0.22f}, {0.49f, 0.18f}};
@@ -194,8 +195,8 @@ bool testSilhouetteMatchesReference() {
         const double meanError = errorSum / (kSize * kSize);
         std::cout << "  silhouette feather " << c.feather << " padding " << c.padding << ": mean error " << meanError
                   << " levels, worst " << worst << ", coverage mismatch " << coverageMismatch << " of " << covered << "\n";
-        // Distances to pixel centres differ from distances to the outline by
-        // up to about a pixel at sub-pixel spikes; only ramp pixels may differ.
+        // distances to pixel centres differ from distances to the outline by
+        // up to about a pixel at sub-pixel spikes; only ramp pixels may differ
         if (!expect(meanError <= 1.0, "silhouette matte matches the per-pixel reference")) return false;
         if (!expect(coverageMismatch <= covered / 50, "silhouette coverage matches the reference")) return false;
         const int tolerance = c.feather > 0.0f ? static_cast<int>(1.5f * 255.0f / c.feather) + 2 : 0;
@@ -422,8 +423,8 @@ bool testOptionalYoloModel(
         return false;
     }
     if (recoveryInputSize > 0) {
-        // The probe size failed on a dynamic model: the same call retried at
-        // the automatic size and says so; the failing size is not retried.
+        // the probe size failed on a dynamic model: the same call retried at
+        // the automatic size and says so; the failing size is not retried
         if (!expect(detector.status().find("failed for this model") != std::string::npos &&
                     detector.yoloInputSize() == automaticInputSize,
                 "a failing explicit size should fall back to the automatic size, got: " + detector.status())) {
@@ -463,8 +464,8 @@ bool testOptionalYoloModel(
 
         const auto info = YoloModel::inspect(modelPath);
         if (info.task == "segment" && expectedLabel) {
-            // A successful forward pass can still return scrambled labels and
-            // coefficients. Check the expected object on both backend paths.
+            // a successful forward pass can still return scrambled labels and
+            // coefficients. check the expected object on both backend paths
             for (const bool accelerate : {true, false}) {
                 detector.setPreferOpenCL(accelerate);
                 const auto boxes = detector.detectFrame(referenceFrame);
@@ -566,11 +567,11 @@ bool testOptionalYoloModel(
 #endif
 
 bool testYoloInputSizePolicy() {
-    // Fixed-shape exports (images[1,3,640,640]) only run at their own size.
+    // fixed-shape exports (images[1,3,640,640]) only run at their own size
     if (!expect(Detector::resolveYoloInputSize(0, 640, true) == 640, "automatic uses the fixed size")) return false;
     if (!expect(Detector::resolveYoloInputSize(1280, 640, true) == 640, "a fixed model ignores 1280 px")) return false;
     if (!expect(Detector::resolveYoloInputSize(960, 640, true) == 640, "a fixed model ignores 960 px")) return false;
-    // Dynamic exports accept 320-1536 px in multiples of 32.
+    // dynamic exports accept 320-1536 px in multiples of 32
     if (!expect(Detector::resolveYoloInputSize(0, 640, false) == 640, "automatic dynamic size")) return false;
     if (!expect(Detector::resolveYoloInputSize(1280, 640, false) == 1280, "dynamic 1280 px")) return false;
     if (!expect(Detector::resolveYoloInputSize(1000, 640, false) == 992, "rounded down to a multiple of 32")) return false;
@@ -581,7 +582,7 @@ bool testYoloInputSizePolicy() {
     return true;
 }
 
-// Protobuf helpers to write a minimal ONNX ModelProto for metadata tests.
+// protobuf helpers to write a minimal onnx ModelProto for metadata tests
 void putVarint(std::string& out, uint64_t value) {
     while (value >= 0x80) {
         out += static_cast<char>((value & 0x7F) | 0x80);
@@ -607,9 +608,39 @@ std::string writeFakeOnnx(const std::string& name, const std::vector<std::pair<s
     putBytes(model, 2, "pytorch");
     putBytes(model, 7, std::string(200000, '\x01')); // stand-in graph, skipped by length
     for (const auto& [key, value] : metadata) putBytes(model, 14, metadataEntry(key, value));
-    const std::string path = (std::filesystem::temp_directory_path() / name).string();
-    std::ofstream(path, std::ios::binary) << model;
-    return path;
+    // the engine takes utf-8 paths, so hand one back whatever the code page is
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / utf8Path(name);
+    std::ofstream(file, std::ios::binary) << model;
+    return utf8String(file);
+}
+
+// models are kept under the user profile, and plenty of profiles arent ascii
+bool testModelUnderNonAsciiFolder() {
+    const std::string folderName = "z_t\xC3\xA9st_\xE6\xA8\xA1\xE5\x9E\x8B";
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / utf8Path(folderName);
+    std::filesystem::create_directories(folder);
+    const std::string model = writeFakeOnnx(folderName + "/mod\xC3\xA8le.onnx", {});
+    {
+        std::ofstream sidecar(folder / utf8Path("mod\xC3\xA8le.names"));
+        sidecar << "gate\n";
+    }
+    const YoloModelInfo info = YoloModel::inspect(model);
+    bool ok = expect(info.readable && info.validOnnx, "a model under a non-ASCII folder is read");
+    ok = ok && expect(info.classNames == std::vector<std::string>({"gate"}) && info.classSource == "mod\xC3\xA8le.names",
+                      "its .names sidecar is found and named in UTF-8");
+
+#ifdef Z_HAS_OPENCV_DNN
+    Detector& detector = Detector::instance();
+    detector.reset();
+    std::string error;
+    detector.setYoloModel(model, &error);
+    ok = ok && expect(error.find("not found") == std::string::npos && error.find("Could not access") == std::string::npos,
+                      "the detector gets as far as reading that model, got: " + error);
+    detector.reset();
+#endif
+    std::filesystem::remove_all(folder);
+    if (ok) std::cout << "[PASS] testModelUnderNonAsciiFolder\n";
+    return ok;
 }
 
 bool testModelMetadata() {
@@ -646,7 +677,7 @@ bool testModelMetadata() {
     std::filesystem::remove(bare);
     std::filesystem::remove(notOnnx);
 
-    // Real installed models (optional): Z_TEST_YOLO_MODELS=path1;path2
+    // real installed models (optional): Z_TEST_YOLO_MODELS=path1;path2
     if (const char* list = std::getenv("Z_TEST_YOLO_MODELS")) {
         std::string paths = list;
         size_t start = 0;
@@ -674,11 +705,12 @@ bool testModelMetadata() {
 int main(int argc, char* argv[]) {
     std::cout << "=== Running Detector Unit Tests ===\n";
     const bool passed = testMaskGeometry() && testMaskGeometryEdges() && testSilhouetteMatchesReference() &&
-        testSubjectTracking() && testFallbackTracksAndTrails() && testModelMetadata() && testYoloInputSizePolicy();
+        testSubjectTracking() && testFallbackTracksAndTrails() && testModelMetadata() && testModelUnderNonAsciiFolder() &&
+        testYoloInputSizePolicy();
     if (!passed) return 1;
 #ifdef Z_HAS_OPENCV_DNN
     if (!testMissingYoloModelReportsActionableError()) return 1;
-    // Pass "-" to skip the image or expected label when testing input sizes.
+    // pass "-" to skip the image or expected label when testing input sizes
     const auto optionalArg = [argc, argv](int index) -> const char* {
         return argc > index && std::string(argv[index]) != "-" ? argv[index] : nullptr;
     };

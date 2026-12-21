@@ -35,7 +35,7 @@ std::string hostApiName(PaHostApiIndex index) {
     return info && info->name ? info->name : "";
 }
 
-// Prefer shared WASAPI on Windows to avoid MME latency.
+// prefer shared wasapi on windows to avoid mme latency
 PaHostApiIndex preferredHostApi() {
 #ifdef _WIN32
     const PaHostApiIndex wasapi = Pa_HostApiTypeIdToHostApiIndex(paWASAPI);
@@ -50,6 +50,47 @@ PaHostApiIndex preferredHostApi() {
 } // namespace
 
 bool AudioEngine::init() {
+    awaitInit();
+    if (initThread.joinable()) return initSucceeded;
+    return initNow();
+}
+
+void AudioEngine::initInBackground() {
+    if (initThread.joinable() || isInitialized.load(std::memory_order_acquire)) return;
+    initFinished = false;
+    teardownRequested = false;
+    initThread = std::thread([this] {
+        const bool ok = initNow();
+        std::unique_lock<std::mutex> lock(initMutex);
+        initSucceeded = ok;
+        initFinished = true;
+        initCv.notify_all();
+        initCv.wait(lock, [this] { return teardownRequested; });
+        lock.unlock();
+        shutdownNow();
+    });
+}
+
+void AudioEngine::awaitInit() const {
+    if (!initThread.joinable()) return;
+    std::unique_lock<std::mutex> lock(initMutex);
+    initCv.wait(lock, [this] { return initFinished; });
+}
+
+void AudioEngine::shutdown() {
+    if (!initThread.joinable()) {
+        shutdownNow();
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(initMutex);
+        teardownRequested = true;
+    }
+    initCv.notify_all();
+    initThread.join();
+}
+
+bool AudioEngine::initNow() {
     if (isInitialized.load(std::memory_order_acquire)) return true;
     const PaError err = Pa_Initialize();
     if (err != paNoError) {
@@ -69,7 +110,7 @@ bool AudioEngine::init() {
     return true;
 }
 
-void AudioEngine::shutdown() {
+void AudioEngine::shutdownNow() {
     if (!isInitialized.load(std::memory_order_acquire)) return;
     activePlayback.store(false, std::memory_order_release);
     mixerRunning.store(false, std::memory_order_release);
@@ -126,8 +167,8 @@ bool AudioEngine::openStreamLocked(const std::string& deviceName) {
         params.device = candidate;
         params.channelCount = std::min(2, info->maxOutputChannels);
         params.sampleFormat = paFloat32;
-        // Shared-mode WASAPI needs the device's own mixing rate; using the
-        // device default rate also avoids an OS resampler elsewhere.
+        // shared-mode wasapi needs the device's own mixing rate; using the
+        // device default rate also avoids an os resampler elsewhere
         const double rate = info->defaultSampleRate > 0.0 ? info->defaultSampleRate : 48000.0;
         params.suggestedLatency = std::max(info->defaultLowOutputLatency, 0.02);
         params.hostApiSpecificStreamInfo = nullptr;
@@ -164,6 +205,7 @@ bool AudioEngine::openStreamLocked(const std::string& deviceName) {
 }
 
 std::vector<AudioEngine::DeviceInfo> AudioEngine::outputDevices() {
+    awaitInit();
     std::vector<DeviceInfo> devices;
     if (!isInitialized.load(std::memory_order_acquire)) return devices;
     std::lock_guard<std::mutex> lock(streamMutex);
@@ -185,11 +227,12 @@ std::vector<AudioEngine::DeviceInfo> AudioEngine::outputDevices() {
 }
 
 bool AudioEngine::setOutputDevice(const std::string& deviceName) {
+    awaitInit();
     if (!isInitialized.load(std::memory_order_acquire)) {
         requestedDevice = deviceName;
         return false;
     }
-    // Read the position before the stream changes.
+    // read the position before the stream changes
     const double position = getPlayheadTime();
     bool ok = false;
     {
@@ -197,7 +240,7 @@ bool AudioEngine::setOutputDevice(const std::string& deviceName) {
         requestedDevice = deviceName;
         ok = openStreamLocked(deviceName) && (deviceName.empty() || openDeviceName == deviceName);
     }
-    // The device rate may have changed restart production at the playhead.
+    // the device rate may have changed restart production at the playhead
     seekTime.store(position, std::memory_order_release);
     generation.fetch_add(1, std::memory_order_acq_rel);
     wake.notify_all();
@@ -205,11 +248,13 @@ bool AudioEngine::setOutputDevice(const std::string& deviceName) {
 }
 
 std::string AudioEngine::outputDeviceName() const {
+    awaitInit();
     std::lock_guard<std::mutex> lock(streamMutex);
     return openDeviceName;
 }
 
 AudioEngine::Status AudioEngine::status() const {
+    awaitInit();
     Status s;
     s.initialized = isInitialized.load(std::memory_order_acquire);
     {
@@ -236,9 +281,10 @@ AudioEngine::Status AudioEngine::status() const {
 }
 
 bool AudioEngine::start() {
+    awaitInit();
     if (!isInitialized.load(std::memory_order_acquire)) return false;
-    // The mixer has already pre-rolled audio for the current position while
-    // paused, so the device can play it on its next callback.
+    // the mixer has already pre-rolled audio for the current position while
+    // paused, so the device can play it on its next callback
     activePlayback.store(true, std::memory_order_release);
     wake.notify_all();
     std::lock_guard<std::mutex> lock(streamMutex);
@@ -246,7 +292,7 @@ bool AudioEngine::start() {
 }
 
 void AudioEngine::stop() {
-    // Freeze the clock at the audible position so a resume continues there.
+    // freeze the clock at the audible position so a resume continues there
     const double position = getPlayheadTime();
     activePlayback.store(false, std::memory_order_release);
     seekTime.store(position, std::memory_order_release);
@@ -256,7 +302,7 @@ void AudioEngine::stop() {
 
 void AudioEngine::setPlayheadTime(double time) {
     time = std::max(0.0, time);
-    // Re-setting the same position  keeps the  audio.
+    // re-setting the same position  keeps the  audio
     if (std::abs(seekTime.load(std::memory_order_acquire) - time) < 1e-7 &&
         !activePlayback.load(std::memory_order_acquire)) {
         return;
@@ -269,7 +315,7 @@ void AudioEngine::setPlayheadTime(double time) {
 double AudioEngine::getPlayheadTime() const {
     const double floor = seekTime.load(std::memory_order_acquire);
     if (!activePlayback.load(std::memory_order_acquire)) return floor;
-    // only trust the callback clock once it is playing this generation's audio.
+    // only trust the callback clock once it is playing this generation's audio
     if (callbackGeneration.load(std::memory_order_acquire) != generation.load(std::memory_order_acquire) ||
         !callbackSawAudio.load(std::memory_order_acquire)) {
         return floor;
@@ -345,7 +391,7 @@ AudioEngine::Meters AudioEngine::takeMeters() {
 }
 
 void AudioEngine::setOutputCapture(int maxFrames) {
-    // Stop the callback writing, then (re)size while it can't touch the buffer.
+    // stop the callback writing, then (re)size while it can't touch the buffer
     captureEnabled.store(false, std::memory_order_seq_cst);
     while (captureBusy.load(std::memory_order_seq_cst)) std::this_thread::yield();
     maxFrames = std::max(0, maxFrames);
@@ -365,8 +411,8 @@ std::vector<float> AudioEngine::takeOutputCapture() {
 }
 
 void AudioEngine::mixerLoop() {
-    // The mixer feeds a real-time stream: let it preempt ordinary work (UI,
-    // decoding, background analysis) so a busy machine doesn't starve it.
+    // the mixer feeds a real-time stream: let it preempt ordinary work (ui,
+    // decoding, background analysis) so a busy machine doesn't starve it
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #elif defined(__APPLE__)
@@ -390,8 +436,8 @@ void AudioEngine::mixerLoop() {
         }
 
         const auto now = std::chrono::steady_clock::now();
-        // Device watchdog: an open stream whose callback stopped for 2 s
-        // (device unplugged / driver reset) is reopened on the default device.
+        // device watchdog: an open stream whose callback stopped for 2 s
+        // (device unplugged / driver reset) is reopened on the default device
         if (now - lastWatchdog > std::chrono::milliseconds(500)) {
             lastWatchdog = now;
             const double silentFor = (steadyNowNs() - lastCallbackNs.load(std::memory_order_acquire)) / 1.0e9;
@@ -408,13 +454,13 @@ void AudioEngine::mixerLoop() {
                 qWarning() << "[Audio] Output device stopped responding; reopening";
                 const double position = getPlayheadTime();
                 const bool hadStream = paStream != nullptr;
-                // Re-scan devices (hot-plugged hardware) by restarting PortAudio.
+                // re-scan devices (hot-plugged hardware) by restarting PortAudio
                 closeStreamLocked();
                 Pa_Terminate();
                 Pa_Initialize();
                 if (openStreamLocked(requestedDevice) && hadStream) deviceRecoveries.fetch_add(1);
                 lock.unlock();
-                // Resume where playback was, not at the last seek.
+                // resume where playback was, not at the last seek
                 seekTime.store(position, std::memory_order_release);
                 generation.fetch_add(1, std::memory_order_acq_rel);
                 continue;
@@ -428,12 +474,12 @@ void AudioEngine::mixerLoop() {
 
         const uint32_t gen = generation.load(std::memory_order_acquire);
         if (gen != producerGeneration) {
-            // Seek, start or stop: render from the new position.
+            // seek, start or stop: render from the new position
             producerGeneration = gen;
             produceFrame = static_cast<int64_t>(std::llround(seekTime.load(std::memory_order_acquire) * mixer.rate()));
             softFlush.store(false, std::memory_order_relaxed);
         } else if (softFlush.load(std::memory_order_relaxed) && softFlush.exchange(false, std::memory_order_acq_rel)) {
-            // Recheck ringRead after rewinding ringWrite: the callback may have advanced.
+            // recheck ringRead after rewinding ringWrite: the callback may have advanced
             const uint64_t read = ringRead.load(std::memory_order_acquire);
             const uint64_t write = ringWrite.load(std::memory_order_relaxed);
             const int callbackLength = std::max(1, callbackFrames.load(std::memory_order_relaxed));
@@ -448,8 +494,8 @@ void AudioEngine::mixerLoop() {
                     if (readNow + perCallback < keep) {
                         produceFrame = resume;
                     } else {
-                        // The device caught up meanwhile: keep everything queued
-                        // (the edit is then heard after it, ~340 ms).
+                        // the device caught up meanwhile: keep everything queued
+                        // (the edit is then heard after it, ~340 ms)
                         ringWrite.store(write, std::memory_order_release);
                     }
                 }
@@ -478,8 +524,8 @@ void AudioEngine::mixerLoop() {
         const uint64_t write = ringWrite.load(std::memory_order_relaxed);
         const uint64_t read = ringRead.load(std::memory_order_acquire);
         if (static_cast<int64_t>(write - read) >= kRingBlocks) {
-            // Full. While paused this is the pre-roll for the playhead; stale
-            // blocks are dropped by the callback, so wait briefly for that.
+            // full. while paused this is the pre-roll for the playhead; stale
+            // blocks are dropped by the callback, so wait briefly for that
             const bool playing = activePlayback.load(std::memory_order_acquire);
             const bool headStale = ring[read % kRingBlocks].generation.load(std::memory_order_relaxed) != gen;
             std::unique_lock<std::mutex> lock(wakeMutex);
@@ -488,8 +534,8 @@ void AudioEngine::mixerLoop() {
         }
         Block& block = ring[write % kRingBlocks];
         mixer.prefetch(*segments, produceFrame, 3.0);
-        // The master gain is applied in the callback, so fader moves are heard
-        // at once; blocks carry the pre-master mix.
+        // the master gain is applied in the callback, so fader moves are heard
+        // at once; blocks carry the pre-master mix
         mixer.render(*segments, produceFrame, kBlockFrames, 1.0f, block.samples.data(), &block.meters);
         block.timelineFrame.store(produceFrame, std::memory_order_relaxed);
         block.generation.store(gen, std::memory_order_relaxed);
@@ -511,7 +557,7 @@ void AudioEngine::publishLevels(double bass, double mid, double high) {
 
 namespace {
 
-// Lock-free "max" for meters the UI drains with exchange(0).
+// lock-free "max" for meters the ui drains with exchange(0)
 void raisePeak(std::atomic<float>& meter, float value) {
     float current = meter.load(std::memory_order_relaxed);
     while (value > current && !meter.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
@@ -534,7 +580,7 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
                                CallbackStats& stats) {
     std::fill(out, out + static_cast<size_t>(frames) * 2, 0.0f);
     const int rate = std::max(8000, sampleRate.load(std::memory_order_relaxed));
-    // De-click ramps: 2.5 ms, shortened to fit very small buffers.
+    // de-click ramps: 2.5 ms, shortened to fit very small buffers
     const int fade = std::min(frames, std::clamp(rate / 400, 16, kMaxDeclickFrames));
     uint64_t read = ringRead.load(std::memory_order_relaxed);
     const uint64_t write = ringWrite.load(std::memory_order_acquire);
@@ -544,12 +590,12 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
     }
 
     // `write` may briefly be behind `read` while the mixer rewinds a soft
-    // flush: signed differences treat that as an empty ring.
+    // flush: signed differences treat that as an empty ring
     const auto hasBlock = [&](uint64_t index) { return static_cast<int64_t>(write - index) > 0; };
     const auto generationAt = [&](uint64_t index) {
         return ring[index % kRingBlocks].generation.load(std::memory_order_relaxed);
     };
-    // Copies up to `count` frames of generation `g` from the head of the ring.
+    // copies up to `count` frames of generation `g` from the head of the ring
     const auto pull = [&](float* dst, int count, uint32_t g) {
         int copied = 0;
         while (copied < count && hasBlock(read) && generationAt(read) == g) {
@@ -567,14 +613,14 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
         }
         return copied;
     };
-    // Drops blocks of other generations at the head (seeks, stops).
+    // drops blocks of other generations at the head (seeks, stops)
     const auto discardStale = [&](uint32_t g) {
         while (hasBlock(read) && generationAt(read) != g) {
             ++read;
             blockReadOffset = 0;
         }
     };
-    // Frames of generation `g` queued behind any stale blocks (cursor unchanged).
+    // frames of generation `g` queued behind any stale blocks (cursor unchanged)
     const auto queuedOf = [&](uint32_t g, int enough) {
         uint64_t index = read;
         int partial = blockReadOffset;
@@ -601,8 +647,8 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
         callbackSawAudio.store(true, std::memory_order_release);
         stats.clockSet = true;
     };
-    // Ramps samples [from, from + n) of `out` from `hold` (or the samples
-    // themselves when `real`) down to silence.
+    // ramps samples [from, from + n) of `out` from `hold` (or the samples
+    // themselves when `real`) down to silence
     const auto rampDown = [&](int from, int n, int real, float holdLeft, float holdRight) {
         for (int i = 0; i < n; ++i) {
             const float w = 1.0f - (static_cast<float>(i) + 0.5f) / static_cast<float>(n);
@@ -617,12 +663,12 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
     };
 
     if (playing && gen == playingGeneration) {
-        // Continuing playback.
+        // continuing playback
         if (hasBlock(read) && generationAt(read) == gen) setClock();
         const int got = pull(out, frames, gen);
         if (got < frames) {
-            // Starved: ramp the cut instead of dropping to zero, and restart only
-            // once a whole buffer is queued again (never on a partial block).
+            // starved: ramp the cut instead of dropping to zero, and restart only
+            // once a whole buffer is queued again (never on a partial block)
             stats.starved = true;
             const float holdLeft = got > 0 ? out[static_cast<size_t>(got - 1) * 2] : lastOut[0];
             const float holdRight = got > 0 ? out[static_cast<size_t>(got - 1) * 2 + 1] : lastOut[1];
@@ -630,7 +676,7 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
             playingGeneration = 0;
         }
     } else if (playing && queuedOf(gen, startGateFrames(frames)) >= startGateFrames(frames)) {
-        // Wait for a full start buffer before crossfading into the new generation.
+        // wait for a full start buffer before crossfading into the new generation
         float* old = declickTail.data();
         int tail = 0;
         if (playingGeneration != 0) tail = pull(old, fade, playingGeneration);
@@ -651,8 +697,8 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
         }
         playingGeneration = gen;
     } else {
-        // Paused, or this position's audio is not queued yet: fade out what was
-        // playing, then keep only the current generation (the pre-roll).
+        // paused, or this position's audio is not queued yet: fade out what was
+        // playing, then keep only the current generation (the pre-roll)
         int tail = 0;
         if (playingGeneration != 0) tail = pull(out, fade, playingGeneration);
         const float holdLeft = tail > 0 ? out[static_cast<size_t>(tail - 1) * 2] : lastOut[0];
@@ -662,8 +708,8 @@ void AudioEngine::processChunk(float* out, int frames, int offset, uint32_t gen,
         playingGeneration = 0;
         if (playing && !stats.clockSet && callbackGeneration.load(std::memory_order_relaxed) == gen &&
             callbackSawAudio.load(std::memory_order_relaxed)) {
-            // Waiting after an underrun: hold the clock where the audio stopped
-            // so video waits instead of running ahead and jumping back.
+            // waiting after an underrun: hold the clock where the audio stopped
+            // so video waits instead of running ahead and jumping back
             if (hasBlock(read)) callbackTimelineFrame.store(headFrame() - offset, std::memory_order_release);
             callbackSteadyNs.store(nowNs, std::memory_order_release);
         }
@@ -692,7 +738,7 @@ void AudioEngine::processAudio(float* outputBuffer, unsigned long framesPerBuffe
         float* mix = callbackMix.get();
         processChunk(mix, frames, static_cast<int>(done), gen, playing, nowNs, stats);
 
-        // Master gain, ramped across the chunk so fader moves never click.
+        // master gain, ramped across the chunk so fader moves never click
         const float target = masterGainValue.load(std::memory_order_relaxed);
         const float from = appliedMasterGain;
         float peakLeft = 0.0f;
@@ -737,7 +783,7 @@ void AudioEngine::processAudio(float* outputBuffer, unsigned long framesPerBuffe
         done += static_cast<unsigned long>(frames);
     }
 
-    // Waiting at the start gate is not an underrun.
+    // waiting at the start gate is not an underrun
     if (playing && stats.starved) underruns.fetch_add(1, std::memory_order_relaxed);
     if (!stats.clockSet && callbackGeneration.load(std::memory_order_relaxed) != gen) {
         callbackSawAudio.store(false, std::memory_order_release);

@@ -24,7 +24,7 @@ void main() {
     float r = hash(cell + seed);
     float burst = sin(progress * 3.14159265);
     vec2 jump = (vec2(hash(cell + seed + 13.0), hash(cell + seed + 29.0)) - 0.5) * scatter * burst * 0.25;
-    // Jumps happen in whole blocks, as with corrupted macroblocks.
+    // jumps happen in whole blocks, as with corrupted macroblocks
     jump = floor(jump * blocks + 0.5) / blocks;
     float flip = step(r, progress);
     vec2 uv = clamp(TexCoord + jump * step(0.3, hash(cell + seed + 5.0)), 0.0, 1.0);

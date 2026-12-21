@@ -1,7 +1,7 @@
 #ifndef STABILIZER_H
 #define STABILIZER_H
 
-// Correct only the difference between the measured and smoothed camera paths.
+// correct only the difference between the measured and smoothed camera paths
 
 #include <functional>
 #include <string>
@@ -29,8 +29,8 @@ struct Result {
     bool cancelled = false;
     std::string error;
     std::vector<FrameCorrection> frames;
-    // The measured path (picture-centre position in pixels of the analysis
-    // frame, accumulated angle in degrees) and its smoothed version.
+    // the measured path (picture-centre position in pixels of the analysis
+    // frame, accumulated angle in degrees) and its smoothed version
     std::vector<double> pathX, pathY, pathAngle;
     std::vector<double> smoothX, smoothY, smoothAngle;
     double autoScale = 1.0;
@@ -38,12 +38,12 @@ struct Result {
     int analysisHeight = 0;
 };
 
-// Analyses [start, end) of `filePath` (source seconds). `progress` gets
-// 0..1 and returns false to cancel. Runs on the calling thread.
+// analyses [start, end) of `filePath` (source seconds). `progress` gets
+// 0..1 and returns false to cancel. runs on the calling thread
 Result analyze(const std::string& filePath, double start, double end, const Options& options,
                const std::function<bool(double)>& progress = {});
 
-// True when this build can stabilise (OpenCV available).
+// true when this build can stabilise (OpenCV available)
 bool available();
 
 } // namespace Stabilizer

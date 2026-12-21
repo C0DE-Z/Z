@@ -14,7 +14,7 @@
 
 class QApplication;
 
-// Logical pixels. Qt scales the painted surface once for each display.
+// logical pixels. qt scales the painted surface once for each display
 namespace UiMetrics {
 inline constexpr int inset = 8;
 inline constexpr int gap = 6;

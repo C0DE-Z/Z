@@ -147,7 +147,7 @@ public:
     }
 
     void sequence(const QString& dir) {
-        auto* action = h.action("Sequence Settings...");
+        auto* action = h.action("Sequence Settings…");
         check(action != nullptr, "sequence settings reachable");
         if (!action) return;
         const auto original = Project::instance().toJson();
@@ -357,7 +357,7 @@ public:
             box->accept();
             return true;
         });
-        if (auto* about = h.action("&About Z...")) about->trigger();
+        if (auto* about = h.action("&About Z…")) about->trigger();
         h.setDialogHandler({});
         check(shown, "About matches the launch version");
         check(before == Project::instance().toJson(), "preview options and menu navigation leave project intact");

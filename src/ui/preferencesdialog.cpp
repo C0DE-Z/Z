@@ -379,7 +379,7 @@ void PreferencesDialog::loadPreferences() {
     if (audioIndex >= 0) {
         audioDeviceCombo->setCurrentIndex(audioIndex);
     } else if (!audioDevice.isEmpty()) {
-        // Remembered device is not connected right now: keep it selectable.
+        // remembered device is not connected right now: keep it selectable
         audioDeviceCombo->addItem(audioDevice + "  · not connected", audioDevice);
         audioDeviceCombo->setCurrentIndex(audioDeviceCombo->count() - 1);
     }
@@ -474,8 +474,8 @@ void PreferencesDialog::buildAppearanceTab() {
     duplicateThemeBtn->setObjectName("duplicateTheme");
     deleteThemeBtn = new QPushButton("Delete", tab);
     deleteThemeBtn->setObjectName("deleteTheme");
-    QPushButton* importThemeBtn = new QPushButton("Import...", tab);
-    exportThemeBtn = new QPushButton("Export...", tab);
+    QPushButton* importThemeBtn = new QPushButton("Import…", tab);
+    exportThemeBtn = new QPushButton("Export…", tab);
     for (QPushButton* button : {duplicateThemeBtn, deleteThemeBtn, importThemeBtn, exportThemeBtn}) actionRow->addWidget(button);
     actionRow->addStretch();
     layout->addLayout(actionRow);

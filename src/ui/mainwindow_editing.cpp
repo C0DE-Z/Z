@@ -60,7 +60,7 @@
 
 namespace {
 
-// Edit a copy so failed commands leave the project and undo history unchanged.
+// edit a copy so failed commands leave the project and undo history unchanged
 template <typename Edit>
 TimelineEdit::RippleResult tryTrackEdit(Edit&& edit) {
     std::vector<TimelineTrack> work = Project::instance().getTracks();
@@ -80,7 +80,7 @@ QString clipCount(int count) {
     return count == 1 ? QStringLiteral("1 clip") : QString("%1 clips").arg(count);
 }
 
-// Leave navigation keys to focused editors and lists.
+// leave navigation keys to focused editors and lists
 class NavigationKeyGuard : public QObject {
 public:
     using QObject::QObject;
@@ -113,8 +113,8 @@ protected:
     }
 };
 
-// The timecode field: clicking it selects the time for typing over; Esc
-// puts the playhead time back and returns to the timeline.
+// the timecode field: clicking it selects the time for typing over; esc
+// puts the playhead time back and returns to the timeline
 class TimecodeFieldFilter : public QObject {
 public:
     TimecodeFieldFilter(QLineEdit* field, std::function<void()> cancel)
@@ -150,7 +150,7 @@ void MainWindow::setupTimecodeField() {
     timecodeLabel->setToolTip("Playhead position. Click and type a time, then Enter: 00:00:05:12, 512 (5 s 12 frames), "
                               "1:02.5 or 62.5s (seconds), +15 / -15 (frames from here).");
     connect(timecodeLabel, &QLineEdit::returnPressed, this, [this] { jumpToTypedTimecode(); });
-    // Leaving the field without Enter shows the playhead time again.
+    // leaving the field without enter shows the playhead time again
     connect(timecodeLabel, &QLineEdit::editingFinished, this, [this] {
         if (!timecodeLabel->hasFocus()) updateTimecodeDisplay(currentPlayhead);
     });
@@ -282,8 +282,8 @@ void MainWindow::liftOrExtract(bool extract) {
         return extract ? TimelineEdit::extractRange(tracks, in, out) : TimelineEdit::liftRange(tracks, in, out);
     });
     if (result.ok) {
-        // The range is gone, so are its marks; the playhead
-        // waits at the edit.
+        // the range is gone, so are its marks; the playhead
+        // waits at the edit
         markIn = -1.0;
         markOut = -1.0;
         if (timelinePanel) timelinePanel->clearInOutPoints();
@@ -297,8 +297,8 @@ void MainWindow::liftOrExtract(bool extract) {
 void MainWindow::rippleTrimToPlayhead(bool trimStart) {
     const auto& tracks = Project::instance().getTracks();
     const double time = currentPlayhead;
-    // The clips to trim: selected ones under the playhead, else the one on
-    // the current track, else every clip under the playhead.
+    // the clips to trim: selected ones under the playhead, else the one on
+    // the current track, else every clip under the playhead
     std::set<std::string> targets;
     for (const std::string& id : currentSelection()) {
         const ProjectClip* clip = TimelineEdit::clipById(tracks, id);
@@ -399,7 +399,7 @@ void MainWindow::toggleSelectionEnabled() {
         statusBar()->showMessage("A selected clip is on a locked track. Unlock the track to edit it.", 3500);
         return;
     }
-    // All enabled: disable them; otherwise enable them all.
+    // all enabled: disable them; otherwise enable them all
     bool allEnabled = true;
     for (const std::string& id : selection) {
         if (const ProjectClip* clip = TimelineEdit::clipById(tracks, id)) allEnabled = allEnabled && clip->enabled;
@@ -486,8 +486,8 @@ void MainWindow::pasteAttributesToSelection() {
         statusBar()->showMessage("Select the clips to paste the attributes to.", 3000);
         return;
     }
-    // A copied linked pair pastes video attributes to video clips and audio
-    // attributes to audio clips.
+    // a copied linked pair pastes video attributes to video clips and audio
+    // attributes to audio clips
     const auto sourceFor = [this](TimelineTrackType type) -> const ProjectClip& {
         for (const auto& entry : clipClipboard.clips) {
             if (entry.trackType == type) return entry.clip;
@@ -550,8 +550,8 @@ void MainWindow::markClip() {
     const auto& tracks = Project::instance().getTracks();
     const ProjectClip* chosen = nullptr;
     const std::string primary = timelinePanel ? timelinePanel->primaryClip() : std::string();
-    // The selected clip under the playhead (the primary one first), else the
-    // clip on the current track, else the front-most clip there.
+    // the selected clip under the playhead (the primary one first), else the
+    // clip on the current track, else the front-most clip there
     for (const std::string& id : currentSelection()) {
         const ProjectClip* clip = TimelineEdit::clipById(tracks, id);
         if (!clip || currentPlayhead < clip->timelineStart || currentPlayhead >= clip->timelineStart + clip->sourceDuration) continue;
@@ -601,7 +601,7 @@ void MainWindow::extendSelectedEdit() {
         statusBar()->showMessage("A selected clip is on a locked track. Unlock it to trim.", 2500);
         return;
     }
-    // The edge nearest the playhead of the primary clip decides the edit.
+    // the edge nearest the playhead of the primary clip decides the edit
     const std::string primaryId = timelinePanel && selection.count(timelinePanel->primaryClip())
         ? timelinePanel->primaryClip() : *selection.begin();
     const ProjectClip* primary = TimelineEdit::clipById(tracks, primaryId);
@@ -612,7 +612,7 @@ void MainWindow::extendSelectedEdit() {
     double delta = currentPlayhead - (left ? start : end);
     if (std::abs(delta) < 1e-9) return;
     if (timelinePanel && timelinePanel->linkedSelection()) selection = TimelineEdit::expandLinked(tracks, selection);
-    // Never into a neighbouring clip.
+    // never into a neighbouring clip
     for (const auto& track : tracks) {
         for (const auto& clip : track.clips) {
             if (!selection.count(clip.id)) continue;
@@ -726,7 +726,8 @@ void MainWindow::updateToolHint() {
         QString help = name + "   ·   " + tip;
         const QString back = ShortcutManager::instance().displayText("tool.selection");
         if (tool != selectionToolAct && !back.isEmpty()) help += "   ·   " + back + " to select";
-        const QString shortTip = tool == selectionToolAct ? "Drag to move  ·  Edge to trim  ·  Alt-drag to copy" : tip.section(';', 0, 0);
+        QString shortTip = tool == selectionToolAct ? "Drag to move  ·  Edge to trim  ·  Alt-drag to copy" : tip.section(';', 0, 0);
+        if (!shortTip.isEmpty()) shortTip[0] = shortTip[0].toUpper();
         toolHint->setText(name + "   ·   " + shortTip);
         toolHint->setToolTip(help);
         return;
@@ -782,7 +783,7 @@ void MainWindow::frameHold(bool insertSegment) {
         return;
     }
     const std::string clipId = clip->id;
-    // Hold the frame that is on screen: snap to the frame grid.
+    // hold the frame that is on screen: snap to the frame grid
     const double frame = frameDuration();
     const double time = std::max(clip->timelineStart, std::floor((currentPlayhead + 1e-5) / frame) * frame);
     constexpr double kHoldSeconds = 2.0;
@@ -816,7 +817,7 @@ bool MainWindow::exportFrameTo(const QString& path, QString* error) {
         if (error) *error = why;
         return false;
     };
-    // The frame size: the front-most visible clip's own size at the playhead.
+    // the frame size: the front-most visible clip's own size at the playhead
     const auto& tracks = Project::instance().getTracks();
     const ProjectClip* front = nullptr;
     for (auto track = tracks.rbegin(); track != tracks.rend() && !front; ++track) {
@@ -840,8 +841,8 @@ bool MainWindow::exportFrameTo(const QString& path, QString* error) {
 
     const bool wasPlaying = isPlaying;
     if (wasPlaying) togglePlayback();
-    // Full resolution and an exact, synchronously decoded frame (the preview
-    // may be at a lower quality or still waiting for the frame).
+    // full resolution and an exact, synchronously decoded frame (the preview
+    // may be at a lower quality or still waiting for the frame)
     const int quality = VideoEngine::instance().playbackQuality();
     const bool asyncDecode = VideoEngine::instance().isAsyncDecodeEnabled();
     VideoEngine::instance().setPlaybackQuality(1);
@@ -856,7 +857,7 @@ bool MainWindow::exportFrameTo(const QString& path, QString* error) {
     if (wasPlaying) togglePlayback();
     if (!rendered) return fail("The frame could not be rendered.");
 
-    // As the video export: flattened onto black.
+    // as the video export: flattened onto black
     flattenRgbaOntoBlack(rgba.data(), rgba.size() / 4);
     const QImage frame = QImage(rgba.data(), width, height, width * 4, QImage::Format_RGBA8888).convertToFormat(QImage::Format_RGB888);
     QImageWriter writer(path);
@@ -890,8 +891,8 @@ void MainWindow::exportFrame() {
 void MainWindow::audioGainDialog() {
     auto& tracks = Project::instance().getTracks();
     const std::set<std::string> selection = currentSelection();
-    // Clips that carry sound: those on audio tracks (or, in projects without
-    // audio tracks, the video clips).
+    // clips that carry sound: those on audio tracks (or, in projects without
+    // audio tracks, the video clips)
     const bool dedicatedAudio = std::any_of(tracks.begin(), tracks.end(),
         [](const TimelineTrack& track) { return track.type == TimelineTrackType::Audio; });
     std::vector<std::string> targets;
@@ -909,8 +910,8 @@ void MainWindow::audioGainDialog() {
         statusBar()->showMessage("A selected clip is on a locked track. Unlock the track to edit it.", 3500);
         return;
     }
-    // Peak sample amplitude of each clip's footage (from the waveform
-    // peaks; amplitude, not loudness), plus the clip's own level.
+    // peak sample amplitude of each clip's footage (from the waveform
+    // peaks; amplitude, not loudness), plus the clip's own level
     struct Peak {
         bool ready = false;
         double footageDb = kSilenceDb;
@@ -997,7 +998,7 @@ void MainWindow::audioGainDialog() {
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons, 8, 0, 1, 2);
 
-    // Measure clip automation and fades without track or master gain.
+    // measure clip automation and fades without track or master gain
     std::vector<std::vector<AudioTimelineSegment>> clipSegments;
     std::vector<std::pair<double, double>> clipRanges;
     for (const std::string& id : targets) {
@@ -1028,7 +1029,7 @@ void MainWindow::audioGainDialog() {
         }
         loudnessRadio->setEnabled(loudnessReady && clipLoudness.size() == targets.size());
         if (!loudnessReady) {
-            loudnessLabel->setText("Loudness: measuring...");
+            loudnessLabel->setText("Loudness: measuring…");
             return false;
         }
         double low = std::numeric_limits<double>::max();
@@ -1044,8 +1045,8 @@ void MainWindow::audioGainDialog() {
         return true;
     };
     refreshLoudness();
-    // Normalizing needs the peaks: until the waveforms are analysed the
-    // options wait (they are decoded in the background).
+    // normalizing needs the peaks: until the waveforms are analysed the
+    // options wait (they are decoded in the background)
     const auto refreshPeaks = [&] {
         bool ready = true;
         double loudest = kSilenceDb;
@@ -1058,7 +1059,7 @@ void MainWindow::audioGainDialog() {
         maxRadio->setEnabled(ready);
         allRadio->setEnabled(ready);
         peakLabel->setText(ready ? QString("Peak amplitude: %1 dBFS").arg(loudest <= kSilenceDb ? QString("-inf") : QString::number(loudest, 'f', 1))
-                                 : QString("Peak amplitude: analysing the audio..."));
+                                 : QString("Peak amplitude: analysing the audio…"));
         return ready;
     };
     QTimer poll;
@@ -1138,10 +1139,10 @@ void MainWindow::audioGainDialog() {
                              silent > 0 ? QString(" %1 silent clip(s) left as they were.").arg(silent) : QString()), 5000);
 }
 
-// History panel, J/K/L shuttle, thumbnails
+// history panel, J/K/L shuttle, thumbnails
 
 void MainWindow::watchHistoryNames() {
-    // A step recorded without a name takes the message its edit shows right
+    // a step recorded without a name takes the message its edit shows right
     // after (in the same event-loop turn): "Ripple deleted 2 clips", ...
     connect(&AppState::instance(), &AppState::historyChanged, this, [this] {
         refreshHistoryPanel();
@@ -1159,7 +1160,7 @@ void MainWindow::watchHistoryNames() {
         const int colon = name.indexOf(": ");
         if (colon >= 6) name = name.left(colon);
         while (name.endsWith('.')) name.chop(1);
-        if (name.size() > 64) name = name.left(61) + "...";
+        if (name.size() > 64) name = name.left(63) + QString::fromUtf8("…");
         AppState::instance().nameLastStep(name);
     });
 }
@@ -1251,8 +1252,8 @@ void MainWindow::refreshHistoryPanel() {
 
 namespace {
 
-// Delete / Backspace in the markers list delete markers instead of clips:
-// the list takes the key before the window's shortcuts see it.
+// delete / backspace in the markers list delete markers instead of clips:
+// the list takes the key before the window's shortcuts see it
 class MarkerListKeys : public QObject {
 public:
     MarkerListKeys(QObject* parent, std::function<void()> onDelete)
@@ -1388,8 +1389,8 @@ void MainWindow::createMarkersPanel(QDockWidget* tabWith) {
         }
     });
 
-    // Markers change through the timeline, dialogs, undo and project loads;
-    // each of those records or replaces history, or ends a timeline gesture.
+    // markers change through the timeline, dialogs, undo and project loads;
+    // each of those records or replaces history, or ends a timeline gesture
     connect(&AppState::instance(), &AppState::historyChanged, this, &MainWindow::scheduleMarkersRefresh);
     if (timelinePanel) {
         connect(timelinePanel, &Timeline::audioEditFinished, this, &MainWindow::scheduleMarkersRefresh);
@@ -1401,7 +1402,7 @@ void MainWindow::createMarkersPanel(QDockWidget* tabWith) {
 }
 
 void MainWindow::setInOutToMarker(const QString& markerId) {
-    // In at the marker; Out at its end (a range marker) or on the same frame.
+    // in at the marker; out at its end (a range marker) or on the same frame
     const TimelineMarker* marker = findMarker(markerId);
     if (!marker) return;
     const QString name = marker->name.empty() ? QStringLiteral("the marker") : QString::fromStdString(marker->name);
@@ -1471,7 +1472,7 @@ void MainWindow::refreshMarkersPanel() {
         ++shown;
     }
     if (shown == 0) {
-        // Empty state: what to do (or why nothing matches).
+        // empty state: what to do (or why nothing matches)
         auto* hint = new QTreeWidgetItem(markersList);
         const QString key = ShortcutManager::instance().displayText("marker.add");
         const QString emptyHint = key.isEmpty() ? tr("No markers yet. Choose Markers > Add Marker.")

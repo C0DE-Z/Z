@@ -1,4 +1,4 @@
-# Distributed builds must not assume the CI runner's CPU features.
+# distributed builds must not assume the ci runner's cpu features
 option(Z_NATIVE_CPU "Optimize for the build machine's CPU (binaries are not portable)" OFF)
 
 if(MSVC)

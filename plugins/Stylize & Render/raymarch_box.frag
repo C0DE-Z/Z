@@ -97,11 +97,11 @@ void main() {
         t += d * 0.55;
     }
 
-    // Capture original video pixel
+    // capture original video pixel
     vec4 video = texture(videoTexture, TexCoord);
     vec3 videoColor = video.rgb;
 
-    // Apply optional color shift tinting to base color
+    // apply optional color shift tinting to base color
     vec3 baseColor = videoColor;
     if (colorShift > 0.0) {
         baseColor.r = mix(videoColor.r, videoColor.g, colorShift);
@@ -109,17 +109,17 @@ void main() {
         baseColor.b = mix(videoColor.b, videoColor.r, colorShift);
     }
 
-    // Multiply raymarched glow intensity by base video color
+    // multiply raymarched glow intensity by base video color
     col = (ac * 0.02) * baseColor * 4.0;
     
-    // Add subtle ambient tint mapping matching the original shadertoy look, but gated by video color
+    // add subtle ambient tint mapping matching the original shadertoy look, but gated by video color
     vec3 glowTint = vec3(0.1, 0.3 * abs(sin(tTime)), 0.6 + sin(tTime) * 0.2);
     col += glowTint * baseColor * 0.8;
 
-    // Calculate alpha transparency based on ray distance (boxes are opaque, background is transparent)
+    // calculate alpha transparency based on ray distance (boxes are opaque, background is transparent)
     float alpha = clamp(1.0 - t * (0.02 + 0.02 * sin(tTime)), 0.0, 1.0);
 
-    // Composite: blend only the boxes over the clean video background using the alpha mask
+    // composite: blend only the boxes over the clean video background using the alpha mask
     vec3 compositeColor = mix(videoColor, col, blend * alpha);
     
     FragColor = vec4(compositeColor, video.a);

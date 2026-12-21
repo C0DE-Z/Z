@@ -8,13 +8,14 @@
 #include <QDebug>
 #include <memory>
 #include "core/logging.h"
+#include "engine/shutdown.h"
 #include "ui/dialoglayout.h"
 #include "ui/mainwindow.h"
 #include "ui/thememanager.h"
 #include "ui/launchscreen.h"
 
 #ifdef _WIN32
-// Hybrid GPU drivers look for these exports to prefer the dedicated GPU.
+// hybrid gpu drivers look for these exports to prefer the dedicated gpu
 extern "C" {
 __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
@@ -55,7 +56,7 @@ int main(int argc, char *argv[]) {
     const bool smokeTest = app.arguments().contains(QStringLiteral("--smoke-test"));
     const bool packageSmokeTest = app.arguments().contains(QStringLiteral("--package-smoke-test"));
     if (smokeTest || packageSmokeTest) {
-        // Keep startup probes out of an open editor's settings, logs and recovery directory.
+        // keep startup probes out of an open editor's settings, logs and recovery directory
         app.setApplicationName(QStringLiteral("Z-SmokeTest"));
         QSettings::setDefaultFormat(QSettings::IniFormat);
     }
@@ -67,7 +68,7 @@ int main(int argc, char *argv[]) {
 #else
     constexpr bool developerBuild = false;
 #endif
-    // Loading window for normal launches; smoke tests stay headless.
+    // loading window for normal launches; smoke tests stay headless
     std::unique_ptr<LaunchScreen> launchScreen;
     if (!smokeTest && !packageSmokeTest) {
         launchScreen = std::make_unique<LaunchScreen>(StartupProgress::displayVersion(), developerBuild);
@@ -91,16 +92,21 @@ int main(int argc, char *argv[]) {
     StartupProgress::report(QStringLiteral("Loading theme…"), 12);
     ThemeManager::instance().initialize(app);
 
-    MainWindow mainWin;
-    mainWin.resize(QSize(1600, 900).boundedTo(DialogLayout::workArea(&mainWin).size()));
-    StartupProgress::report(QStringLiteral("Ready"), 100);
-    StartupProgress::setReporter({});
-    if (!packageSmokeTest) mainWin.show();
-    if (launchScreen) launchScreen->finish(&mainWin);
-    if (smokeTest || packageSmokeTest) {
-        QTimer::singleShot(packageSmokeTest ? 500 : 4000, &app, &QCoreApplication::quit);
-    } else if (!developerBuild) {
-        QTimer::singleShot(1500, &mainWin, [&mainWin] { mainWin.checkForUpdates(false); });
+    int exitCode = 0;
+    {
+        MainWindow mainWin;
+        mainWin.resize(QSize(1600, 900).boundedTo(DialogLayout::workArea(&mainWin).size()));
+        StartupProgress::report(QStringLiteral("Ready"), 100);
+        StartupProgress::setReporter({});
+        if (!packageSmokeTest) mainWin.show();
+        if (launchScreen) launchScreen->finish(&mainWin);
+        if (smokeTest || packageSmokeTest) {
+            QTimer::singleShot(packageSmokeTest ? 500 : 4000, &app, &QCoreApplication::quit);
+        } else if (!developerBuild) {
+            QTimer::singleShot(1500, &mainWin, [&mainWin] { mainWin.checkForUpdates(false); });
+        }
+        exitCode = app.exec();
     }
-    return app.exec();
+    shutdownEngines();
+    return exitCode;
 }

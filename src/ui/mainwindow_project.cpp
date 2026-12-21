@@ -118,7 +118,7 @@ bool MainWindow::switchProject(const QString& path) {
             if (mediaCount > 0) {
                 std::atomic<int> completedMedia{0};
                 auto loadFuture = std::async(std::launch::async, [&mediaToLoad, &completedMedia] {
-                    // Files are independent: load up to four at a time.
+                    // files are independent: load up to four at a time
                     std::vector<char> loadedFlags(mediaToLoad.size(), 0);
                     std::atomic<size_t> nextIndex{0};
                     auto loadWorker = [&] {
@@ -127,7 +127,7 @@ bool MainWindow::switchProject(const QString& path) {
                             bool loaded = false;
                             try {
                                 // loadVideo opens and validates the file itself
-                                // (a separate probe opened every file once more).
+                                // (a separate probe opened every file once more)
                                 int videoWidth = 0;
                                 int videoHeight = 0;
                                 loaded = QFileInfo::exists(QString::fromStdString(path)) &&
@@ -152,7 +152,7 @@ bool MainWindow::switchProject(const QString& path) {
                     return failures;
                 });
 
-                QProgressDialog progress("Loading project media...", QString(), 0, mediaCount, this);
+                QProgressDialog progress("Loading project media…", QString(), 0, mediaCount, this);
                 progress.setWindowTitle("Opening Project");
                 progress.setWindowModality(Qt::WindowModal);
                 progress.setCancelButton(nullptr);
@@ -173,7 +173,7 @@ bool MainWindow::switchProject(const QString& path) {
                     }
                     if (loadFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready) loadingLoop.quit();
                 });
-                // The project model is switching: do not let gestures run against a half-loaded timeline.
+                // the project model is switching: do not let gestures run against a half-loaded timeline
                 progressTimer.start(16);
                 if (loadFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
                     loadingLoop.exec(QEventLoop::ExcludeUserInputEvents);
@@ -211,8 +211,8 @@ bool MainWindow::switchProject(const QString& path) {
                 warning.exec();
             }
             AppState::instance().clear();
-            // The previous project's unsaved changes were saved or discarded
-            // before getting here; its recovery snapshot is no longer wanted.
+            // the previous project's unsaved changes were saved or discarded
+            // before getting here; its recovery snapshot is no longer wanted
             if (recovery && backgroundIo) {
                 RecoveryManager* manager = recovery.get();
                 const QString previousPath = currentProjectPath;
@@ -224,7 +224,7 @@ bool MainWindow::switchProject(const QString& path) {
             savedProjectSnapshot = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
             ++projectCheckRevision;
             projectModified = false;
-            // Earlier saves can finish after reopening the same path.
+            // earlier saves can finish after reopening the same path
             autosavedEditCounter = ++editCounter;
             lastSavedAt = {};
             lastAutosavedAt = {};
@@ -284,7 +284,7 @@ bool MainWindow::switchProject(const QString& path) {
                 if (choice == QMessageBox::Open) {
                     if (wasPlaying) togglePlayback();
                     if (openProjectFile(backupPath)) {
-                        // Save writes a normal project file, not over the backup.
+                        // save writes a normal project file, not over the backup
                         currentProjectPath.clear();
                         recoveredSuggestedPath = QFileInfo(path).absolutePath() + "/" + QFileInfo(path).completeBaseName() + " (from backup).json";
                         savedProjectSnapshot.clear();
@@ -321,7 +321,7 @@ void MainWindow::saveProjectAs() {
     if (path.isEmpty()) return;
     if (!path.endsWith(".json", Qt::CaseInsensitive)) {
         path += ".json";
-        // A picker confirmation for the typed name does not cover an appended suffix.
+        // a picker confirmation for the typed name does not cover an appended suffix
         if (QFileInfo::exists(path) && QMessageBox::question(this, "Replace Project?",
                 QString("Replace %1? A backup of the previous project will be kept.").arg(QFileInfo(path).fileName()),
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
@@ -358,8 +358,8 @@ bool MainWindow::writeProject(const QString& path) {
     lastSavedAt = QDateTime::currentDateTime();
     lastAutosaveError.clear();
     autosavedEditCounter = editCounter;
-    // The saved file now holds these changes: drop the autosave snapshots
-    // (queued behind any autosave write still in flight).
+    // the saved file now holds these changes: drop the autosave snapshots
+    // (queued behind any autosave write still in flight)
     if (recovery && backgroundIo) {
         RecoveryManager* manager = recovery.get();
         backgroundIo->start([manager, previousPath, absolutePath] {
@@ -510,7 +510,7 @@ bool MainWindow::recoverSnapshot(const RecoveryManager::Snapshot& snapshot) {
     if (!RecoveryManager::readSnapshot(snapshot.file, project, &originalPath, nullptr, &error)) {
         return recoveryFailed("Z could not read the recovery snapshot.", error);
     }
-    // Open through the normal project path (media loading, validation).
+    // open through the normal project path (media loading, validation)
     const QString temporary = recovery->directory() + QStringLiteral("/recovered-%1.json").arg(snapshot.sessionId);
     {
         QSaveFile file(temporary);
@@ -522,7 +522,7 @@ bool MainWindow::recoverSnapshot(const RecoveryManager::Snapshot& snapshot) {
     const bool opened = openProjectFile(temporary);
     if (!QFile::remove(temporary)) qWarning() << "[Recovery] Could not remove working copy:" << temporary;
     if (!opened) return false;
-    // A recovered project is new and unsaved; Save asks where to put it.
+    // a recovered project is new and unsaved; save asks where to put it
     currentProjectPath.clear();
     recoveredSuggestedPath = originalPath.isEmpty() ? QString()
         : QFileInfo(originalPath).absolutePath() + "/" + QFileInfo(originalPath).completeBaseName() + " (Recovered).json";

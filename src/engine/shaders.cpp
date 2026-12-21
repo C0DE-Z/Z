@@ -34,16 +34,16 @@ float hash(vec2 p) {
 
 void main() {
     vec2 uv = TexCoord;
-    // Sync Drift (horizontal shifting / tearing of rows)
+    // sync drift (horizontal shifting / tearing of rows)
     if (syncDrift > 0.0) {
         float drift = sin(uv.y * 10.0 + time * 5.0) * 0.02 * syncDrift;
-        // Add random sync breaks
+        // add random sync breaks
         if (hash(vec2(floor(uv.y * 30.0), time)) > 0.98 - (syncDrift * 0.05)) {
             drift += hash(vec2(time)) * 0.1 * syncDrift;
         }
         uv.x = fract(uv.x + drift);
     }
-    // Clock Corruption (repeated columns, stretched pixels)
+    // clock corruption (repeated columns, stretched pixels)
     if (clockCorruption > 0.0) {
         float colSteps = 128.0 - (clockCorruption * 100.0);
         float stepX = floor(uv.x * colSteps) / colSteps;
@@ -52,7 +52,7 @@ void main() {
         }
     }
 
-    // Address Scrambling (corrupted RAM addressing)
+    // address scrambling (corrupted ram addressing)
     if (addressScramble > 0.0) {
         float grid = 8.0;
         vec2 cell = floor(uv * grid) / grid;
@@ -64,7 +64,7 @@ void main() {
 
     vec4 color = texture(videoTexture, uv);
 
-    // Power Rail Instability (brightness oscillations and resets)
+    // power rail instability (brightness oscillations and resets)
     if (railInstability > 0.0) {
         float noiseValue = sin(time * 20.0) * cos(time * 35.0);
         color.rgb *= 1.0 + noiseValue * 0.4 * railInstability;
@@ -96,33 +96,33 @@ float hash(vec2 p) {
 void main() {
     vec2 uv = TexCoord;
 
-    // Head Switching Noise (tearing at the bottom 2% of the screen)
+    // head switching noise (tearing at the bottom 2% of the screen)
     if (uv.y < 0.02) {
         float switchOffset = hash(vec2(uv.y, time)) * 0.05;
         uv.x = fract(uv.x + switchOffset);
     }
 
-    // Tracking Jitter/Lines
+    // tracking jitter/lines
     float trackLine = fract(time * 0.2);
     float distToTrack = abs(uv.y - trackLine);
     if (distToTrack < 0.05 * tracking) {
         uv.x += sin(uv.y * 50.0 + time * 10.0) * 0.015 * tracking;
     }
 
-    // Chroma Delay (VHS color bleeding: shift red and blue channels)
+    // chroma delay (vhs color bleeding: shift red and blue channels)
     float r = texture(videoTexture, uv - vec2(chromaDelay, 0.0)).r;
     float g = texture(videoTexture, uv).g;
     float b = texture(videoTexture, uv + vec2(chromaDelay, 0.0)).b;
 
     vec4 color = vec4(r, g, b, texture(videoTexture, uv).a);
 
-    // Add Tape Noise / Generation Loss Wear
+    // add tape noise / generation loss wear
     if (noise > 0.0 || wear > 0.0) {
         float n = hash(uv + time);
         color.rgb += vec3(n * 0.15 * noise);
-        // Horizontal scan dropouts
+        // horizontal scan dropouts
         if (hash(vec2(uv.y * 200.0, time)) > 0.99 - (wear * 0.03)) {
-            color.rgb = vec3(0.8); // White dropout line
+            color.rgb = vec3(0.8); // white dropout line
         }
     }
 
@@ -143,7 +143,7 @@ uniform float rgbOffset;
 void main() {
     vec2 uv = TexCoord;
 
-    // 1. CRT Screen Curvature (barrel distortion)
+    // crt screen curvature (barrel distortion)
     if (curvature > 0.0) {
         uv = uv - 0.5;
         float dist = dot(uv, uv);
@@ -151,27 +151,27 @@ void main() {
         uv = uv + 0.5;
     }
 
-    // Border cut off for curved tube edges
+    // border cut off for curved tube edges
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         FragColor = vec4(0.0);
         return;
     }
 
-    // 2. Phosphor Mask (Convergence Offset)
+    // phosphor mask (convergence offset)
     float r = texture(videoTexture, uv - vec2(rgbOffset, 0.0)).r;
     float g = texture(videoTexture, uv).g;
     float b = texture(videoTexture, uv + vec2(rgbOffset, 0.0)).b;
     vec3 color = vec3(r, g, b);
 
-    // 3. Scanline grid overlay
+    // scanline grid overlay
     float scanline = sin(uv.y * 800.0) * 0.15;
     color -= vec3(scanline);
 
-    // 4. Subtle RGB slot mask pattern
+    // subtle rgb slot mask pattern
     float mask = sin(uv.x * 1200.0) * 0.08;
     color += vec3(mask);
 
-    // 5. Bloom/Glow emulation
+    // bloom/glow emulation
     if (bloom > 0.0) {
         vec3 blurColor = texture(videoTexture, uv + vec2(0.005, 0.005)).rgb;
         blurColor += texture(videoTexture, uv - vec2(0.005, 0.005)).rgb;
@@ -195,25 +195,25 @@ uniform vec2 shift;
 
 void main() {
     vec2 uv = TexCoord;
-    // Read clean, current frame
+    // read clean, current frame
     vec4 current = texture(currentTexture, uv);
 
-    // Apply zoom, rotation, offset mapping to feedback texture coordinates
+    // apply zoom, rotation, offset mapping to feedback texture coordinates
     vec2 f_uv = uv - 0.5;
-    // Zoom
+    // zoom
     f_uv /= zoom;
-    // Rotate
+    // rotate
     float cosR = cos(rotation);
     float sinR = sin(rotation);
     f_uv = vec2(f_uv.x * cosR - f_uv.y * sinR, f_uv.x * sinR + f_uv.y * cosR);
     f_uv = f_uv + 0.5;
-    // Shift/Offset
+    // shift/offset
     f_uv -= shift;
 
-    // Read historical feedback buffer
+    // read historical feedback buffer
     vec4 feedback = texture(feedbackTexture, f_uv);
 
-    // Blend current with historical feedback
+    // blend current with historical feedback
     FragColor = mix(current, feedback, gain);
 }
 )";
@@ -227,7 +227,7 @@ void main() {
 }
 )";
 
-// Read exports before drawing the preview background to preserve alpha.
+// read exports before drawing the preview background to preserve alpha
 const char* transparencyGridShaderSource = R"(#version 330 core
 out vec4 FragColor;
 void main() {
@@ -257,7 +257,7 @@ void main() {
 }
 )";
 
-// Preserve source alpha even for shaders that ignore transparency.
+// preserve source alpha even for shaders that ignore transparency
 const char* alphaGuardShaderSource = R"(#version 330 core
 in vec2 TexCoord;
 out vec4 FragColor;
@@ -271,8 +271,8 @@ void main() {
 }
 )";
 
-// Applies clip-level masks ("Mask clip" in the Masks panel) to the layer's
-// alpha. Output stays straight alpha like every other pass.
+// applies clip-level masks ("Mask clip" in the masks panel) to the layer's
+// alpha. output stays straight alpha like every other pass
 const char* clipAlphaMaskShaderSource = R"(#version 330 core
 in vec2 TexCoord;
 out vec4 FragColor;
@@ -284,14 +284,14 @@ void main() {
 }
 )";
 
-// Pack top-down I420 as consecutive Y, U and V planes.
+// pack top-down i420 as consecutive Y, U and V planes
 const char* yuvExportShaderSource = R"(#version 330 core
 out vec4 FragColor;
 uniform sampler2D sourceTexture;
 uniform ivec2 frameSize;
 uniform int flattenAlpha;
-// Limited-range coefficients of the output matrix (BT.709 for HD, BT.601 for
-// SD; see engine/colourspace.h). RGB in 0..1.
+// limited-range coefficients of the output matrix (bt.709 for hd, bt.601 for
+// sd; see engine/colourspace.h). rgb in 0..1
 uniform vec3 yCoef;
 uniform vec3 uCoef;
 uniform vec3 vCoef;
@@ -337,25 +337,25 @@ uniform float rotation;
 
 void main() {
     vec2 uv = TexCoord - 0.5;
-    // Apply audio-reactive rotation
+    // apply audio-reactive rotation
     float angle = rotation * bass * 3.14159;
     float s = sin(angle);
     float c = cos(angle);
     mat2 rot = mat2(c, -s, s, c);
     uv = rot * uv;
-    // Apply audio-reactive zoom and non-linear fractal warp
+    // apply audio-reactive zoom and non-linear fractal warp
     float z = zoom - (treble * 0.1);
     float radius = length(uv);
     uv *= z - (sin(radius * 10.0 - time * 5.0) * mid * 0.05);
     uv += 0.5;
-    // Chromatic aberration driven by bass. Sample alpha from center to preserve
-    // transparency correctly across the distorted/offset RGB channels.
+    // chromatic aberration driven by bass. sample alpha from center to preserve
+    // transparency correctly across the distorted/offset rgb channels
     float r = texture(videoTexture, uv + (uv - 0.5) * bass * 0.05).r;
     float g = texture(videoTexture, uv).g;
     float b = texture(videoTexture, uv - (uv - 0.5) * bass * 0.05).b;
     float a = texture(videoTexture, uv).a;
     vec4 color = vec4(r, g, b, a);
-    // Brighten based on mid/treble hits
+    // brighten based on mid/treble hits
     color.rgb *= 1.0 + (mid * 0.2) + (treble * 0.2);
     FragColor = color;
 }
@@ -372,7 +372,7 @@ uniform float intensity;
 void main() {
     vec4 c1 = texture(videoTexture, TexCoord);
     vec4 c2 = texture(blendTexture, TexCoord);
-    // Scale to 255 integers to perform bitwise XOR
+    // scale to 255 integers to perform bitwise xor
     uvec3 u1 = uvec3(c1.rgb * 255.0);
     uvec3 u2 = uvec3(c2.rgb * 255.0);
     uvec3 xorVal = u1 ^ u2;
@@ -381,7 +381,7 @@ void main() {
 }
 )";
 
-// Both inputs use straight alpha with the image top at t = 1.
+// both inputs use straight alpha with the image top at t = 1
 const char* layerCompositeShaderSource = R"(#version 330 core
 in vec2 TexCoord;
 out vec4 FragColor;

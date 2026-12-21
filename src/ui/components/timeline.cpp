@@ -54,7 +54,7 @@ QFont timelineFont(int pixels, QFont::Weight weight = QFont::Normal) {
     return font;
 }
 
-// Allow subpixel scales so long sequences can fit the viewport.
+// allow subpixel scales so long sequences can fit the viewport
 constexpr double kMinScale = 1.0 / 60.0;
 } // namespace
 
@@ -72,7 +72,7 @@ std::vector<std::pair<QString, QString>> getTransitionChoices() {
     const auto categoryOf = [](const QString& id) {
         const ShaderPlugin* plugin = PluginManager::instance().findPlugin(id.toStdString());
         const QString category = plugin ? QString::fromStdString(plugin->category) : QString();
-        // Basic transitions first, then the others alphabetically.
+        // basic transitions first, then the others alphabetically
         return category.endsWith("/Basic") ? QString(" ") : category.toLower();
     };
     std::sort(choices.begin(), choices.end(), [&](const auto& a, const auto& b) {
@@ -98,7 +98,7 @@ QMap<QAction*, QString> addAudioTransitionActions(QMenu* menu) {
 }
 
 QMap<QAction*, QString> addTransitionActions(QMenu* menu) {
-    // Grouped by category: "Transitions/Glitch" goes in a "Glitch" submenu.
+    // grouped by category: "Transitions/Glitch" goes in a "Glitch" submenu
     QMap<QAction*, QString> actionToId;
     QMap<QString, QMenu*> submenus;
     menu->setToolTipsVisible(true);
@@ -141,7 +141,7 @@ bool trackLocked(int trackIndex) {
     return trackIndex >= 0 && trackIndex < static_cast<int>(tracks.size()) && tracks[trackIndex].locked;
 }
 
-// All keyframe times of a mask, in content time (footage seconds).
+// all keyframe times of a mask, in content time (footage seconds)
 std::vector<double> maskKeyTimes(const ClipMask& mask) {
     std::vector<double> times;
     for (const AnimationCurve* curve : { &mask.posXCurve, &mask.posYCurve, &mask.scaleXCurve, &mask.scaleYCurve,
@@ -184,7 +184,7 @@ double faderFraction(double db) {
     return std::clamp((db - Timeline::kLineMinDb) / (Timeline::kLineMaxDb - Timeline::kLineMinDb), 0.0, 1.0);
 }
 
-// Visible part of a fade (its length minus the part beyond the clip edge).
+// visible part of a fade (its length minus the part beyond the clip edge)
 double visibleFade(const ClipFade& fade) {
     return std::max(0.0, fade.length - fade.outside);
 }
@@ -198,12 +198,12 @@ const char* defaultTrackHex(const TimelineTrack& track) {
     return track.type == TimelineTrackType::Audio ? Labels::kDefaultAudio : Labels::kDefaultVideo;
 }
 
-// A track's colour: its header strip and the colour of unlabelled clips.
+// a track's colour: its header strip and the colour of unlabelled clips
 QColor trackColorOf(const TimelineTrack& track) {
     return LabelUi::color(track.color, defaultTrackHex(track));
 }
 
-// The colour a clip shows: its label, else its track's colour.
+// the colour a clip shows: its label, else its track's colour
 std::string effectiveLabel(const TimelineTrack& track, const ProjectClip& clip) {
     if (!clip.label.empty()) return clip.label;
     if (!track.color.empty()) return track.color;
@@ -233,7 +233,7 @@ Timeline::Timeline(QWidget* parent) : QWidget(parent) {
     connect(&AppState::instance(), &AppState::stateChanged, this, [this] {
         if (draggingClip || dragPending) cancelClipDrag(false);
     });
-    // Waveforms arrive in the background; repaint as they grow.
+    // waveforms arrive in the background; repaint as they grow
     connect(&WaveformCache::instance(), &WaveformCache::updated, this, [this](const QString&) { update(); });
     connect(&ThumbnailCache::instance(), &ThumbnailCache::updated, this, [this](const QString&) { update(); });
 }
@@ -285,7 +285,7 @@ int Timeline::trackAtY(int y) const {
         if (y < top + h) return i;
         top += h;
     }
-    // Below the last track: rows of default height (drop / move targets).
+    // below the last track: rows of default height (drop / move targets)
     return count + (y - top) / kVideoTrackHeight;
 }
 
@@ -302,7 +302,7 @@ QRect Timeline::clipRectAt(int top, int h, bool audio, const ProjectClip& clip) 
     const int x0 = timeToX(clip.timelineStart);
     const int x1 = timeToX(clip.timelineStart + clip.sourceDuration);
     const int w = std::max(1, x1 - x0);
-    // Video rows keep a lane under the clips for transitions.
+    // video rows keep a lane under the clips for transitions
     return audio ? QRect(x0, top + 2, w, h - 4) : QRect(x0, top + 3, w, h - 14);
 }
 
@@ -349,8 +349,8 @@ QStringList Timeline::headerButtons(int trackIndex) const {
     const auto& tracks = Project::instance().getTracks();
     if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size())) return {};
     if (tracks[trackIndex].type == TimelineTrackType::Audio) return {"mute", "solo", "lock", "sync"};
-    // Projects without audio tracks hear their video tracks (Sync Lock stays
-    // in the header menu there: the header has no room for a fifth button).
+    // projects without audio tracks hear their video tracks (sync lock stays
+    // in the header menu there: the header has no room for a fifth button)
     if (legacyAudio()) return {"mute", "solo", "hide", "lock"};
     return {"hide", "lock", "sync"};
 }
@@ -408,8 +408,8 @@ double Timeline::yToSpeed(const QRect& lane, double y) const {
     return ClipTime::clampSpeed(std::exp2(lo + f * (hi - lo)));
 }
 
-// Snaps a timeline time to the playhead, clip edges and the clip's own keys
-// (Ctrl disables snapping, as for clip drags).
+// snaps a timeline time to the playhead, clip edges and the clip's own keys
+// (ctrl disables snapping, as for clip drags)
 double Timeline::snapTimelineTime(double time, const std::string& clipId, Qt::KeyboardModifiers modifiers) const {
     if (modifiers & Qt::ControlModifier) return time;
     const double threshold = static_cast<double>(snapPx()) / pixelsPerSecond;
@@ -535,7 +535,7 @@ void Timeline::pruneSelection() {
         selectedTransTrackIndex = -1;
         selectedTransIndex = -1;
     }
-    // Automation selection: drop it when its clip or element is gone.
+    // automation selection: drop it when its clip or element is gone
     if (selectedPart != Part::None) {
         const ProjectClip* clip = TimelineEdit::clipById(tracks, selectedPartClip);
         const bool valid = clip && ((selectedPart == Part::GainKey && selectedPartIndex < static_cast<int>(clip->gainKeys.size())) ||
@@ -568,7 +568,7 @@ void Timeline::setSelectedTrack(int index) {
 void Timeline::setSpeedCurveVisible(const std::string& clipId, bool visible) {
     if (visible) {
         speedCurveClips.insert(clipId);
-        // A speed curve needs room: grow a short track (one undo step).
+        // a speed curve needs room: grow a short track (one undo step)
         auto& tracks = Project::instance().getTracks();
         const TimelineEdit::ClipLocation at = TimelineEdit::findClip(tracks, clipId);
         constexpr int kSpeedCurveHeight = 96;
@@ -621,7 +621,7 @@ bool Timeline::hitTestClipEdge(const QPoint& pos, int& trackIndex, int& clipInde
     for (int c = 0; c < static_cast<int>(tracks[row].clips.size()); ++c) {
         const auto& clip = tracks[row].clips[c];
         const QRect rect = clipRect(row, clip);
-        // Audio clips keep their top band for the fade handles.
+        // audio clips keep their top band for the fade handles
         const int top = audioControls(row) ? rect.top() + kFadeBand + 1 : rect.top();
         if (pos.y() < top || pos.y() > rect.bottom()) continue;
         const int x0 = rect.left();
@@ -648,8 +648,8 @@ void Timeline::emitSelection() {
 void Timeline::selectClipAt(int trackIndex, int clipIndex, Qt::KeyboardModifiers modifiers) {
     const auto& tracks = Project::instance().getTracks();
     const ProjectClip& clip = tracks[trackIndex].clips[clipIndex];
-    // Alt (or Linked Selection off) selects one clip of a linked pair on its
-    // own; Alt also selects one clip of a group.
+    // alt (or linked selection off) selects one clip of a linked pair on its
+    // own; alt also selects one clip of a group
     const bool ignoreLinks = (modifiers & Qt::AltModifier) || !linkedSelectionOn;
     std::set<std::string> group{clip.id};
     if (!(modifiers & Qt::AltModifier)) group = TimelineEdit::expandGroups(tracks, group);
@@ -657,7 +657,7 @@ void Timeline::selectClipAt(int trackIndex, int clipIndex, Qt::KeyboardModifiers
     selectedTransTrackIndex = -1;
     selectedTransIndex = -1;
     if (modifiers & Qt::ControlModifier) {
-        // Toggle the clip (and its link group) in or out of the selection.
+        // toggle the clip (and its link group) in or out of the selection
         if (selectedIds.count(clip.id)) {
             for (const auto& id : group) selectedIds.erase(id);
             if (!selectedIds.count(primaryId)) primaryId = selectedIds.empty() ? std::string() : *selectedIds.begin();
@@ -669,7 +669,7 @@ void Timeline::selectClipAt(int trackIndex, int clipIndex, Qt::KeyboardModifiers
         return;
     }
     if (modifiers & Qt::ShiftModifier) {
-        // Range: every clip between the anchor and this clip, across the tracks in between.
+        // range: every clip between the anchor and this clip, across the tracks in between
         const TimelineEdit::ClipLocation anchor = rangeAnchorId.empty()
             ? TimelineEdit::ClipLocation{} : TimelineEdit::findClip(tracks, rangeAnchorId);
         if (anchor) {
@@ -687,7 +687,7 @@ void Timeline::selectClipAt(int trackIndex, int clipIndex, Qt::KeyboardModifiers
         return;
     }
     if (!modifiers.testFlag(Qt::AltModifier) && selectedIds.count(clip.id) && selectedIds.size() > group.size()) {
-        // Defer collapsing a selection until release so a drag moves the entire group.
+        // defer collapsing a selection until release so a drag moves the entire group
         collapseOnRelease = true;
         collapseAlone = modifiers & Qt::AltModifier;
     } else {
@@ -982,7 +982,7 @@ void Timeline::clearInOutPoints() {
 
 void Timeline::setPlayhead(double time) {
     if (playheadTime == time) return;
-    // Repaint only the old and new playhead strips.
+    // repaint only the old and new playhead strips
     const int oldX = timeToX(playheadTime);
     playheadTime = time;
     const int newX = timeToX(playheadTime);
@@ -1028,7 +1028,7 @@ void Timeline::setThumbnailMode(Thumbnails mode) {
     update();
 }
 
-// Sample thumbnails through the clip time map, including holds and reverse.
+// sample thumbnails through the clip time map, including holds and reverse
 void Timeline::paintThumbnails(QPainter& painter, const ProjectClip& clip, const QRect& area, const QRect& exposed) {
     const int height = area.height();
     if (height < 14 || area.width() < 6) return;
@@ -1077,8 +1077,8 @@ void Timeline::paintThumbnails(QPainter& painter, const ProjectClip& clip, const
     painter.restore();
 }
 
-// A generated clip (text, matte, bars, leader) shows its own picture at the
-// head; an adjustment layer shows a light hatch (it has no picture).
+// a generated clip (text, matte, bars, leader) shows its own picture at the
+// head; an adjustment layer shows a light hatch (it has no picture)
 void Timeline::paintGeneratorPreview(QPainter& painter, const ProjectClip& clip, const QRect& area, const QRect& exposed) {
     painter.save();
     painter.setClipRect(area.intersected(exposed));
@@ -1094,7 +1094,7 @@ void Timeline::paintGeneratorPreview(QPainter& painter, const ProjectClip& clip,
         QString::fromUtf8(QJsonDocument(clip.generatorSettings).toJson(QJsonDocument::Compact)) + '|' + QString::number(height);
     ProjectClip::GeneratorTime clock{};
     if (Generators::isAnimated(clip.generator, clip.generatorSettings)) {
-        // Moving titles enter from off screen; sample the middle of the visible piece.
+        // moving titles enter from off screen; sample the middle of the visible piece
         const double local = clip.generator == Generators::kText ? clip.sourceDuration / 2.0 : 0.0;
         clock = clip.generatorTimeAt(clip.timelineStart + local);
         key += '|' + QString::number(clock.position, 'g', 17) + '|' + QString::number(clock.duration, 'g', 17);
@@ -1117,9 +1117,9 @@ void Timeline::paintGeneratorPreview(QPainter& painter, const ProjectClip& clip,
         preview = new QImage(std::move(framed));
         previews.insert(key, preview);
     }
-    // One picture at the head; a matte fills the clip with its colour.
+    // one picture at the head; a matte fills the clip with its colour
     if (clip.generator == Generators::kColor) {
-        // The picture's own colour (user content: never theme-remapped).
+        // the picture's own colour (user content: never theme-remapped)
         painter.fillRect(area, preview->pixelColor(preview->width() / 2, preview->height() / 2));
     } else {
         painter.drawImage(QPoint(area.left(), area.top()), *preview);
@@ -1224,7 +1224,7 @@ void Timeline::zoomOut() {
 }
 
 void Timeline::fitSequence() {
-    // Fit the footage, not the extra space after the final edit.
+    // fit the footage, not the extra space after the final edit
     QScrollArea* area = scrollArea();
     zoomFit(area ? area->viewport()->width() : width(), Project::instance().getDuration());
     if (area) area->horizontalScrollBar()->setValue(0);
@@ -1256,7 +1256,7 @@ void Timeline::zoomAt(double factor, int anchorX) {
     setMinimumWidth(contentWidth());
     update();
     if (!area) return;
-    // The scroll range follows the new width after the layout pass.
+    // the scroll range follows the new width after the layout pass
     QPointer<Timeline> self(this);
     QTimer::singleShot(0, this, [self, area, anchorTime, viewportX] {
         if (!self) return;
@@ -1319,7 +1319,7 @@ bool Timeline::hitTestClip(const QPoint& pos, int& trackIndex, int& clipIndex, d
 }
 
 void Timeline::paintMeter(QPainter& painter, const QRect& rect, const Meter& meter, bool vertical) const {
-    // -60..0 dB, linear in dB; green to -12, amber to -3, red above.
+    // -60..0 dB, linear in dB; green to -12, amber to -3, red above
     const auto fraction = [](float level) {
         if (level <= 0.0f) return 0.0;
         return std::clamp((20.0 * std::log10(level) + 60.0) / 60.0, 0.0, 1.0);
@@ -1364,7 +1364,7 @@ void Timeline::paintAudioClip(QPainter& painter, int trackIndex, const ProjectCl
         return std::clamp((x - kHeaderWidth) / pixelsPerSecond - clip.timelineStart, 0.0, duration);
     };
 
-    // Map each pixel column to its source interval before reading peaks.
+    // map each pixel column to its source interval before reading peaks
     const auto peaks = WaveformCache::instance().peaks(clip.filePath, !dragPending);
     painter.setRenderHint(QPainter::Antialiasing, false);
     if (peaks) {
@@ -1414,7 +1414,7 @@ void Timeline::paintAudioClip(QPainter& painter, int trackIndex, const ProjectCl
     }
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    // Sample curves densely only where the gain line bends.
+    // sample curves densely only where the gain line bends
     const QRect lane = volumeLane(rect);
     const auto append = [](QPolygonF& line, double x, double y, bool last) {
         const int n = line.size();
@@ -1432,7 +1432,7 @@ void Timeline::paintAudioClip(QPainter& painter, int trackIndex, const ProjectCl
         append(total, x, laneDbToY(lane, totalDb), x + 2 > x1 + 1);
     }
     const bool selectedClip = selectedIds.count(clip.id) > 0;
-    // Fade spans (timeline x) that intersect the drawn range.
+    // fade spans (timeline x) that intersect the drawn range
     const double inEnd = clip.timelineStart + visibleFade(env.fadeIn);
     const double outStart = clip.timelineStart + clip.sourceDuration - visibleFade(env.fadeOut);
     std::vector<std::pair<int, int>> fadeSpans;
@@ -1440,7 +1440,7 @@ void Timeline::paintAudioClip(QPainter& painter, int trackIndex, const ProjectCl
     if (env.fadeOut.active()) fadeSpans.emplace_back(std::max(x0, timeToX(outStart) - 1), std::min(x1 + 1, rect.left() + rect.width()));
     for (const auto& [from, to] : fadeSpans) {
         if (to <= from) continue;
-        // Shade what the fade removes (between the level and the fade curve).
+        // shade what the fade removes (between the level and the fade curve)
         QPolygonF level;
         QPolygonF faded;
         for (int x = from; x <= to; x += 2) {
@@ -1462,7 +1462,7 @@ void Timeline::paintAudioClip(QPainter& painter, int trackIndex, const ProjectCl
     painter.setPen(QPen(colors.audioLevel, selectedClip ? 1.6 : 1.25));
     painter.drawPolyline(total);
 
-    // Keyframes (pinned to footage): diamonds = straight, circles = eased.
+    // keyframes (pinned to footage): diamonds = straight, circles = eased
     for (int i = 0; i < static_cast<int>(clip.gainKeys.size()); ++i) {
         const GainKey& key = clip.gainKeys[static_cast<size_t>(i)];
         if (key.sourceTime < std::min(map.sourceStart(), map.sourceEnd()) - 1e-6 ||
@@ -1484,7 +1484,7 @@ void Timeline::paintAudioClip(QPainter& painter, int trackIndex, const ProjectCl
     }
     painter.setBrush(Qt::NoBrush);
 
-    // Fade handles at the top corners (squares; filled when a fade exists).
+    // fade handles at the top corners (squares; filled when a fade exists)
     const auto drawHandle = [&](int x, bool active, bool selected) {
         const QRect handle(x - kHandle / 2, rect.top() + 1, kHandle, kHandle);
         painter.setPen(QPen(selected ? colors.ink : colors.audioLevel, selected ? 1.6 : 1.0));
@@ -1509,7 +1509,7 @@ void Timeline::paintSpeedCurve(QPainter& painter, int trackIndex, const ProjectC
     const int x0 = std::max(rect.left(), exposed.left() - 2);
     const int x1 = std::min(rect.left() + rect.width() - 1, exposed.right() + 2);
     painter.fillRect(rect.intersected(exposed.adjusted(-2, 0, 2, 0)), QColor(10, 10, 30, 110));
-    // 1x reference line.
+    // 1x reference line
     painter.setPen(QPen(QColor(160, 170, 255, 110), 1.0, Qt::DashLine));
     const double oneX = speedToY(lane, 1.0);
     painter.drawLine(QPointF(x0, oneX), QPointF(x1, oneX));
@@ -1595,14 +1595,14 @@ void Timeline::paintHeaders(QPainter& painter, const QRect& exposed, const std::
         const QString tag = (audio ? QString("A%1") : QString("V%1")).arg(number);
         const QColor trackColor = trackColorOf(track);
         if (i == selectedTrack) painter.fillRect(header, colors.accentSoft);
-        // Track colour strip (full strength on the selected track).
+        // track colour strip (full strength on the selected track)
         QColor strip = trackColor;
         if (i != selectedTrack) strip.setAlpha(150);
         painter.fillRect(QRect(header.left(), header.top(), 4, std::max(1, header.height() - 1)), strip);
         painter.setPen(colors.line);
         painter.drawLine(header.left(), header.bottom(), header.right(), header.bottom());
 
-        // Silenced: muted, or another track is soloed.
+        // silenced: muted, or another track is soloed
         const bool silenced = audible && (track.muted || (anySolo && !track.solo));
         const QStringList buttons = headerButtons(i);
         const int nameRight = buttons.isEmpty() ? header.right() - 6 : headerButtonRect(i, 0).left() - 3;
@@ -1624,7 +1624,7 @@ void Timeline::paintHeaders(QPainter& painter, const QRect& exposed, const std::
         painter.drawText(QRect(header.left() + 36, header.top() + 3, std::max(0, nameRight - (header.left() + 36)), 16),
                          Qt::AlignLeft | Qt::AlignVCenter, name);
 
-        // Toggle buttons: lit when on.
+        // toggle buttons: lit when on
         for (int slot = 0; slot < buttons.size(); ++slot) {
             const QString& what = buttons[slot];
             const QRect button = headerButtonRect(i, slot);
@@ -1636,8 +1636,8 @@ void Timeline::paintHeaders(QPainter& painter, const QRect& exposed, const std::
             else if (what == "lock") { on = track.locked; letter = "L"; lit = QColor(150, 160, 255, 255); }
             else if (what == "hide") { on = track.hidden; letter = "H"; lit = QColor(170, 170, 178, 255); }
             if (what == "sync") {
-                // Sync Lock: on by default, so it is drawn quietly when on and
-                // crossed out when off (the state worth noticing).
+                // sync lock: on by default, so it is drawn quietly when on and
+                // crossed out when off (the state worth noticing)
                 const bool syncOn = track.syncLocked && !track.locked;
                 const QColor ink = track.syncLocked ? colors.audio : colors.inkSubtle;
                 painter.setPen(QPen(track.syncLocked ? colors.audio : colors.lineStrong, 1.0));
@@ -1666,7 +1666,7 @@ void Timeline::paintHeaders(QPainter& painter, const QRect& exposed, const std::
             painter.drawText(button, Qt::AlignCenter, letter);
         }
 
-        // Second line: states that have no button, and layer effects.
+        // second line: states that have no button, and layer effects
         const bool layerFx = !track.layerEffects.empty() || !track.layerMasks.empty();
         if (header.height() >= 32) {
             QStringList states;
@@ -1680,7 +1680,7 @@ void Timeline::paintHeaders(QPainter& painter, const QRect& exposed, const std::
             }
         }
 
-        // Track fader and meter.
+        // track fader and meter
         const QRect fader = headerFaderRect(i);
         if (!fader.isNull()) {
             const double db = linearToFaderDb(track.volume);
@@ -1718,7 +1718,7 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
         showDuplicateFrames ? TimelineEdit::duplicateFrames(Project::instance().getTracks())
                             : std::map<std::string, std::vector<TimelineEdit::DuplicateRange>>{};
 
-    // Fonts used inside the per-clip and per-transition loops, built once.
+    // fonts used inside the per-clip and per-transition loops, built once
     const QFont buttonFont = timelineFont(11, QFont::Bold);
     const QFont transitionLabelFont = timelineFont(10);
     const QFont clipFont = timelineFont(12);
@@ -1726,7 +1726,7 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
 
     painter.fillRect(exposed, colors.canvas);
 
-    // Track rows: separators, plus a tint for the selected track.
+    // track rows: separators, plus a tint for the selected track
     const int videos = TrackLayout::videoCount(tracks);
     for (int row = 0; row < static_cast<int>(tracks.size()); ++row) {
         const int i = TrackLayout::flipVideoBand(row, videos);
@@ -1739,7 +1739,7 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
         painter.drawLine(exposed.left(), y + h, exposed.right(), y + h);
     }
 
-    // Ruler.
+    // ruler
     painter.fillRect(QRect(exposed.left(), 0, exposed.width(), kRulerHeight), colors.surface);
     painter.setPen(colors.line);
     painter.drawLine(exposed.left(), kRulerHeight, exposed.right(), kRulerHeight);
@@ -1797,7 +1797,7 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
         }
     }
 
-    // Completed stacked previews sit above the transition strip in the ruler.
+    // completed stacked previews sit above the transition strip in the ruler
     for (const auto& [begin, end] : stackRanges) {
         const int x1 = timeToX(begin);
         const int x2 = timeToX(end);
@@ -1862,10 +1862,10 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
             const QRect rect = clipRectAt(y, rowHeight, isAudioTrack, clip);
             const bool clipVisible = spanVisible(rect.left(), rect.left() + rect.width(), 4);
             if (clipVisible) {
-                // Disabled clips (Clip > Enable off) stay visible but dimmed.
+                // disabled clips (clip > enable off) stay visible but dimmed
                 painter.setOpacity((track.hidden ? 0.35 : (silenced ? 0.5 : 1.0)) * (clip.enabled ? 1.0 : 0.45));
-                // Label colour (the clip's, else the track's): a dark tint of it
-                // as the body and the colour itself as the border.
+                // label colour (the clip's, else the track's): a dark tint of it
+                // as the body and the colour itself as the border
                 const bool labelled = !clip.label.empty() || !track.color.empty();
                 const QColor labelColor = labelled ? QColor(LabelUi::color(effectiveLabel(track, clip), defaultTrackHex(track)))
                                                    : QColor(0, 0, 0, 0);
@@ -1907,10 +1907,10 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
 
                 int nameInset = isAudioTrack ? kHandle + 4 : 5;
                 const int textTop = rect.top();
-                // With thumbnails, the name sits in the band above them.
+                // with thumbnails, the name sits in the band above them
                 const int textHeight = isAudioTrack ? kFadeBand + 6 : (showThumbnails ? kNameBand : rect.height());
                 if (!clip.linkId.empty()) {
-                    // Chain glyph: this clip is linked (moves/selects with its partner).
+                    // chain glyph: this clip is linked (moves/selects with its partner)
                     const QPoint c(rect.left() + nameInset + 4, textTop + textHeight / 2);
                     painter.setPen(QPen(isSelected ? QColor("#FFFFFF") : colors.accentLight, 1.3));
                     painter.drawEllipse(QRect(c.x() - 5, c.y() - 3, 6, 6));
@@ -1922,7 +1922,7 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
                 if (isAudioTrack && clip.gainKeys.empty() && std::abs(clip.volume - 1.0) > 1e-6) {
                     clipName += "  " + dbText(ClipGain::linearToDb(clip.volume));
                 }
-                // Speed badge on the right: 2x, 0.5x, reversed, ramp.
+                // speed badge on the right: 2x, 0.5x, reversed, ramp
                 int badgeWidth = 0;
                 if (!clip.speed.isIdentity()) {
                     QString badge = clip.speed.hold ? QString("HOLD")
@@ -1950,18 +1950,18 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
                 const QRect nameRect(rect.left() + nameInset, textTop, std::max(0, rect.width() - nameInset - badgeWidth - 30), textHeight);
                 painter.drawText(nameRect, Qt::AlignLeft | Qt::AlignVCenter, QFontMetrics(clipFont).elidedText(clipName, Qt::ElideRight, nameRect.width()));
 
-                // [FX]: the clip has effects (its own, or its track's list in
-                // older projects).
+                // [fx]: the clip has effects (its own, or its track's list in
+                // older projects)
                 if (!isAudioTrack && (clip.useClipEffects ? !clip.effects.empty() : !track.effects.empty())) {
                     painter.setPen(darkBand ? QColor(Qt::white) : colors.accentLight);
                     painter.drawText(QRect(rect.left(), textTop, std::max(0, rect.width() - 5 - badgeWidth), textHeight),
                                      Qt::AlignRight | Qt::AlignVCenter, "[FX]");
                 }
 
-                // Mask keyframes as small diamonds along the clip's bottom edge
-                // (content time, mapped to where that footage plays).
+                // mask keyframes as small diamonds along the clip's bottom edge
+                // (content time, mapped to where that footage plays)
                 if (!isAudioTrack && !clip.masks.empty()) {
-                    // Each mask's keys in that mask's colour.
+                    // each mask's keys in that mask's colour
                     painter.setPen(Qt::NoPen);
                     const auto map = clip.timeMap();
                     for (const ClipMask& mask : clip.masks) {
@@ -1979,7 +1979,7 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
                     painter.setBrush(Qt::NoBrush);
                 }
                 if (speedCurveClips.count(clip.id) && !clip.speed.hold) paintSpeedCurve(painter, static_cast<int>(tIdx), clip, rect, exposed);
-                // Duplicate frame markers: a stripe under footage another clip also shows.
+                // duplicate frame markers: a stripe under footage another clip also shows
                 if (!isAudioTrack && showDuplicateFrames) {
                     const auto found = duplicates.find(clip.id);
                     if (found != duplicates.end()) {
@@ -2011,8 +2011,8 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
             }
         }
         if (isAudioTrack) {
-            // Crossfades: the two gain curves over the clips, and a lane box
-            // with handles (drag to change the duration) as for video.
+            // crossfades: the two gain curves over the clips, and a lane box
+            // with handles (drag to change the duration) as for video
             const int laneY = y + rowHeight - 9;
             const int laneH = 6;
             const int kHandleW = 5;
@@ -2186,7 +2186,7 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
     }
 
     if (currentTool == Tool::Razor && razorTrack >= 0 && razorTrack < static_cast<int>(tracks.size())) {
-        // Where a click would cut: this track, or every track with Shift.
+        // where a click would cut: this track, or every track with shift
         const int x = timeToX(razorTime);
         const int row = TrackLayout::flipVideoBand(razorTrack, videos);
         const int top = razorAllTracks ? kRulerHeight : tops[row];
@@ -2211,7 +2211,7 @@ void Timeline::paintDragBackground(QPainter& painter, const QRect& exposed, cons
     const QRect view = QRect(mapFrom(viewport, QPoint()), viewport->size()).intersected(rect());
     if (view.isEmpty() || !view.contains(exposed)) return paintContents(painter, exposed, tops, tracksBottom);
 
-    // Cache one viewport, never a pixmap the length of the sequence.
+    // cache one viewport, never a pixmap the length of the sequence
     const qreal dpr = devicePixelRatioF();
     QRegion dirty;
     if (dragView.size() != view.size() || dragBackground.devicePixelRatio() != dpr || dragScale != pixelsPerSecond) {
@@ -2305,7 +2305,7 @@ void Timeline::paintDropPreview(QPainter& painter, const QRect& exposed, const s
 
 void Timeline::paintEvent(QPaintEvent* event) {
     const auto& colors = ThemeManager::instance().palette();
-    // Limit painting to the exposed area, not the full project width.
+    // limit painting to the exposed area, not the full project width
     const QRect exposed = event->rect();
     const auto& tracks = Project::instance().getTracks();
     const int videos = TrackLayout::videoCount(tracks);
@@ -2337,10 +2337,10 @@ void Timeline::paintEvent(QPaintEvent* event) {
         painter.setBrush(Qt::NoBrush);
     }
 
-    // Header column last: it stays put over the scrolled content.
+    // header column last: it stays put over the scrolled content
     if (exposed.intersects(QRect(headerLeft(), 0, kHeaderWidth, height()))) paintHeaders(painter, exposed, tops);
 
-    // Value next to the cursor while dragging (or hovering) a control.
+    // value next to the cursor while dragging (or hovering) a control
     const QString label = !dragLabel.isEmpty() ? dragLabel : hoverLabel;
     if (!label.isEmpty()) {
         const QPoint at = !dragLabel.isEmpty() ? dragLabelPos : hoverLabelPos;
@@ -2434,7 +2434,7 @@ Timeline::Hit Timeline::hitTestControls(const QPoint& pos) const {
             }
         }
         if (!audio) continue;
-        // Fade handles: the top band near each handle (they win over the trim edges).
+        // fade handles: the top band near each handle (they win over the trim edges)
         if (pos.y() <= rect.top() + kFadeBand + 2 && pos.y() >= rect.top() - 2 && rect.width() >= 2 * kHandle + 4) {
             const ClipEnvelope env = clip.envelope();
             const int inX = rect.left() + std::min(rect.width() - kHandle,
@@ -2529,7 +2529,7 @@ bool Timeline::pressControl(QMouseEvent* event) {
         break;
     }
 
-    // Clip controls. Locked tracks only select.
+    // clip controls. locked tracks only select
     if (hit.track < 0 || hit.clip < 0 || trackLocked(hit.track)) return false;
     const ProjectClip& clip = tracks[hit.track].clips[hit.clip];
     if (!selectedIds.count(clip.id)) {
@@ -2550,7 +2550,7 @@ bool Timeline::pressControl(QMouseEvent* event) {
         selectedPart = hit.part;
         selectedPartIndex = -1;
         dragPart = hit.part;
-        // Visible length (a split remnant's fade may start beyond the edge).
+        // visible length (a split remnant's fade may start beyond the edge)
         dragStartValue = hit.part == Part::FadeIn ? std::max(0.0, clip.fadeIn - clip.fadeInOutside)
                                                   : std::max(0.0, clip.fadeOut - clip.fadeOutOutside);
         break;
@@ -2561,7 +2561,7 @@ bool Timeline::pressControl(QMouseEvent* event) {
         break;
     case Part::GainLine:
         if (event->modifiers() & Qt::ControlModifier) {
-            // Ctrl-click on the line adds a keyframe (and drags it).
+            // ctrl-click on the line adds a keyframe (and drags it)
             addGainKeyAt(hit.track, hit.clip, xToTime(event->pos().x()));
             const ProjectClip& updated = tracks[hit.track].clips[hit.clip];
             dragStartKeys = updated.gainKeys;
@@ -2571,7 +2571,7 @@ bool Timeline::pressControl(QMouseEvent* event) {
             selectedPart = Part::None;
             dragPart = Part::GainLine;
             dragStartValue = ClipGain::linearToDb(clip.volume);
-            // The segment under the cursor: the key before it (-1: before the first).
+            // the segment under the cursor: the key before it (-1: before the first)
             const double source = dragStartMap.sourceAt(std::clamp(
                 (event->pos().x() - kHeaderWidth) / pixelsPerSecond - clip.timelineStart, 0.0, clip.sourceDuration));
             dragIndex = -1;
@@ -2649,11 +2649,11 @@ void Timeline::dragControl(QMouseEvent* event) {
         const QRect rect = clipRect(at.track, clip);
         const bool fadeIn = dragPart == Part::FadeIn;
         Q_UNUSED(rect);
-        // Relative to where the handle was grabbed (the handle sits a few
-        // pixels inside the clip, so absolute positions would jump).
+        // relative to where the handle was grabbed (the handle sits a few
+        // pixels inside the clip, so absolute positions would jump)
         const double dx = (pos.x() - dragOrigin.x()) / pixelsPerSecond;
         double length = dragStartValue + (fadeIn ? dx : -dx);
-        // Snap the fade's inner end to the playhead (Ctrl: no snapping).
+        // snap the fade's inner end to the playhead (ctrl: no snapping)
         if (!(event->modifiers() & Qt::ControlModifier)) {
             const double end = fadeIn ? clip.timelineStart + length : clip.timelineStart + clip.sourceDuration - length;
             if (snappingOn && std::abs(end - playheadTime) * pixelsPerSecond <= snapDistancePx) {
@@ -2661,7 +2661,7 @@ void Timeline::dragControl(QMouseEvent* event) {
             }
         }
         if (fine) length = std::round(length * 100.0) / 100.0;
-        // The two fades may meet but never overlap past each other.
+        // the two fades may meet but never overlap past each other
         const double other = fadeIn ? visibleFade({clip.fadeOut, clip.fadeOutOutside, clip.fadeOutShape})
                                     : visibleFade({clip.fadeIn, clip.fadeInOutside, clip.fadeInShape});
         length = std::clamp(length, 0.0, std::max(0.0, clip.sourceDuration - other));
@@ -2692,7 +2692,7 @@ void Timeline::dragControl(QMouseEvent* event) {
         key.gainDb = ClipGain::clampDb(laneYToDb(lane, startY + dy));
         if (original.gainDb <= kSilenceDb && dy == 0.0) key.gainDb = original.gainDb;
         if (!fine) {
-            // Horizontal: timing, pinned to footage, between the neighbours.
+            // horizontal: timing, pinned to footage, between the neighbours
             const double t = snapTimelineTime((pos.x() - kHeaderWidth) / pixelsPerSecond, clip.id, event->modifiers());
             const double local = std::clamp(t - clip.timelineStart, 0.0, clip.sourceDuration);
             double source = dragStartMap.sourceAt(local);
@@ -2723,7 +2723,7 @@ void Timeline::dragControl(QMouseEvent* event) {
         const QRect lane = volumeLane(clipRect(at.track, clip));
         const double dy = (pos.y() - dragOrigin.y()) * (fine ? 0.1 : 1.0);
         if (dragStartKeys.empty()) {
-            // No keyframes: the line is the clip volume.
+            // no keyframes: the line is the clip volume
             const double startDb = std::max(kLineMinDb, dragStartValue);
             const double db = laneYToDb(lane, laneDbToY(lane, startDb) + dy);
             const double gain = ClipGain::dbToLinear(db);
@@ -2734,7 +2734,7 @@ void Timeline::dragControl(QMouseEvent* event) {
             }
             dragLabel = "Clip " + dbText(db);
         } else {
-            // Keyframed: move the segment (its two keys) up or down together.
+            // keyframed: move the segment (its two keys) up or down together
             std::vector<GainKey> keys = dragStartKeys;
             const double reference = keys[static_cast<size_t>(std::max(0, dragIndex))].gainDb;
             const double offset = laneYToDb(lane, laneDbToY(lane, std::max(kLineMinDb, reference)) + dy) - std::max(kLineMinDb, reference);
@@ -2762,7 +2762,7 @@ void Timeline::dragControl(QMouseEvent* event) {
         const double startY = dragPart == Part::SpeedLine ? speedToY(lane, ClipTime::clampSpeed(dragStartSpeed.speed))
                                                           : speedToY(lane, dragStartSpeed.points[static_cast<size_t>(dragIndex)].speed);
         value = yToSpeed(lane, startY + (pos.y() - dragOrigin.y()) * (fine ? 0.1 : 1.0));
-        // Detent at 1x (scaled to the lane, so short tracks still reach 2x).
+        // detent at 1x (scaled to the lane, so short tracks still reach 2x)
         const double detent = std::min(4.0, lane.height() * 0.04);
         if (std::abs(speedToY(lane, value) - speedToY(lane, 1.0)) <= detent && !fine) value = 1.0;
         value = std::round(value * 100.0) / 100.0;
@@ -2772,8 +2772,8 @@ void Timeline::dragControl(QMouseEvent* event) {
             SpeedPoint& point = speed.points[static_cast<size_t>(dragIndex)];
             point.speed = value;
             if (!fine) {
-                // Source time from the map as it was when the drag began
-                // (snapped like keyframes; Ctrl disables snapping).
+                // source time from the map as it was when the drag began
+                // (snapped like keyframes; ctrl disables snapping)
                 const double t = snapTimelineTime((pos.x() - kHeaderWidth) / pixelsPerSecond, dragClipId, event->modifiers());
                 const double local = std::clamp(t - dragStartClipStart, 0.0, dragStartMap.duration());
                 double source = dragStartMap.sourceAt(local);
@@ -2801,7 +2801,7 @@ void Timeline::dragControl(QMouseEvent* event) {
     default:
         return;
     }
-    // Repaint what the gesture changed, plus the value label.
+    // repaint what the gesture changed, plus the value label
     QRect dirty;
     if (dragPart == Part::HeaderResize || dragPart == Part::SpeedPoint || dragPart == Part::SpeedLine) {
         dirty = rect(); // rows below move / the clip's length changes
@@ -2827,7 +2827,7 @@ void Timeline::addGainKeyAt(int trackIndex, int clipIndex, double timelineTime) 
     const ClipEnvelope env = clip.envelope();
     const double local = std::clamp(timelineTime - clip.timelineStart, 0.0, clip.sourceDuration);
     const double source = env.map.sourceAt(local);
-    // The key takes the current level there, so adding it changes nothing audible.
+    // the key takes the current level there, so adding it changes nothing audible
     const double db = env.levelDb(local);
     for (int i = 0; i < static_cast<int>(clip.gainKeys.size()); ++i) {
         if (std::abs(clip.gainKeys[static_cast<size_t>(i)].sourceTime - source) < 1e-3) {
@@ -2860,7 +2860,7 @@ void Timeline::addSpeedPointAt(int trackIndex, int clipIndex, double timelineTim
     const double local = std::clamp(timelineTime - clip.timelineStart, 0.0, clip.sourceDuration);
     ClipSpeed speed = clip.speed;
     const double source = map.sourceAt(local);
-    // Keep the current speed there; a first point keeps the constant speed.
+    // keep the current speed there; a first point keeps the constant speed
     speed.points.push_back({source, std::abs(map.speedAt(local))});
     speed = ClipTime::sanitized(speed);
     emit speedEditStarted(QString::fromStdString(clip.id));
@@ -2887,7 +2887,7 @@ void Timeline::deleteSelectedPart() {
         beginAudioGesture("Delete volume keyframe");
         const GainKey removed = clip.gainKeys[static_cast<size_t>(selectedPartIndex)];
         clip.gainKeys.erase(clip.gainKeys.begin() + selectedPartIndex);
-        // Removing the last key keeps its level as the clip volume.
+        // removing the last key keeps its level as the clip volume
         if (clip.gainKeys.empty()) clip.volume = ClipGain::dbToLinear(removed.gainDb);
         selectedPart = Part::None;
         changedAudio();
@@ -2940,7 +2940,7 @@ void Timeline::nudgeSelectedPart(int key, Qt::KeyboardModifiers modifiers) {
         if (key != Qt::Key_Left && key != Qt::Key_Right) return;
         const bool fadeIn = selectedPart == Part::FadeIn;
         const double step = big ? 0.1 : 0.01;
-        // Towards the clip's middle lengthens the fade.
+        // towards the clip's middle lengthens the fade
         const double delta = ((key == Qt::Key_Right) == fadeIn) ? step : -step;
         double& length = fadeIn ? clip.fadeIn : clip.fadeOut;
         const double other = fadeIn ? visibleFade({clip.fadeOut, clip.fadeOutOutside, clip.fadeOutShape})
@@ -3452,9 +3452,9 @@ void Timeline::paintMarkers(QPainter& painter, const QRect& exposed, int tracksB
     for (size_t i = 0; i < markers.size(); ++i) {
         const TimelineMarker& marker = markers[i];
         const int x = timeToX(marker.time);
-        // Its name may run up to the next marker.
+        // its name may run up to the next marker
         const int nextX = i + 1 < markers.size() ? timeToX(markers[i + 1].time) : x + 400;
-        // The headers are painted over anything left of the time axis.
+        // the headers are painted over anything left of the time axis
         const int endX = marker.duration > 0.0 ? timeToX(marker.time + marker.duration) : x;
         if (std::max(x + 6, endX) < axisLeft - 6 || x - 6 > exposed.right() ||
             std::max({x + 6, nextX, endX}) < exposed.left()) continue;
@@ -3465,7 +3465,7 @@ void Timeline::paintMarkers(QPainter& painter, const QRect& exposed, int tracksB
         painter.setPen(QPen(line, 1.0, selected ? Qt::SolidLine : Qt::DashLine));
         painter.drawLine(x, kRulerHeight, x, tracksBottom);
         if (marker.duration > 0.0) {
-            // A range marker: a band on the ruler to its out point.
+            // a range marker: a band on the ruler to its out point
             QColor band = color;
             band.setAlpha(selected ? 150 : 105);
             painter.fillRect(QRect(x, 3, std::max(1, endX - x), 6), band);
@@ -3482,7 +3482,7 @@ void Timeline::paintMarkers(QPainter& painter, const QRect& exposed, int tracksB
         if (!marker.name.empty()) {
             const int room = std::min(nextX - x - 12, 180);
             if (room >= 24) {
-                // Lower half of the ruler, clear of the time labels.
+                // lower half of the ruler, clear of the time labels
                 const QString text = metrics.elidedText(QString::fromStdString(marker.name), Qt::ElideRight, room - 6);
                 const QRect box(x + 7, 13, metrics.horizontalAdvance(text) + 6, 11);
                 painter.fillRect(box, QColor(17, 17, 22, 230));
@@ -3510,7 +3510,7 @@ bool Timeline::hitTestTransition(const QPoint& pos, int& trackIndex, int& transI
         if (!bodyRect.contains(pos)) continue;
         trackIndex = tIdx;
         transIndex = i;
-        // Left handle zone, right handle zone; a body hit is used for selection.
+        // left handle zone, right handle zone; a body hit is used for selection
         isLeftEdge = pos.x() <= startX + kHandleW;
         return true;
     }
@@ -3561,7 +3561,7 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
     hoverLabel.clear();
     if (event->button() == Qt::LeftButton) {
         if (currentTool == Tool::Hand && pos.x() >= headerLeft() + kHeaderWidth) {
-            // Hand: drag the view (the edit stays as it is).
+            // hand: drag the view (the edit stays as it is)
             handDragging = true;
             handOrigin = event->globalPosition().toPoint();
             if (QScrollArea* area = scrollArea()) {
@@ -3572,13 +3572,13 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
             return;
         }
         if (currentTool == Tool::Zoom && pos.x() >= headerLeft() + kHeaderWidth) {
-            // Zoom: in where clicked, Alt: out.
+            // zoom: in where clicked, alt: out
             zoomAt((event->modifiers() & Qt::AltModifier) ? 0.5 : 2.0, pos.x());
             return;
         }
         if (currentTool == Tool::Razor && pos.y() >= kRulerHeight && pos.x() >= headerLeft() + kHeaderWidth) {
-            // Razor: a click on a clip cuts it there (Shift: every track,
-            // Alt: not its linked clips). Nothing else happens on the tracks.
+            // razor: a click on a clip cuts it there (shift: every track,
+            // alt: not its linked clips). nothing else happens on the tracks
             int trackIndex = -1;
             int clipIndex = -1;
             double clipStart = 0.0;
@@ -3592,8 +3592,8 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
         }
         if ((currentTool == Tool::Slip || currentTool == Tool::Slide) && pos.y() >= kRulerHeight &&
             pos.x() >= headerLeft() + kHeaderWidth) {
-            // Slip: other footage in the same clip; Slide: move the clip
-            // between its neighbours.
+            // slip: other footage in the same clip; slide: move the clip
+            // between its neighbours
             int trackIndex = -1;
             int clipIndex = -1;
             double clipStart = 0.0;
@@ -3626,11 +3626,11 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
             }
             return;
         }
-        // Give controls priority over clip drags and trims.
+        // give controls priority over clip drags and trims
         if (pressControl(event)) return;
         selectedPart = Part::None;
 
-        // Markers on the ruler: click jumps to one, drag moves it.
+        // markers on the ruler: click jumps to one, drag moves it
         const int markerIndex = hitTestMarker(pos);
         if (markerIndex >= 0) {
             const TimelineMarker& marker = Project::instance().getMarkers()[static_cast<size_t>(markerIndex)];
@@ -3686,8 +3686,8 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
 
         int btnTrack = -1;
         double btnCutTime = 0.0;
-        // The "+" transition button only exists for the Selection tool: with
-        // a trim tool the cut itself is what gets dragged.
+        // the "+" transition button only exists for the selection tool: with
+        // a trim tool the cut itself is what gets dragged
         if (currentTool == Tool::Selection && hitTestTransitionButton(pos, btnTrack, btnCutTime)) {
             QMenu quickMenu(this);
             QMap<QAction*, QString> actionToId = addTransitionActions(&quickMenu);
@@ -3735,7 +3735,7 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
         int edgeClip = -1;
         bool leftEdge = false;
         if (hitTestClipEdge(pos, edgeTrack, edgeClip, leftEdge) && !trackLocked(edgeTrack)) {
-            // Trim: the clip (and its linked partners) edge follows the mouse.
+            // trim: the clip (and its linked partners) edge follows the mouse
             const auto& tracks = Project::instance().getTracks();
             const ProjectClip& clip = tracks[edgeTrack].clips[edgeClip];
             selectClipAt(edgeTrack, edgeClip, event->modifiers() & Qt::AltModifier);
@@ -3785,14 +3785,14 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
         }
 
         if (pos.y() < kRulerHeight || pos.x() < headerLeft() + kHeaderWidth) {
-            // Ruler: scrub (the selection stays); Shift snaps to edits and markers.
+            // ruler: scrub (the selection stays); shift snaps to edits and markers
             const double t = xToTime(pos.x());
             emit scrubbed((event->modifiers() & Qt::ShiftModifier) ? snapPlayheadTime(t) : t);
             return;
         }
 
-        // Empty track space: a click clears the selection and moves the
-        // playhead; a drag draws a selection box (Ctrl adds to the selection).
+        // empty track space: a click clears the selection and moves the
+        // playhead; a drag draws a selection box (ctrl adds to the selection)
         marqueePending = true;
         marqueeActive = false;
         marqueeOrigin = pos;
@@ -3833,7 +3833,7 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
             emit transitionSelected(transTrack, transIdx);
             emit selectionChanged();
             QMenu contextMenu(this);
-            QAction* propertiesAction = contextMenu.addAction("Transition Properties...");
+            QAction* propertiesAction = contextMenu.addAction("Transition Properties…");
             QMenu* changeTypeMenu = contextMenu.addMenu("Change Transition Type");
             const bool audioTrackTransition = Project::instance().getTracks()[static_cast<size_t>(transTrack)].type == TimelineTrackType::Audio;
             QMap<QAction*, QString> changeTypeActions = audioTrackTransition ? addAudioTransitionActions(changeTypeMenu)
@@ -3890,8 +3890,8 @@ void Timeline::mousePressEvent(QMouseEvent* event) {
             return;
         }
 
-        // Empty space: close the gap, paste,
-        // select all.
+        // empty space: close the gap, paste,
+        // select all
         QMenu contextMenu(this);
         const auto label = [](const QString& text, const QString& shortcutId) {
             const QString key = ShortcutManager::instance().displayText(shortcutId);
@@ -3973,8 +3973,8 @@ void Timeline::showClipContextMenu(const QPoint& globalPos, int trackIndex, int 
     QAction* cutAction = contextMenu.addAction(label("Cut", "edit.cut_selection"));
     QAction* copyAction = contextMenu.addAction(label("Copy", "edit.copy"));
     QAction* pasteAction = contextMenu.addAction(label("Paste at Playhead", "edit.paste"));
-    QAction* pasteAttributesAction = contextMenu.addAction(label("Paste Attributes...", "edit.paste_attributes"));
-    QAction* removeAttributesAction = contextMenu.addAction("Remove Attributes...");
+    QAction* pasteAttributesAction = contextMenu.addAction(label("Paste Attributes…", "edit.paste_attributes"));
+    QAction* removeAttributesAction = contextMenu.addAction("Remove Attributes…");
     QAction* duplicateAction = contextMenu.addAction(label("Duplicate", "edit.duplicate"));
     cutAction->setEnabled(!locked);
     duplicateAction->setEnabled(!locked);
@@ -4035,16 +4035,16 @@ void Timeline::showClipContextMenu(const QPoint& globalPos, int trackIndex, int 
         }
         matchFrameAction = videoMenu->addAction(label("Match Frame", "edit.match_frame"));
         matchFrameAction->setToolTip("Open the clip's media in the Source Monitor at the frame under the playhead.");
-        sceneDetectAction = videoMenu->addAction("Scene Edit Detection...");
+        sceneDetectAction = videoMenu->addAction("Scene Edit Detection…");
         sceneDetectAction->setToolTip("Find the hard cuts in the footage and cut the clip into its shots (or add markers).");
         sceneDetectAction->setEnabled(!locked && clicked.generator.empty());
-        stabilizeAction = videoMenu->addAction("Warp Stabilizer...");
+        stabilizeAction = videoMenu->addAction("Warp Stabilizer…");
         stabilizeAction->setToolTip("Smooth camera shake (written as Motion keyframes).");
         stabilizeAction->setEnabled(!locked && clicked.generator.empty());
     }
     contextMenu.addSeparator();
 
-    // Only offer link operations that are valid for this selection.
+    // only offer link operations that are valid for this selection
     QAction* linkAction = nullptr;
     QAction* unlinkAction = nullptr;
     if (TimelineEdit::canUnlink(tracks, selectedIds)) unlinkAction = contextMenu.addAction(label("Unlink Clips", "edit.unlink"));
@@ -4066,24 +4066,24 @@ void Timeline::showClipContextMenu(const QPoint& globalPos, int trackIndex, int 
     if (anyAudible) {
         auto* audioMenu = contextMenu.addMenu("Audio");
         audioMenu->setToolTipsVisible(true);
-        volumeAction = audioMenu->addAction("Clip Volume && Fades...");
+        volumeAction = audioMenu->addAction("Clip Volume && Fades…");
         volumeAction->setEnabled(!locked);
-        gainAction = audioMenu->addAction(label("Audio Gain...", "edit.audio_gain"));
+        gainAction = audioMenu->addAction(label("Audio Gain…", "edit.audio_gain"));
         gainAction->setToolTip("Set, adjust or normalize the clips' gain (Premiere's Audio Gain).");
         gainAction->setEnabled(!locked);
-        silenceAction = audioMenu->addAction("Remove Silence...");
+        silenceAction = audioMenu->addAction("Remove Silence…");
         silenceAction->setToolTip("Cut the quiet stretches out of these clips and close the gaps (jump cuts).");
         silenceAction->setEnabled(!locked);
-        channelsAction = audioMenu->addAction("Audio Channels && Pan...");
+        channelsAction = audioMenu->addAction("Audio Channels && Pan…");
         channelsAction->setToolTip("Fill Left / Right, Swap Channels or Mono, and the clip's own pan.");
         channelsAction->setEnabled(!locked);
         if (dedicatedAudio) {
-            duckAction = audioMenu->addAction("Auto Duck Under Dialogue...");
+            duckAction = audioMenu->addAction("Auto Duck Under Dialogue…");
             duckAction->setToolTip("Lower these (music) clips wherever the dialogue tracks speak, with volume keyframes.");
             duckAction->setEnabled(!locked);
         }
     }
-    QAction* speedAction = contextMenu.addAction(label("Speed/Duration...", "edit.speed"));
+    QAction* speedAction = contextMenu.addAction(label("Speed/Duration…", "edit.speed"));
     const ProjectClip& clicked = tracks[trackIndex].clips[clipIndex];
     speedAction->setEnabled(!locked && !clicked.speed.hold);
     if (clicked.speed.hold) speedAction->setToolTip("Trim the edges to change the length of a frame hold.");
@@ -4094,7 +4094,7 @@ void Timeline::showClipContextMenu(const QPoint& globalPos, int trackIndex, int 
     contextMenu.addSeparator();
     QAction* renameAction = contextMenu.addAction("Rename Clip");
     renameAction->setEnabled(oneTarget && !locked);
-    // Labels affect every selected clip. Track Color follows the track.
+    // labels affect every selected clip. track color follows the track
     QMenu* labelMenu = contextMenu.addMenu(
         LabelUi::swatch(LabelUi::color(effectiveLabel(tracks[trackIndex], clicked), defaultTrackHex(tracks[trackIndex]))),
         count > 1 ? QString("Label %1 Clips").arg(count) : QString("Label"));
@@ -4221,7 +4221,7 @@ void Timeline::mouseMoveEvent(QMouseEvent* event) {
         }
         double time = xToTime(event->pos().x());
         if (!(event->modifiers() & Qt::ControlModifier)) {
-            // Snap to the playhead, clip edges and the In/Out marks (Ctrl: free).
+            // snap to the playhead, clip edges and the in/out marks (ctrl: free)
             double best = static_cast<double>(snapPx()) / pixelsPerSecond;
             const auto consider = [&](double candidate) {
                 if (candidate >= 0.0 && std::abs(candidate - time) < best) {
@@ -4259,19 +4259,19 @@ void Timeline::mouseMoveEvent(QMouseEvent* event) {
             double newDuration = trans.duration;
             double newCenter = trans.cutTime;
             if (dragTransLeftEdge) {
-                // Left edge drag: the right edge (cutTime + dur/2) stays fixed.
+                // left edge drag: the right edge (cutTime + dur/2) stays fixed
                 const double origLeftTime = dragTransOriginalCutTime - dragTransOriginalDuration / 2.0;
                 const double fixedRight = dragTransOriginalCutTime + dragTransOriginalDuration / 2.0;
                 newDuration = std::max(kMinDur, fixedRight - (origLeftTime + deltaT));
                 newCenter = fixedRight - newDuration / 2.0;
             } else {
-                // Right edge drag: the left edge (cutTime - dur/2) stays fixed.
+                // right edge drag: the left edge (cutTime - dur/2) stays fixed
                 const double origRightTime = dragTransOriginalCutTime + dragTransOriginalDuration / 2.0;
                 const double fixedLeft = dragTransOriginalCutTime - dragTransOriginalDuration / 2.0;
                 newDuration = std::max(kMinDur, origRightTime + deltaT - fixedLeft);
                 newCenter = fixedLeft + newDuration / 2.0;
             }
-            // One undo step per drag; playback (crossfades) follows at once.
+            // one undo step per drag; playback (crossfades) follows at once
             if (std::abs(newDuration - trans.duration) > 1e-9 || std::abs(newCenter - trans.cutTime) > 1e-9) {
                 beginAudioGesture("Transition duration");
                 trans.duration = newDuration;
@@ -4287,7 +4287,7 @@ void Timeline::mouseMoveEvent(QMouseEvent* event) {
 
     if (trimming && (event->buttons() & Qt::LeftButton)) {
         double delta = static_cast<double>(event->pos().x() - kHeaderWidth) / pixelsPerSecond - dragPressTime;
-        // Slip moves footage, not edges: nothing to snap.
+        // slip moves footage, not edges: nothing to snap
         if (trimMode != TrimSlip && !(event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))) {
             double best = static_cast<double>(snapPx()) / pixelsPerSecond;
             const double raw = delta;
@@ -4313,7 +4313,7 @@ void Timeline::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
     if (!(event->buttons() & Qt::LeftButton)) {
-        // Hover: cursor and value of whatever the mouse is over.
+        // hover: cursor and value of whatever the mouse is over
         const Hit hit = hitTestControls(event->pos());
         const QString previous = hoverLabel;
         const QPoint previousPos = hoverLabelPos;
@@ -4406,7 +4406,7 @@ void Timeline::mouseMoveEvent(QMouseEvent* event) {
     }
 
     if (event->buttons() & Qt::LeftButton) {
-        // Shift: the playhead snaps to edits, markers and In/Out.
+        // shift: the playhead snaps to edits, markers and in/out
         const double t = xToTime(event->pos().x());
         emit scrubbed((event->modifiers() & Qt::ShiftModifier) ? snapPlayheadTime(t) : t);
     }
@@ -4426,7 +4426,7 @@ void Timeline::mouseReleaseEvent(QMouseEvent* event) {
             markerDragging = false;
             finishAudioGesture();
         } else {
-            // A click on a marker moves the playhead to it.
+            // a click on a marker moves the playhead to it
             for (const auto& marker : Project::instance().getMarkers()) {
                 if (marker.id == dragMarkerId) {
                     emit scrubbed(marker.time);
@@ -4466,8 +4466,8 @@ void Timeline::mouseReleaseEvent(QMouseEvent* event) {
         cancelClipDrag(!commit);
         if (commit) emit selectionMoveRequested(dragDelta, dragSteps, copy);
     } else if (collapseOnRelease && !primaryId.empty()) {
-        // Plain click (no drag) on a clip inside a multi-selection: that
-        // clip with its group and (with Linked Selection) linked clips.
+        // plain click (no drag) on a clip inside a multi-selection: that
+        // clip with its group and (with linked selection) linked clips
         const auto& tracks = Project::instance().getTracks();
         selectedIds = {primaryId};
         if (!collapseAlone) {
@@ -4555,7 +4555,7 @@ void Timeline::mouseDoubleClickEvent(QMouseEvent* event) {
         const bool fadeIn = hit.part == Part::FadeIn;
         const double current = fadeIn ? clip.fadeIn : clip.fadeOut;
         if (current <= 1e-9) {
-            // Default fade: half a second, at most a third of the clip.
+            // default fade: half a second, at most a third of the clip
             const double other = fadeIn ? clip.fadeOut : clip.fadeIn;
             const double length = std::max(0.0, std::min({0.5, clip.sourceDuration / 3.0, clip.sourceDuration - other}));
             beginAudioGesture(fadeIn ? "Fade in" : "Fade out");
@@ -4581,7 +4581,7 @@ void Timeline::mouseDoubleClickEvent(QMouseEvent* event) {
     default:
         break;
     }
-    // Anywhere else in an audio clip: add a volume keyframe there.
+    // anywhere else in an audio clip: add a volume keyframe there
     int trackIndex = -1;
     int clipIndex = -1;
     double clipStart = 0.0;
@@ -4600,7 +4600,7 @@ void Timeline::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     }
-    // Selected keyframes and markers take precedence over window shortcuts.
+    // selected keyframes and markers take precedence over window shortcuts
     if (!selectedMarkerId.empty() && selectedPart == Part::None) {
         if (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) {
             deleteMarker(selectedMarkerId);
@@ -4671,7 +4671,7 @@ bool Timeline::event(QEvent* event) {
     if (event->type() == QEvent::ShortcutOverride && selectedPart == Part::None && !selectedMarkerId.empty()) {
         auto* key = static_cast<QKeyEvent*>(event);
         if (key->key() == Qt::Key_Delete || key->key() == Qt::Key_Backspace || key->key() == Qt::Key_Escape) {
-            event->accept(); // the selected marker, not the window's Delete action
+            event->accept(); // the selected marker, not the window's delete action
             return true;
         }
     }
@@ -4857,7 +4857,7 @@ void Timeline::dropEvent(QDropEvent* event) {
         return;
     }
 
-    // A media item from the Project panel: overwrite there (Ctrl: insert).
+    // a media item from the project panel: overwrite there (ctrl: insert)
     if (event->mimeData()->hasFormat(MediaPool::kMediaMime)) {
         const QString mediaId = QString::fromUtf8(event->mimeData()->data(MediaPool::kMediaMime));
         if (!mediaId.isEmpty()) {

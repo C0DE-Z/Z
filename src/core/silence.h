@@ -8,14 +8,14 @@
 namespace Silence {
 
 struct Options {
-    double thresholdDb = -45.0; // RMS below this (dBFS) is silence
+    double thresholdDb = -45.0; // rms below this (dBFS) is silence
     double minSilence = 0.5;    // seconds; shorter pauses stay
     double padding = 0.15;      // seconds kept on each side of the speech
 };
 
 using Interval = std::pair<double, double>; // timeline seconds [start, end)
 
-// Returned ranges already exclude padding.
+// returned ranges already exclude padding
 inline std::vector<Interval> find(const std::vector<double>& rmsDb, double start, double window, const Options& options) {
     std::vector<Interval> runs;
     for (size_t i = 0; i < rmsDb.size(); ++i) {

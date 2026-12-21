@@ -1,4 +1,4 @@
-# Set Z_DIRECTML=OFF for offline builds.
+# set Z_DIRECTML=OFF for offline builds
 set(dml_root "${CMAKE_BINARY_DIR}/dml")
 set(Z_DML_PACKAGE_DIR "${dml_root}" CACHE PATH "Cache for verified NuGet archives")
 file(MAKE_DIRECTORY "${Z_DML_PACKAGE_DIR}")
@@ -9,8 +9,8 @@ function(z_nuget name version digest dir)
         file(DOWNLOAD "${url}" "${path}.part" TLS_VERIFY ON TIMEOUT 120 STATUS result)
         list(GET result 0 code)
         if(NOT code EQUAL 0)
-            # Native Windows curl can use the OS certificate store when a
-            # MinGW CMake build lacks its own CA bundle.
+            # native windows curl can use the os certificate store when a
+            # MinGW CMake build lacks its own ca bundle
             execute_process(COMMAND curl.exe --fail --location --max-time 120 --output "${path}.part" "${url}"
                             RESULT_VARIABLE code)
             if(NOT code EQUAL 0)
@@ -57,7 +57,7 @@ foreach(target z test_editor test_detector test_render_masks bench_export editor
         endif()
     endif()
 endforeach()
-# Stage the DLLs once per output directory (the app; the test executables share tests/).
+# stage the DLLs once per output directory (the app; the test executables share tests/)
 set(dml_stage_dirs bin)
 if(Z_BUILD_TESTS)
     list(APPEND dml_stage_dirs tests)

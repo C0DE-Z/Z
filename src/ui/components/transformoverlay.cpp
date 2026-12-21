@@ -16,7 +16,7 @@ constexpr double kHandleRadius = 7.0;
 constexpr double kRotateReach = 22.0;   // outside a corner: rotate
 constexpr double kRotateHandleGap = 26.0;
 
-// The eight scale handles (corners first), picture fractions.
+// the eight scale handles (corners first), picture fractions
 const std::array<QPointF, 8> kHandles = {QPointF(0, 0), QPointF(1, 0), QPointF(1, 1), QPointF(0, 1),
                                         QPointF(0.5, 0), QPointF(1, 0.5), QPointF(0.5, 1), QPointF(0, 0.5)};
 
@@ -72,8 +72,8 @@ QSizeF TransformOverlay::fittedSize(const State& state) const {
     const double h = std::max(1, height());
     double fitW = w;
     double fitH = h;
-    // As the compositor: fitted keeping the picture's aspect, unless it is
-    // within 1% of the frame's.
+    // as the compositor: fitted keeping the picture's aspect, unless it is
+    // within 1% of the frame's
     if (state.sourceAspect > 0.0) {
         const double canvasAspect = w / h;
         if (std::abs(state.sourceAspect - canvasAspect) > 0.01 * canvasAspect) {
@@ -122,7 +122,7 @@ QPointF TransformOverlay::screenToPicture(const QPointF& point, const State& sta
 QPointF TransformOverlay::rotationHandlePoint() const {
     const QPointF top = pictureToScreen(0.5, 0.0);
     const double angle = current.rotation * kPi / 180.0;
-    // "Up" of the picture on screen.
+    // "Up" of the picture on screen
     return top + QPointF(std::sin(angle), -std::cos(angle)) * kRotateHandleGap;
 }
 
@@ -157,7 +157,7 @@ void TransformOverlay::updateCursor(const QPointF& point) {
         setCursor(Qt::CrossCursor);
         break;
     case Handle::Scale: {
-        // The resize cursor nearest the handle's direction on screen.
+        // the resize cursor nearest the handle's direction on screen
         const QPointF from = pictureToScreen(0.5, 0.5);
         const QPointF to = pictureToScreen(uv.x(), uv.y());
         double degrees = std::atan2(to.y() - from.y(), to.x() - from.x()) * 180.0 / kPi;
@@ -184,12 +184,12 @@ void TransformOverlay::paintEvent(QPaintEvent*) {
     box.lineTo(pictureToScreen(1, 1));
     box.lineTo(pictureToScreen(0, 1));
     box.closeSubpath();
-    // A dark line under a light one reads on any footage.
+    // a dark line under a light one reads on any footage
     painter.setPen(QPen(QColor(0, 0, 0, 150), 3.0));
     painter.drawPath(box);
     painter.setPen(QPen(QColor(255, 255, 255, 235), 1.2));
     painter.drawPath(box);
-    // Rotation handle on a stalk above the top edge.
+    // rotation handle on a stalk above the top edge
     const QPointF top = pictureToScreen(0.5, 0.0);
     const QPointF rotate = rotationHandlePoint();
     painter.setPen(QPen(QColor(255, 255, 255, 200), 1.0));
@@ -197,13 +197,13 @@ void TransformOverlay::paintEvent(QPaintEvent*) {
     painter.setPen(QPen(QColor(0, 0, 0, 170), 1.0));
     painter.setBrush(QColor("#FFB8D2"));
     painter.drawEllipse(rotate, 4.5, 4.5);
-    // Scale handles.
+    // scale handles
     painter.setBrush(QColor(255, 255, 255));
     for (const QPointF& handle : kHandles) {
         const QPointF at = pictureToScreen(handle.x(), handle.y());
         painter.drawRect(QRectF(at.x() - 3.5, at.y() - 3.5, 7.0, 7.0));
     }
-    // Anchor point.
+    // anchor point
     const QPointF anchor = anchorScreenPoint();
     painter.setBrush(Qt::NoBrush);
     painter.setPen(QPen(QColor(0, 0, 0, 160), 3.0));
@@ -251,8 +251,8 @@ void TransformOverlay::mouseMoveEvent(QMouseEvent* event) {
         next.positionY = pressed.positionY + (m.y() - pressPoint.y()) / h;
         break;
     case Handle::Scale: {
-        // The handle follows the mouse: its offset from the anchor at scale
-        // 1 is (ex, ey); the mouse's, in the picture's axes, is (qx, qy).
+        // the handle follows the mouse: its offset from the anchor at scale
+        // 1 is (ex, ey); the mouse's, in the picture's axes, is (qx, qy)
         const double dx = m.x() - origin.x();
         const double dy = m.y() - origin.y();
         const double qx = c * dx + s * dy;
@@ -278,8 +278,8 @@ void TransformOverlay::mouseMoveEvent(QMouseEvent* event) {
         const double a0 = std::atan2(pressPoint.y() - origin.y(), pressPoint.x() - origin.x());
         const double a1 = std::atan2(m.y() - origin.y(), m.x() - origin.x());
         double delta = (a1 - a0) * 180.0 / kPi;
-        // The shortest turn from where the drag began; whole turns come from
-        // the Rotation value in Effect Controls.
+        // the shortest turn from where the drag began; whole turns come from
+        // the rotation value in effect controls
         delta = std::remainder(delta, 360.0);
         double rotation = pressed.rotation + delta;
         if (event->modifiers().testFlag(Qt::ShiftModifier)) rotation = std::round(rotation / 15.0) * 15.0;
@@ -287,8 +287,8 @@ void TransformOverlay::mouseMoveEvent(QMouseEvent* event) {
         break;
     }
     case Handle::Anchor: {
-        // The anchor moves on the picture; Position follows so the picture
-        // stays where it is.
+        // the anchor moves on the picture; position follows so the picture
+        // stays where it is
         const QPointF uv = screenToPicture(m, pressed);
         next.anchorX = uv.x();
         next.anchorY = uv.y();

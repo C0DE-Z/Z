@@ -21,8 +21,8 @@
 
 #include <algorithm>
 
-// The list: drags carry only the media id (never the generic item data,
-// which the timeline would read as an effect name).
+// the list: drags carry only the media id (never the generic item data,
+// which the timeline would read as an effect name)
 class MediaPool::MediaList : public QListWidget {
 public:
     explicit MediaList(MediaPool* owner) : QListWidget(owner), pool(owner) {
@@ -55,7 +55,7 @@ protected:
             menu.addAction("Open in Source Monitor", pool, [this, id] { emit pool->mediaActivated(id); });
             menu.addSeparator();
         }
-        menu.addAction("Import...", pool, [this] { emit pool->importRequested(); });
+        menu.addAction("Import…", pool, [this] { emit pool->importRequested(); });
         menu.addAction("Remove Unused", pool, [this] { emit pool->removeUnusedRequested(); });
         menu.exec(event->globalPos());
     }
@@ -140,7 +140,7 @@ bool MediaPool::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void MediaPool::setEntries(const std::vector<Entry>& newEntries) {
-    // Refreshed after every timeline edit: nothing to do when nothing changed.
+    // refreshed after every timeline edit: nothing to do when nothing changed
     const auto same = [](const Entry& a, const Entry& b) {
         return a.id == b.id && a.name == b.name && a.details == b.details && a.tooltip == b.tooltip &&
                a.filePath == b.filePath && a.used == b.used && a.offline == b.offline && a.thumbnailTime == b.thumbnailTime;

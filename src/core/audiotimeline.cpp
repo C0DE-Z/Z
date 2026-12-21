@@ -12,7 +12,7 @@ double knownDuration(const ProjectClip& clip, const std::map<std::string, double
     return it != mediaDurations.end() && it->second > 0.0 ? it->second : 0.0;
 }
 
-// Handle length is in timeline seconds. Unknown media length leaves the end unbounded.
+// handle length is in timeline seconds. unknown media length leaves the end unbounded
 double tailHandle(const ProjectClip& clip, const std::map<std::string, double>& mediaDurations) {
     const ClipTimeMap map = clip.timeMap();
     if (map.hold()) return 0.0;
@@ -29,8 +29,8 @@ double headHandle(const ProjectClip& clip, const std::map<std::string, double>& 
     return std::max(0.0, -map.localAt(map.reversed() ? mediaEnd : 0.0));
 }
 
-// Turns the audio transitions of one track into crossfades between the
-// segments built for it (segments[first..]).
+// turns the audio transitions of one track into crossfades between the
+// segments built for it (segments[first..])
 void applyCrossfades(const TimelineTrack& track, std::vector<AudioTimelineSegment>& segments, size_t first,
                      const std::map<std::string, double>& mediaDurations) {
     const auto segmentOf = [&](const std::string& clipId) -> AudioTimelineSegment* {
@@ -56,8 +56,8 @@ void applyCrossfades(const TimelineTrack& track, std::vector<AudioTimelineSegmen
         const double cut = right->timelineStart;
         if (std::abs(left->timelineStart + left->sourceDuration - cut) > 1e-3) continue; // not adjacent
         if (outgoing->crossOut.active() || incoming->crossIn.active()) continue;        // one per cut
-        // The window as the timeline draws it: centred on the transition's
-        // centre (cutTime; dragging one edge moves it off the cut).
+        // the window as the timeline draws it: centred on the transition's
+        // centre (cutTime; dragging one edge moves it off the cut)
         const double d = transition.duration;
         double w0 = transition.cutTime - d / 2.0;
         double w1 = transition.cutTime + d / 2.0;
@@ -71,14 +71,14 @@ void applyCrossfades(const TimelineTrack& track, std::vector<AudioTimelineSegmen
         w0 = std::max(w0, left->timelineStart);
         w1 = std::min(w1, right->timelineStart + right->sourceDuration);
         if (w1 - w0 <= 1e-6) continue;
-        // The outgoing clip plays on into its tail and is silent by the end of
-        // the window, or by the end of its media if that comes first.
+        // the outgoing clip plays on into its tail and is silent by the end of
+        // the window, or by the end of its media if that comes first
         const double tail = std::max(0.0, std::min(w1 - cut, tailHandle(*left, mediaDurations)));
         outgoing->duration += tail;
         outgoing->envelope.fadeOut = ClipFade{};
         outgoing->crossOut = SegmentCrossfade{w0 - left->timelineStart, std::min(w1, cut + tail) - w0, info->curve};
-        // The incoming clip starts early from its head handle (or as early as
-        // its media allows) and reaches full level at the end of the window.
+        // the incoming clip starts early from its head handle (or as early as
+        // its media allows) and reaches full level at the end of the window
         const double head = std::max(0.0, std::min(cut - w0, headHandle(*right, mediaDurations)));
         incoming->timelineStart -= head;
         incoming->duration += head;

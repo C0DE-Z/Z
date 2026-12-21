@@ -101,8 +101,8 @@ void TrackControl::updateDisclosure() {
 }
 
 void TrackControl::populateTracks(const std::vector<TimelineTrack>& tracks) {
-    // Refreshing labels after an edit must not silently switch subsequent
-    // track commands back to the first track.
+    // refreshing labels after an edit must not silently switch subsequent
+    // track commands back to the first track
     const QVariant currentId = trackList->currentItem() ? trackList->currentItem()->data(Qt::UserRole) : QVariant();
     const QSignalBlocker blocker(trackList);
     trackList->clear();

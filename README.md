@@ -22,11 +22,25 @@ Select an unlocked clip and place the playhead **inside** it. On a new profile, 
 
 If your previous setup used **C** for Split, Z keeps that binding and uses **Ctrl+K** for Razor if free. Check **Help → Keyboard Shortcuts** and search for `C` to see the active assignments. There is no need to reset other shortcuts.
 
-## Documentation and tests
+## Building
 
-- [Build and run tests](docs/building/BUILDING.md) · [Windows test runner](run_tests.bat) — use `keys` for the focused shortcut check or no arguments for the full suite.
-- [Architecture](docs/architecture/ARCHITECTURE.md) · [File index and project storage](docs/architecture/FILE_GUIDE.md)
-- [Masking and layers](docs/MASKING_AND_LAYERS.md) · [Shader plugin developer guide](https://z.codezey.dev/docs/shader_plugin_guide.html)
+Z needs a C++20 compiler, CMake 3.20+, Ninja, Qt 6, FFmpeg (the libraries and the `ffmpeg` command), PortAudio and SQLite. OpenCV is optional and enables object detection.
+
+```sh
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure -LE gpu   # leave out -LE gpu to include the tests that need OpenGL 3.3
+```
+
+- **Windows:** install [MSYS2](https://www.msys2.org) and, from its MINGW64 or UCRT64 shell, the `toolchain`, `cmake`, `ninja`, `qt6-base`, `qt6-tools`, `ffmpeg`, `opencv`, `portaudio` and `sqlite3` packages of that environment. `run.bat` builds and starts the editor, `run_tests.bat` runs the tests (`run_tests.bat keys` for the shortcut checks only) and `build_installer.bat` makes the installer. They look for MSYS2 in `C:\msys64\mingw64`; set `Z_TEST_PREFIX` to use another environment.
+- **Linux (Ubuntu 24.04):** `sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev libgl1-mesa-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev ffmpeg portaudio19-dev libsqlite3-dev libopencv-dev`
+- **macOS:** `brew install qt6 ffmpeg opencv portaudio sqlite3 pkg-config ninja cmake`
+
+`cmake --install build --prefix <dir>` stages the editor with its shaders. Benchmarks are described in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
+
+## Writing effects
+
+Effects and transitions are GLSL fragment shaders in [`plugins/`](plugins/README.md). That page lists the header tags and the uniforms Z provides.
 
 ## Website and releases
 

@@ -24,7 +24,7 @@ bool probeVideoFile(const QString& path) {
         return false;
     }
 
-    // Use libavformat because deployments may not include ffprobe.
+    // use libavformat because deployments may not include ffprobe
     AVFormatContext* formatContext = nullptr;
     const QByteArray encodedPath = path.toUtf8();
     std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
@@ -157,7 +157,7 @@ QString MediaImporter::datamoshProxyPathForSource(const QString& sourcePath) {
 
 bool MediaImporter::isDatamoshDirectSourceEligible(const QString& sourcePath) {
     const QFileInfo sourceInfo(sourcePath);
-    // Inspect stream metadata rather than trusting the extension.
+    // inspect stream metadata rather than trusting the extension
     if (!sourceInfo.isFile() || sourceInfo.suffix().compare("mp4", Qt::CaseInsensitive) != 0) {
         return false;
     }
@@ -185,7 +185,7 @@ bool MediaImporter::isDatamoshDirectSourceEligible(const QString& sourcePath) {
         for (unsigned int index = 0; index < formatContext->nb_streams; ++index) {
             const AVCodecParameters* parameters = formatContext->streams[index]->codecpar;
             if (!parameters || parameters->codec_type != AVMEDIA_TYPE_VIDEO) continue;
-            // Reordering implies B-frames, which packet datamosh does not support.
+            // reordering implies b-frames, which packet datamosh does not support
             eligible = parameters->codec_id == AV_CODEC_ID_H264 && parameters->video_delay <= 0;
             break;
         }
@@ -210,7 +210,7 @@ QString MediaImporter::transcodeToDatamoshProxy(const QString& sourcePath, Progr
     if (cancelled()) return {};
     const auto cacheKey = datamoshProxyPathForSource(sourcePath);
     QString outputPath = cacheKey;
-    // A damaged entry may still be referenced by an older project. Never overwrite it.
+    // a damaged entry may still be referenced by an older project. never overwrite it
     for (int slot = 1; QFileInfo::exists(outputPath); ++slot) {
         if (cancelled()) return {};
         if (isDatamoshDirectSourceEligible(outputPath)) return outputPath;
@@ -236,7 +236,7 @@ QString MediaImporter::transcodeToDatamoshProxy(const QString& sourcePath, Progr
     QStringList args{
         "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
         "-i", sourcePath, "-map", "0:v:0", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "15",
-        // Packet effects require closed GOPs without B-frame reordering.
+        // packet effects require closed GOPs without b-frame reordering
         "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-bf", "0", "-flags:v", "+cgop",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", partial.fileName()
     };
@@ -249,7 +249,7 @@ QString MediaImporter::transcodeToDatamoshProxy(const QString& sourcePath, Progr
     }
     if (cancelled() || cacheKey != datamoshProxyPathForSource(sourcePath)) return {};
     if (!partial.rename(outputPath)) {
-        // Another editor may have published a complete proxy while this one encoded.
+        // another editor may have published a complete proxy while this one encoded
         if (isDatamoshDirectSourceEligible(outputPath)) return outputPath;
         qWarning() << "Datamosh: could not publish the cache file:" << partial.errorString();
         return {};

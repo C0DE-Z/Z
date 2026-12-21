@@ -13,7 +13,7 @@ class Inspector : public QWidget {
 public:
     explicit Inspector(QWidget* parent = nullptr);
 
-    // UI events carry the effect instance key, never the human-readable label.
+    // ui events carry the effect instance key, never the human-readable label
     void loadEffect(const QString& effectId, const std::vector<ShaderParameter>& parameters, double currentTime,
                     const QString& displayName = {});
     void clearInspector();

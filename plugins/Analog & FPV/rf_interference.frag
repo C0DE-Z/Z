@@ -38,12 +38,12 @@ void main() {
     vec2 res = (resolution.x > 1.0 && resolution.y > 1.0) ? resolution : vec2(textureSize(videoTexture, 0));
     if (res.x < 1.0) res = vec2(1920.0, 1080.0);
 
-    // 1. Signal Beating
+    // signal beating
     float beatEnv = 0.82 + 0.18 * sin(time * signalBeat * 6.2831853);
 
     vec2 uv = TexCoord;
 
-    // 2. Power Line Hum Bars
+    // power line hum bars
     float humLuma = 0.0;
     if (humbars > 0.001) {
         float humPhase = uv.y * 1.5 - time * 0.22;
@@ -57,7 +57,7 @@ void main() {
     signal *= (1.0 + (beatEnv - 1.0) * 0.15);
     signal += vec3(humLuma);
 
-    // 3. Herringbone Pattern
+    // herringbone pattern
     if (herringbone > 0.001) {
         float a1 = (uv.x * 125.0 + uv.y * 85.0) * 3.14159265 + time * 16.0;
         float a2 = (uv.x * 125.0 - uv.y * 85.0) * 3.14159265 - time * 13.0;
@@ -66,7 +66,7 @@ void main() {
         signal += vec3(chevron * herringbone * 0.28 * beatEnv);
     }
 
-    // 4. Motor Whine Lines
+    // motor whine lines
     if (motorWhine > 0.001) {
         float rpmFlutter = sin(time * 7.5) * 6.0;
         float whinePhase = (uv.x * 65.0 + uv.y * 290.0 + time * (130.0 + rpmFlutter));
@@ -75,7 +75,7 @@ void main() {
         signal += vec3((whine1 + whine2) * motorWhine * 0.45 * beatEnv);
     }
 
-    // 5. Ignition Noise
+    // ignition noise
     if (ignitionNoise > 0.001) {
         float scanline = floor(uv.y * res.y);
         float frameTick = floor(time * 60.0);
@@ -91,7 +91,7 @@ void main() {
         }
     }
 
-    // 6. Digital Clock Bleed
+    // digital clock bleed
     if (digitalBleed > 0.001) {
         float colPos = fract(uv.x * 45.0);
         float clockLine = smoothstep(0.0, 0.08, colPos) * (1.0 - smoothstep(0.08, 0.16, colPos));

@@ -57,13 +57,13 @@ int glyphBits(int idx) {
     return 0;
 }
 
-// Ten density levels per symbol set, indexes into glyphBits above.
+// ten density levels per symbol set, indexes into glyphBits above
 const int SETS[50] = int[50](
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9,        // Classic
-    0, 1, 11, 11, 10, 10, 10, 11, 7, 19, // Binary
-    0, 17, 17, 18, 18, 18, 19, 19, 19, 19, // Blocks
-    0, 1, 3, 13, 14, 15, 12, 5, 7, 19,   // Lines
-    0, 1, 2, 20, 21, 11, 10, 12, 7, 9    // Matrix
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9,        // classic
+    0, 1, 11, 11, 10, 10, 10, 11, 7, 19, // binary
+    0, 17, 17, 18, 18, 18, 19, 19, 19, 19, // blocks
+    0, 1, 3, 13, 14, 15, 12, 5, 7, 19,   // lines
+    0, 1, 2, 20, 21, 11, 10, 12, 7, 9    // matrix
 );
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
@@ -97,7 +97,7 @@ void main() {
         glyph = SETS[setIdx * 10 + level];
     }
 
-    // 5x5 bitmap inside the cell with a one-subpixel gutter around it.
+    // 5x5 bitmap inside the cell with a one-subpixel gutter around it
     vec2 g = (local - 0.1) / 0.8;
     float on = 0.0;
     if (g.x >= 0.0 && g.x < 1.0 && g.y >= 0.0 && g.y < 1.0) {

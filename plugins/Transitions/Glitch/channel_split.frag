@@ -17,7 +17,7 @@ uniform float angle;
 void main() {
     float burst = sin(progress * 3.14159265);
     vec2 dir = vec2(cos(radians(angle)), sin(radians(angle))) * amount * burst;
-    // Each channel crosses over at a slightly different time.
+    // each channel crosses over at a slightly different time
     float mr = smoothstep(0.35, 0.50, progress);
     float mg = smoothstep(0.45, 0.60, progress);
     float mb = smoothstep(0.55, 0.70, progress);

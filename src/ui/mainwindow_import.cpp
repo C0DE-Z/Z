@@ -237,7 +237,7 @@ void MainWindow::pasteClipboard(bool insert) {
         commitPaste(routed ? *routed : clipClipboard, insert, currentPlayhead);
         return;
     }
-    // Copied media IDs are local to a project. Prepare missing sources before adding any clips.
+    // copied media IDs are local to a project. prepare missing sources before adding any clips
     startMediaBatch(sources, -1, currentPlayhead, std::move(routed), insert);
 }
 
@@ -283,7 +283,7 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
     progress->setText("Preparing videos…  Cancel");
     progress->setAccessibleName("Cancel video import");
     progress->setToolTip("Cancel import. No clips will be added.");
-    // Short probes finish without shifting the status bar.
+    // short probes finish without shifting the status bar
     progress->hide();
     QTimer::singleShot(UiMetrics::feedbackMs, progress, [this, progress] {
         if (!importInProgress || !progress->isEnabled()) return;
@@ -312,7 +312,7 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
         QMetaObject::invokeMethod(this, [this, batch, progress] {
             auto* ready = new QTimer(this);
             connect(ready, &QTimer::timeout, this, [this, ready, batch, progress] {
-                // Nested dialog loops and in-progress gestures may still hold references into tracks.
+                // nested dialog loops and in-progress gestures may still hold references into tracks
                 if (QApplication::activeModalWidget() || QApplication::activePopupWidget() ||
                     QApplication::mouseButtons() != Qt::NoButton || timelinePanel->clipDragActive()) return;
                 ready->stop();

@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include "test_checks.h"
@@ -36,7 +37,7 @@ std::vector<uint8_t> render(GLWidget& widget, int w, int h) {
     return rgba;
 }
 
-// Normalize to a common sample grid before comparing renders.
+// normalize to a common sample grid before comparing renders
 template <typename Predicate>
 std::vector<uint8_t> sampleGrid(const std::vector<uint8_t>& rgba, int w, int h, Predicate predicate) {
     constexpr int gw = 64;
@@ -88,7 +89,7 @@ bool sendKey(QWidget& w, int key) {
 }
 
 void testPreviewEditing(GLWidget& widget) {
-    // 400x400 widget: with no rotation/scale, normalized vertex (x, y) sits at (400x, 400y).
+    // 400x400 widget: with no rotation/scale, normalized vertex (x, y) sits at (400x, 400y)
     ClipMask mask = MaskGenerator::createPolygonMask("edit", MaskPath::rectanglePoints());
     widget.setClipMasks({mask}, 0.0);
     widget.setActiveEditMask(&mask);
@@ -116,7 +117,7 @@ void testPreviewEditing(GLWidget& widget) {
         drawnShape = shape;
     });
 
-    // Drag vertex 0.
+    // drag vertex 0
     sendMouse(widget, QEvent::MouseButtonPress, {100, 100});
     sendMouse(widget, QEvent::MouseMove, {120, 110});
     sendMouse(widget, QEvent::MouseButtonRelease, {120, 110});
@@ -124,13 +125,13 @@ void testPreviewEditing(GLWidget& widget) {
     Z_REQUIRE(std::abs(lastPath[0].x - 0.30f) < 0.005f && std::abs(lastPath[0].y - 0.275f) < 0.005f);
     Z_REQUIRE(widget.selectedMaskVertex() == 0);
 
-    // Ctrl-click the middle of the top edge inserts a vertex on segment 0.
+    // ctrl-click the middle of the top edge inserts a vertex on segment 0
     sendMouse(widget, QEvent::MouseButtonPress, {200, 100}, Qt::ControlModifier);
     sendMouse(widget, QEvent::MouseButtonRelease, {200, 100}, Qt::ControlModifier);
     Z_REQUIRE(insertedSegment == 0 && std::abs(insertedT - 0.5f) < 0.05f);
 
-    // Select vertex 2 and press Delete: the preview claims the key (so the
-    // window's "delete clip" shortcut does not fire) and removes the point.
+    // select vertex 2 and press delete: the preview claims the key (so the
+    // window's "delete clip" shortcut does not fire) and removes the point
     widget.setActiveEditMask(&mask);
     sendMouse(widget, QEvent::MouseButtonPress, {300, 300});
     sendMouse(widget, QEvent::MouseButtonRelease, {300, 300});
@@ -138,20 +139,20 @@ void testPreviewEditing(GLWidget& widget) {
     Z_REQUIRE(sendKey(widget, Qt::Key_Delete));
     Z_REQUIRE(removedIndex == 2);
 
-    // Alt-click toggles a corner into a smooth point and asks for a curved path.
+    // alt-click toggles a corner into a smooth point and asks for a curved path
     sendMouse(widget, QEvent::MouseButtonPress, {100, 300}, Qt::AltModifier);
     sendMouse(widget, QEvent::MouseButtonRelease, {100, 300}, Qt::AltModifier);
     Z_REQUIRE(lastCurved && MaskPath::isSmooth(lastPath[3]));
 
-    // Clicking empty space edits nothing and creates nothing.
+    // clicking empty space edits nothing and creates nothing
     const int before = started;
     sendMouse(widget, QEvent::MouseButtonPress, {395, 20});
     sendMouse(widget, QEvent::MouseButtonRelease, {395, 20});
     Z_REQUIRE(started == before && drawn.empty() && widget.selectedMaskVertex() == -1);
-    // Without a selected vertex the preview leaves Delete to the window.
+    // without a selected vertex the preview leaves delete to the window
     Z_REQUIRE(!sendKey(widget, Qt::Key_Delete));
 
-    // Polygon tool: click three corners, Enter closes.
+    // polygon tool: click three corners, enter closes
     widget.beginMaskDrawing(MaskShapeType::Polygon);
     for (const QPointF point : {QPointF(50, 50), QPointF(150, 50), QPointF(100, 150)}) {
         sendMouse(widget, QEvent::MouseButtonPress, point);
@@ -162,8 +163,8 @@ void testPreviewEditing(GLWidget& widget) {
     Z_REQUIRE(drawn.size() == 3 && drawnShape == MaskShapeType::Polygon && !widget.isDrawingMask());
     Z_REQUIRE(std::abs(drawn[1].x - 0.375f) < 0.003f);
 
-    // Pen tool: dragging while placing a point makes it smooth; clicking the
-    // first point closes the path.
+    // pen tool: dragging while placing a point makes it smooth; clicking the
+    // first point closes the path
     drawn.clear();
     widget.beginMaskDrawing(MaskShapeType::Bezier);
     sendMouse(widget, QEvent::MouseButtonPress, {50, 50});
@@ -178,7 +179,7 @@ void testPreviewEditing(GLWidget& widget) {
     Z_REQUIRE(!MaskPath::isSmooth(drawn[0]) && MaskPath::isSmooth(drawn[1]));
     sendMouse(widget, QEvent::MouseButtonRelease, {52, 52});
 
-    // Freehand: a dragged circle becomes a simplified closed polygon.
+    // freehand: a dragged circle becomes a simplified closed polygon
     drawn.clear();
     widget.beginMaskDrawing(MaskShapeType::Polygon, true);
     sendMouse(widget, QEvent::MouseButtonPress, {300, 200});
@@ -189,7 +190,7 @@ void testPreviewEditing(GLWidget& widget) {
     sendMouse(widget, QEvent::MouseButtonRelease, {300, 200});
     Z_REQUIRE(drawn.size() >= 8 && drawn.size() <= 96 && drawnShape == MaskShapeType::Polygon);
 
-    // Escape cancels drawing without creating a mask.
+    // escape cancels drawing without creating a mask
     drawn.clear();
     widget.beginMaskDrawing(MaskShapeType::Bezier);
     sendMouse(widget, QEvent::MouseButtonPress, {50, 50});
@@ -197,7 +198,7 @@ void testPreviewEditing(GLWidget& widget) {
     Z_REQUIRE(sendKey(widget, Qt::Key_Escape));
     Z_REQUIRE(drawn.empty() && !widget.isDrawingMask());
 
-    // The edit copy is owned by the widget: destroying the source mask is safe.
+    // the edit copy is owned by the widget: destroying the source mask is safe
     {
         auto temporary = std::make_unique<ClipMask>(mask);
         widget.setActiveEditMask(temporary.get());
@@ -225,7 +226,7 @@ void testSequentialFrameSelection() {
         for (int pass = 0; pass < 2; ++pass) {
             for (int i = 0; i < 90; ++i) {
                 const double requested = static_cast<double>(i) / rate;
-                // Pass 1 also samples mid-frame times, as preview playback does.
+                // pass 1 also samples mid-frame times, as preview playback does
                 const double t = pass == 0 ? requested : requested + 0.45 / rate;
                 DecodedVideoFrame frame;
                 Z_REQUIRE(engine.getFrame(clipId, t, frame));
@@ -238,6 +239,85 @@ void testSequentialFrameSelection() {
         }
     }
     std::cout << "[PASS] Sequential frame selection (30/60 fps, no dup/drop)\n";
+}
+
+// an export waits for the decode-ahead worker instead of decoding every frame a second time
+void testExportFramesComeFromTheWorker() {
+    QTemporaryDir dir;
+    Z_REQUIRE(dir.isValid());
+    const QString path = dir.filePath("worker.mp4");
+    QProcess ffmpeg;
+    ffmpeg.start("ffmpeg", {"-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+        "-frames:v", "90", "-c:v", "mpeg4", "-q:v", "3", path});
+    if (!ffmpeg.waitForStarted(5000) || !ffmpeg.waitForFinished(30000) || ffmpeg.exitCode() != 0) {
+        std::cout << "[SKIP] Export frames from the worker (ffmpeg CLI unavailable)\n";
+        return;
+    }
+    auto& engine = VideoEngine::instance();
+    const std::string clipId = "worker-test";
+    constexpr int frames = 60;
+    Z_REQUIRE(engine.loadVideo(clipId, path.toStdString()));
+    std::vector<std::vector<uint8_t>> reference;
+    for (int i = 0; i < frames; ++i) {
+        DecodedVideoFrame frame;
+        Z_REQUIRE(engine.getFrame(clipId, i / 30.0, frame));
+        reference.push_back(std::move(frame.rgbData));
+    }
+
+    // loading again drops the cached frames, so everything below has to be decoded afresh
+    Z_REQUIRE(engine.loadVideo(clipId, path.toStdString()));
+    Z_REQUIRE(!engine.waitForFrame(clipId, 0.0, 50)); // nothing is decoding ahead yet
+    engine.setExportPrefetch(true);
+    engine.setAsyncDecodeEnabled(true);
+    for (int i = 0; i < frames; ++i) {
+        const double t = i / 30.0;
+        auto frame = engine.tryGetCachedFramePtr(clipId, t);
+        if (!frame) frame = engine.waitForFrame(clipId, t, 5000);
+        Z_REQUIRE(frame && frame->rgbData == reference[static_cast<size_t>(i)]);
+        engine.requestFrameAsync(clipId, t);
+    }
+    // nothing to wait for: these have to come back at once, not after the timeout
+    QElapsedTimer prompt;
+    prompt.start();
+    Z_REQUIRE(!engine.waitForFrame("no-such-clip", 0.0, 5000));
+    Z_REQUIRE(!engine.waitForFrame(clipId, 60.0, 5000)); // past the end of the clip
+    Z_REQUIRE(prompt.elapsed() < 1000);
+    engine.setAsyncDecodeEnabled(false);
+    engine.setExportPrefetch(false);
+    std::cout << "[PASS] Export frames come from the decode-ahead worker and match a direct decode\n";
+}
+
+// a small project has its sources open before the first frame is asked for. a big one leaves the rest asleep
+void testFirstSourcesWarmUp() {
+    QTemporaryDir dir;
+    Z_REQUIRE(dir.isValid());
+    const QString path = dir.filePath("warm.mp4");
+    QProcess ffmpeg;
+    ffmpeg.start("ffmpeg", {"-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30",
+        "-frames:v", "30", "-c:v", "mpeg4", "-q:v", "3", path});
+    if (!ffmpeg.waitForStarted(5000) || !ffmpeg.waitForFinished(30000) || ffmpeg.exitCode() != 0) {
+        std::cout << "[SKIP] Source warm up (ffmpeg CLI unavailable)\n";
+        return;
+    }
+    auto& engine = VideoEngine::instance();
+    engine.clear();
+    for (int i = 0; i < 6; ++i) Z_REQUIRE(engine.loadVideo("warm-" + std::to_string(i), path.toStdString()));
+    // four sources, each with a cursor for the ui and one for the decode-ahead worker
+    QElapsedTimer wait;
+    wait.start();
+    while (engine.awakeDecoderCount() < 8 && wait.elapsed() < 10000) QThread::msleep(10);
+    QThread::msleep(150);
+    Z_REQUIRE(engine.awakeDecoderCount() == 8);
+    // the sweep leaves alone what the editor says is on screen
+    engine.keepAwake({"warm-0"});
+    Z_REQUIRE(engine.sleepIdleDecoders(100) == 6 && engine.awakeDecoderCount() == 2);
+    Z_REQUIRE(engine.sleepIdleDecoders(0) == 2 && engine.awakeDecoderCount() == 0);
+    DecodedVideoFrame frame;
+    Z_REQUIRE(engine.getFrame("warm-5", 0.0, frame) && frame.width == 160);
+    Z_REQUIRE(engine.awakeDecoderCount() >= 1);
+    engine.clear();
+    Z_REQUIRE(engine.awakeDecoderCount() == 0);
+    std::cout << "[PASS] The first sources warm up in the background, the rest sleep until used\n";
 }
 } // namespace
 
@@ -330,8 +410,8 @@ int main(int argc, char** argv) {
                    "void main() { vec4 c = texture(videoTexture, TexCoord); FragColor = vec4(1.0 - c.rgb, c.a); }\n");
     }
     {
-        // Half the current frame, half the previous output: the result
-        // depends on the feedback history.
+        // half the current frame, half the previous output: the result
+        // depends on the feedback history
         QFile frag(pluginDir.filePath("test_feedback.frag"));
         Z_REQUIRE(frag.open(QIODevice::WriteOnly));
         frag.write("#version 330 core\n// @name Test Feedback\nin vec2 TexCoord;\nout vec4 FragColor;\n"
@@ -367,7 +447,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Referenced mask
+    // referenced mask
     AppliedEffect invert;
     invert.instanceId = "fx-invert";
     invert.pluginId = "test_invert";
@@ -391,7 +471,7 @@ int main(int argc, char** argv) {
     Z_REQUIRE(mismatch(small, large) < 0.02);      // export size does not change the mask
     Z_REQUIRE(mismatch(small, squareOut) < 0.02);  // nor does a different output aspect
 
-    // The preview (widget-sized, square) matches the export too.
+    // the preview (widget-sized, square) matches the export too
     widget.updateFrame(greyFrame());
     widget.renderFrameNow();
     const QImage preview = widget.grabRenderedFrame().convertToFormat(QImage::Format_RGBA8888);
@@ -399,7 +479,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> previewPixels(preview.constBits(), preview.constBits() + preview.sizeInBytes());
     const auto previewGrid = sampleGrid(previewPixels, preview.width(), preview.height(), inverted);
     const auto previewGridFlipped = [&] {
-        // grabRenderedFrame returns a top-down image; guard against either orientation.
+        // grabRenderedFrame returns a top-down image; guard against either orientation
         std::vector<uint8_t> flipped(previewGrid.size());
         for (int y = 0; y < 36; ++y) std::copy_n(&previewGrid[(35 - y) * 64], 64, &flipped[y * 64]);
         return flipped;
@@ -408,7 +488,7 @@ int main(int argc, char** argv) {
     std::printf("preview vs export mismatch %.3f\n", previewMismatch);
     Z_REQUIRE(previewMismatch < 0.02);
 
-    // Unreferenced mask
+    // unreferenced mask
     AppliedEffect unmasked = invert;
     unmasked.maskRefs.clear();
     widget.setActiveEffects({unmasked});
@@ -416,7 +496,7 @@ int main(int argc, char** argv) {
     widget.updateFrame(greyFrame());
     Z_REQUIRE(fraction(sampleGrid(render(widget, 320, 180), 320, 180, inverted)) > 0.99);
 
-    // Opaque exports must flatten cutouts over black.
+    // opaque exports must flatten cutouts over black
     widget.setActiveEffects({});
     ClipMask ellipse = MaskGenerator::createEllipseMask("cut");
     ellipse.feather = 0.0;
@@ -432,7 +512,7 @@ int main(int argc, char** argv) {
     const size_t centre = (static_cast<size_t>(180) * 640 + 320) * 4;
     Z_REQUIRE(cut[centre] == kGrey && cut[centre + 3] == 255);            // centre: untouched footage
 
-    // Remove inside
+    // remove inside
     ellipse.excludeRegion = true;
     widget.setClipMasks({ellipse}, 0.0);
     widget.updateFrame(greyFrame());
@@ -441,7 +521,7 @@ int main(int argc, char** argv) {
     Z_REQUIRE(std::abs(holeCoverage - (1.0 - 3.14159265 * 0.0625)) < 0.03);
     ellipse.excludeRegion = false;
 
-    // Outside reference
+    // outside reference
     AppliedEffect outsideBlock = invert;
     outsideBlock.maskRefs = {{"block", true}};
     widget.setActiveEffects({outsideBlock});
@@ -479,18 +559,18 @@ int main(int argc, char** argv) {
             fraction(blueGrid), fraction(invertGrid));
         Z_REQUIRE(std::abs(fraction(blueGrid) - 0.25) < 0.03);
         Z_REQUIRE(std::abs(fraction(invertGrid) - 3.14159265 * 0.0625) < 0.03);
-        // Left-centre is blue (layer mask), frame centre is inverted (clip mask).
+        // left-centre is blue (layer mask), frame centre is inverted (clip mask)
         Z_REQUIRE(blueGrid[18 * 64 + 16] == 1 && blueGrid[18 * 64 + 48] == 0);
         Z_REQUIRE(invertGrid[18 * 64 + 32] == 1);
 
-        // Layer masks follow the layer time: at 110 s the rectangle is on the right.
+        // layer masks follow the layer time: at 110 s the rectangle is on the right
         widget.setLayerMasks({layerRect}, 110.0);
         widget.updateFrame(greyFrame());
         const auto blueLater = sampleGrid(render(widget, 640, 360), 640, 360, [](const uint8_t* px) { return px[2] == 255; });
         Z_REQUIRE(blueLater[18 * 64 + 48] == 1 && blueLater[18 * 64 + 16] == 0);
 
-        // Layer cut-out stacks on the clip cut-out: clip keeps the ellipse,
-        // the layer removes a small rectangle from its centre.
+        // layer cut-out stacks on the clip cut-out: clip keeps the ellipse,
+        // the layer removes a small rectangle from its centre
         widget.setActiveEffects({});
         ClipMask clipCut = MaskGenerator::createEllipseMask("clip-cut");
         clipCut.feather = 0.0;
@@ -513,8 +593,8 @@ int main(int argc, char** argv) {
         widget.setClipMasks({}, 0.0);
     }
 
-    // 3d2. One mask, two effects on opposite sides: invert inside the
-    // ellipse, blue outside it (per-effect references, not per mask).
+    // 3d2. one mask, two effects on opposite sides: invert inside the
+    // ellipse, blue outside it (per-effect references, not per mask)
     {
         AppliedEffect inside = invert;
         inside.maskRefs = {{"shared", false}};
@@ -541,8 +621,8 @@ int main(int argc, char** argv) {
         widget.setClipMasks({}, 0.0);
     }
 
-    // 3d3. The tracked-subject (detection) mask limits only effects that
-    // reference it; an outside reference takes the rest of the frame.
+    // 3d3. the tracked-subject (detection) mask limits only effects that
+    // reference it; an outside reference takes the rest of the frame
     {
         std::vector<uint8_t> subject(64 * 36, 0);
         for (int y = 0; y < 36; ++y) {
@@ -574,7 +654,7 @@ int main(int argc, char** argv) {
         widget.setActiveEffects({});
     }
 
-    // Compare GPU conversion with the CPU reference.
+    // compare gpu conversion with the cpu reference
     {
         widget.setActiveEffects({});
         widget.setClipMasks({}, 0.0);
@@ -600,10 +680,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < gpu.size(); ++i) maxDiff = std::max(maxDiff, std::abs(int(gpu[i]) - int(cpu[i])));
         std::printf("GPU vs CPU I420 max difference: %d\n", maxDiff);
         Z_REQUIRE(maxDiff <= 1);
-        // Orientation matches the RGBA export path (top-down rows) because the
-        // reference above was computed from renderExportFrame's output.
+        // orientation matches the rgba export path (top-down rows) because the
+        // reference above was computed from renderExportFrame's output
 
-        // Pipelined readback must preserve byte order with one frame of delay.
+        // pipelined readback must preserve byte order with one frame of delay
         std::vector<DecodedVideoFrame> sequence;
         for (int k = 0; k < 4; ++k) {
             DecodedVideoFrame f = gradient;
@@ -639,13 +719,13 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] Pipelined YUV readback matches synchronous readback\n";
     }
 
-    // Disabled masks
+    // disabled masks
     ellipse.enabled = false;
     widget.setClipMasks({ellipse}, 0.0);
     widget.updateFrame(greyFrame());
     Z_REQUIRE(fraction(sampleGrid(render(widget, 320, 180), 320, 180, opaque)) > 0.99);
 
-    // Optional visual check of the editing overlay (not asserted).
+    // optional visual check of the editing overlay (not asserted)
     const QString snapshotDir = qEnvironmentVariable("Z_TEST_SNAPSHOT_DIR");
     if (!snapshotDir.isEmpty()) {
         DecodedVideoFrame gradient = greyFrame();
@@ -677,7 +757,7 @@ int main(int argc, char** argv) {
         widget.setClipMasks({pen, hole}, 0.0);
         widget.setActiveEditMask(&pen);
         widget.updateFrame(gradient);
-        // Select vertex 1 so its tangent handles show.
+        // select vertex 1 so its tangent handles show
         const QPointF v1(widget.width() * 0.83, widget.height() * 0.5);
         Q_UNUSED(v1);
         widget.renderFrameNow();
@@ -688,7 +768,7 @@ int main(int argc, char** argv) {
         widget.setActiveEffects({});
     }
 
-    // Preview repaints must not alter export feedback history.
+    // preview repaints must not alter export feedback history
     {
         widget.setClipMasks({}, 0.0);
         AppliedEffect feedback;
@@ -720,7 +800,7 @@ int main(int argc, char** argv) {
         const auto withPreview = exportSequence(true);
         Z_REQUIRE(undisturbed.size() == withPreview.size());
         for (size_t k = 0; k < undisturbed.size(); ++k) Z_REQUIRE(undisturbed[k] == withPreview[k]);
-        // The feedback really is in play: frame 2 mixes in earlier frames.
+        // the feedback really is in play: frame 2 mixes in earlier frames
         Z_REQUIRE(undisturbed[1] != undisturbed[3] || undisturbed[0] != undisturbed[2]);
         widget.setActiveEffects({});
         widget.releaseExportTargets();
@@ -730,6 +810,8 @@ int main(int argc, char** argv) {
     widget.setClipMasks({}, 0.0);
     testPreviewEditing(widget);
     testSequentialFrameSelection();
+    testExportFramesComeFromTheWorker();
+    testFirstSourcesWarmUp();
 
     {
         widget.setClipMasks({}, 0.0);
@@ -763,15 +845,15 @@ int main(int argc, char** argv) {
 
     testMaskedLogic(widget);
 
-    // Compare premultiplied pixels so changes in alpha count.
+    // compare premultiplied pixels so changes in alpha count
     {
         widget.setClipMasks({}, 0.0);
-        // Not a whole second: time-driven effects (wave speed) must not land
-        // on the same phase for every setting.
+        // not a whole second: time-driven effects (wave speed) must not land
+        // on the same phase for every setting
         widget.setPlaybackTime(1.37);
         PluginManager::instance().scanPluginsDir(Z_SOURCE_PLUGINS_DIR);
-        // Gradients, a checkerboard and fine noise, so blurs, edge and noise
-        // filters all have something to act on.
+        // gradients, a checkerboard and fine noise, so blurs, edge and noise
+        // filters all have something to act on
         DecodedVideoFrame textured = greyFrame();
         uint32_t noiseState = 12345u;
         for (int y = 0; y < kSourceH; ++y) {
@@ -883,7 +965,7 @@ int main(int argc, char** argv) {
         std::printf("[PASS] %d standard effects: every parameter visible, identities exact\n", strictCount);
     }
 
-    // Check transition endpoints and parameter sensitivity.
+    // check transition endpoints and parameter sensitivity
     {
         widget.setActiveEffects({});
         widget.setClipMasks({}, 0.0);
@@ -903,7 +985,7 @@ int main(int argc, char** argv) {
             }
         }
         const auto renderTransition = [&](const std::string& id, double progress, const std::vector<std::pair<std::string, float>>& params) {
-            // A moves with time (columns rotate) so temporal transitions have history to show.
+            // a moves with time (columns rotate) so temporal transitions have history to show
             DecodedVideoFrame movingA = frameA;
             const int shift = static_cast<int>(progress * 200.0) * 3;
             for (int y = 0; y < kSourceH; ++y) {
@@ -963,7 +1045,7 @@ int main(int argc, char** argv) {
             if (dMiddle < 1.0) problems.push_back(plugin.id + ": nothing happens mid-transition");
             for (size_t i = 0; i < plugin.parameters.size(); ++i) {
                 const auto& p = plugin.parameters[i];
-                // Try the range ends and the middle (an angle's ends are the same direction).
+                // try the range ends and the middle (an angle's ends are the same direction)
                 std::vector<double> candidates = p.isBool ? std::vector<double>{p.defaultVal >= 0.5 ? 0.0 : 1.0}
                                                           : std::vector<double>{p.minVal, p.maxVal, 0.5 * (p.minVal + p.maxVal)};
                 double effect = 0.0;
@@ -971,7 +1053,7 @@ int main(int argc, char** argv) {
                     QFile f(QString::fromStdString(plugin.fragmentShaderPath));
                     return f.open(QIODevice::ReadOnly) && f.readAll().contains("feedbackTexture");
                 }();
-                // Temporal transitions depend on history: compare after a run of frames.
+                // temporal transitions depend on history: compare after a run of frames
                 const auto runFrom = [&](const std::vector<std::pair<std::string, float>>& params, double progress) {
                     std::vector<uint8_t> last;
                     for (int k = 0; k <= 8; ++k) last = renderTransition(plugin.id, progress - 0.2 + 0.025 * k, params);

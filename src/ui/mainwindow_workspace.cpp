@@ -45,17 +45,17 @@ QString sanitizeWorkspaceName(QString name) {
     return name.trimmed();
 }
 
-// The application's own settings (Z-Creative / Z in the app; the tests use
-// their own application name, so they never touch the real layout).
+// the application's own settings (Z-Creative / Z in the app; the tests use
+// their own application name, so they never touch the real layout)
 QSettings appSettings() { return QSettings(); }
 
-// Place docks missing from older layouts at their defaults.
+// place docks missing from older layouts at their defaults
 const QStringList kPanelsAddedLater = {"panelEffectControls", "panelHistory", "panelMarkers", "panelSourceMonitor", "panelScopes",
                                        "panelAudioMixer"};
 }
 
 namespace {
-// Accept file drops only on the empty monitor to preserve editing gestures.
+// accept file drops only on the empty monitor to preserve editing gestures
 class StartSurface final : public QFrame {
 public:
     explicit StartSurface(QWidget* parent) : QFrame(parent) {
@@ -185,7 +185,7 @@ void MainWindow::revealPanel(const QString& objectName) {
 }
 
 void MainWindow::updateDockTabs() {
-    // Limit tab sizing changes to dock groups, not nested tabs.
+    // limit tab sizing changes to dock groups, not nested tabs
     for (QTabBar* tabs : findChildren<QTabBar*>(QString(), Qt::FindDirectChildrenOnly)) {
         tabs->setUsesScrollButtons(true);
         tabs->setElideMode(Qt::ElideNone);
@@ -231,7 +231,7 @@ bool MainWindow::restoreLayout(const QByteArray& state, const QVariant& docks) {
         if (!panel->isFloating()) continue;
         const auto frame = panel->frameGeometry();
         const auto screens = QApplication::screens();
-        // Preserve layouts spanning displays as long as the title is reachable.
+        // preserve layouts spanning displays as long as the title is reachable
         const QRect title(frame.topLeft(), QSize(frame.width(), 24));
         if (std::any_of(screens.begin(), screens.end(), [&title](const QScreen* screen) {
                 const auto overlap = screen->availableGeometry().intersected(title);
@@ -255,7 +255,7 @@ QDockWidget* MainWindow::panelByName(const QString& objectName) const {
 
 namespace {
 QString actionLabel(QString text) {
-    // Strip menu mnemonics without removing literal ampersands (&&).
+    // strip menu mnemonics without removing literal ampersands (&&)
     return text.replace("&&", "\x01").remove('&').replace("\x01", "&").section('\t', 0, 0);
 }
 
@@ -312,7 +312,7 @@ public:
 protected:
     bool eventFilter(QObject* obj, QEvent* event) override {
         if (obj == input && event->type() == QEvent::ShortcutOverride) {
-            // Typing a tool letter or stepping through results must not edit the timeline.
+            // typing a tool letter or stepping through results must not edit the timeline
             event->accept();
             return true;
         }
@@ -391,7 +391,7 @@ private:
     void choose(QTreeWidgetItem* item) {
         if (!item || !isVisible()) return;
         const auto run = entries[item->data(0, Qt::UserRole).toInt()].run;
-        // Release the popup's keyboard grab before a command opens a dialog.
+        // release the popup's keyboard grab before a command opens a dialog
         QTimer::singleShot(0, parentWidget(), run);
         close();
     }
@@ -564,7 +564,7 @@ void MainWindow::createWindowMenu() {
     windowMenu->addSeparator();
     themeMenu = windowMenu->addMenu("Theme");
     connect(themeMenu, &QMenu::aboutToShow, this, &MainWindow::rebuildThemeMenu);
-    windowMenu->addAction("Customize Theme...", this, [this] { openPreferences("Appearance"); });
+    windowMenu->addAction("Customize Theme…", this, [this] { openPreferences("Appearance"); });
 
     QTimer::singleShot(0, this, &MainWindow::initializeWorkspaces);
 }
@@ -586,8 +586,8 @@ void MainWindow::initializeWorkspaces() {
             QTimer::singleShot(0, this, &MainWindow::updateDockTabs);
         });
     }
-    // Once the window has its actual size, leave room for the keyframe
-    // lanes on wider screens. A saved workspace below always wins.
+    // once the window has its actual size, leave room for the keyframe
+    // lanes on wider screens. a saved workspace below always wins
     if (auto* inspector = panelByName("panelInspector")) {
         resizeDocks({inspector}, {std::clamp(width() - 1010, 300, 420)}, Qt::Horizontal);
     }
@@ -626,7 +626,7 @@ void MainWindow::rebuildWorkspaceMenu() {
     }
 
     workspaceMenu->addSeparator();
-    workspaceMenu->addAction("Save Current Layout As...", this, &MainWindow::saveCurrentLayout);
+    workspaceMenu->addAction("Save Current Layout As…", this, &MainWindow::saveCurrentLayout);
     if (!saved.isEmpty()) {
         QMenu* deleteMenu = workspaceMenu->addMenu("Delete Saved Layout");
         for (const QString& name : saved) {
@@ -721,7 +721,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     settings.setValue("Layout/Geometry", saveGeometry());
     settings.setValue("Layout/State", saveState(kLayoutVersion));
     settings.setValue("Layout/Docks", panelNames());
-    // Clean exit: the user saved or chose to discard; no recovery offer.
+    // clean exit: the user saved or chose to discard; no recovery offer
     cancelDatamoshProxy();
     endRecoverySession();
     QMainWindow::closeEvent(event);

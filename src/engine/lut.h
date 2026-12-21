@@ -21,7 +21,7 @@ struct Cube {
 bool parseCube(const QByteArray& text, Cube& out, QString* error = nullptr);
 bool loadCube(const QString& path, Cube& out, QString* error = nullptr);
 
-// The table applied to one colour (trilinear, as the GPU samples it).
+// the table applied to one colour (trilinear, as the gpu samples it)
 void apply(const Cube& cube, const float in[3], float out[3]);
 
 } // namespace Lut

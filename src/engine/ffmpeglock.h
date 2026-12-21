@@ -1,7 +1,7 @@
 #ifndef FFMPEGLOCK_H
 #define FFMPEGLOCK_H
 
-// Serialize FFmpeg probing and decoder setup, not decoding.
+// serialize FFmpeg probing and decoder setup, not decoding
 
 #include <mutex>
 

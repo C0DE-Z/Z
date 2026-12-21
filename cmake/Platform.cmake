@@ -1,5 +1,5 @@
 if(WIN32)
-    # Use the compiler's MSYS2 environment to avoid mixing headers.
+    # use the compiler's msys2 environment to avoid mixing headers
     get_filename_component(Z_COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
     get_filename_component(Z_MSYS_PREFIX "${Z_COMPILER_BIN_DIR}" DIRECTORY)
     if(EXISTS "${Z_MSYS_PREFIX}/include" AND EXISTS "${Z_MSYS_PREFIX}/lib/cmake/Qt6")

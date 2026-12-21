@@ -25,7 +25,7 @@ void main() {
     for (int j = -1; j <= 1; ++j) {
         for (int i = -1; i <= 1; ++i) v[k++] = texture(videoTexture, TexCoord + vec2(i, j) * px).rgb;
     }
-    // Partial sorting network for the median of nine (per channel).
+    // partial sorting network for the median of nine (per channel)
     sort2(v[1], v[2]); sort2(v[4], v[5]); sort2(v[7], v[8]);
     sort2(v[0], v[1]); sort2(v[3], v[4]); sort2(v[6], v[7]);
     sort2(v[1], v[2]); sort2(v[4], v[5]); sort2(v[7], v[8]);

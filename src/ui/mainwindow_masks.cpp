@@ -14,8 +14,8 @@
 #include <limits>
 
 namespace {
-// Numbered because list order is the combination order. Effect masks say
-// how many effects use them and how ("fx off" = effects run outside).
+// numbered because list order is the combination order. effect masks say
+// how many effects use them and how ("fx off" = effects run outside)
 QString maskListLabel(const ClipMask& mask, int number, const std::vector<AppliedEffect>* effects) {
     const QString mode = mask.mode == MaskMode::Add ? "Add" :
         mask.mode == MaskMode::Subtract ? "Subtract" :
@@ -115,7 +115,7 @@ ClipMask* MainWindow::editableMask(MaskOwner* owner) {
 }
 
 double MainWindow::clipLocalPlayhead(const ProjectClip& clip) const {
-    // Content time is measured in footage seconds from the in-point.
+    // content time is measured in footage seconds from the in-point
     const double local = std::clamp(currentPlayhead - clip.timelineStart, 0.0, clip.sourceDuration);
     return std::clamp(clip.timeMap().sourceAt(local) - clip.sourceStart, 0.0, clip.sourceSpan());
 }
@@ -132,7 +132,7 @@ std::string MainWindow::uniqueMaskId(const MaskOwner& owner) const {
 void MainWindow::addMaskToOwner(MaskOwner& owner, ClipMask mask, const QString& message, const std::string& copiedFromId) {
     if (!canEditMasks()) return;
     const QString id = QString::fromStdString(mask.id);
-    // Each new mask (and each copy) gets its own colour.
+    // each new mask (and each copy) gets its own colour
     mask.color = nextMaskColor(owner);
     AppState::instance().pushUndoState();
     if (copiedFromId.empty()) {
@@ -200,7 +200,7 @@ void MainWindow::selectCustomMask() {
     }
     if (customMaskClosedCheck) customMaskClosedCheck->setEnabled(hasSelection && selectedMask->hasEditablePath());
     if (hasSelection) {
-        // Controls show the value at the playhead, which is what an edit changes.
+        // controls show the value at the playhead, which is what an edit changes
         const double localTime = owner.localTime;
         const MaskGenerator::Sample sample = MaskGenerator::sample(*selectedMask, localTime);
         if (customMaskEnabledCheck) customMaskEnabledCheck->setChecked(selectedMask->enabled);
@@ -213,8 +213,8 @@ void MainWindow::selectCustomMask() {
             const int row = customMaskModeCombo->findData(static_cast<int>(selectedMask->mode));
             if (row >= 0) customMaskModeCombo->setCurrentIndex(row);
         }
-        // Effect masks show which effects use them (the same data as each
-        // effect's "Applies to" in Active Effects); clip masks cut the clip.
+        // effect masks show which effects use them (the same data as each
+        // effect's "Applies to" in active effects); clip masks cut the clip
         const auto use = EffectMasks::usage(*owner.effects, selectedMask->id);
         if (customMaskTargetCombo) {
             customMaskTargetCombo->setCurrentIndex(selectedMask->maskSourceClip
@@ -228,7 +228,7 @@ void MainWindow::selectCustomMask() {
                 : (selectedMask->excludeRegion ? 1 : 0);
             customMaskEffectActionCombo->setCurrentIndex(selectedMask->maskSourceClip ? 0 : action);
         }
-        // "Inside mask" only applies to effect masks.
+        // "Inside mask" only applies to effect masks
         if (customMaskEffectActionRow) customMaskEffectActionRow->setVisible(!selectedMask->maskSourceClip);
         if (customMaskEffectTargets) {
             const QSignalBlocker blocker(customMaskEffectTargets);
@@ -243,7 +243,7 @@ void MainWindow::selectCustomMask() {
             customMaskEffectTargets->setEnabled(selectedMask->enabled && !selectedMask->maskSourceClip &&
                 customMaskTargetCombo && customMaskTargetCombo->currentIndex() == 1);
         }
-        // Detection tracking is per clip.
+        // detection tracking is per clip
         if (customMaskTrackButton) customMaskTrackButton->setEnabled(!owner.layer);
     } else {
         if (customMaskEffectTargets) {
@@ -266,7 +266,7 @@ void MainWindow::selectCustomMask() {
         glWidget->setActiveEditMask(editable && hasSelection && customMaskEditCheck && customMaskEditCheck->isChecked()
             ? selectedMask : nullptr);
         glWidget->setEditMaskClipTime(hasSelection ? owner.localTime : 0.0);
-        updateTransformOverlay(); // mask editing takes the Program Monitor's input
+        updateTransformOverlay(); // mask editing takes the program monitor's input
     }
 }
 
@@ -347,7 +347,7 @@ void MainWindow::refreshMaskEffectTargetLabels(const MaskOwner& owner, const Cli
         const auto effect = std::find_if(owner.effects->begin(), owner.effects->end(),
             [&instanceId](const AppliedEffect& e) { return e.instanceId == instanceId; });
         if (effect == owner.effects->end()) continue;
-        // Two instances of one effect need telling apart; one does not.
+        // two instances of one effect need telling apart; one does not
         const auto sameEffect = std::count_if(owner.effects->begin(), owner.effects->end(),
             [&effect](const AppliedEffect& other) { return other.pluginId == effect->pluginId; });
         QString label = effectLabel(*effect);
@@ -367,7 +367,7 @@ void MainWindow::createCustomMask() {
         return;
     }
     if (!glWidget || !canEditMasks()) return;
-    // Tool data: shape enum, or -1 for freehand.
+    // tool data: shape enum, or -1 for freehand
     const int tool = customMaskShapeCombo ? customMaskShapeCombo->currentData().toInt() : 0;
     const bool freehand = tool < 0;
     const auto shape = freehand ? MaskShapeType::Polygon : static_cast<MaskShapeType>(tool);
@@ -462,8 +462,8 @@ void MainWindow::createCustomMaskFromDetection() {
     if (shape == DetectionShape::Rectangle) localPoints = MaskPath::rectanglePoints();
     else if (shape == DetectionShape::Ellipse) localPoints = MaskPath::ellipsePoints();
     else if (!semantic) {
-        // A box-only detector may use the existing GrabCut trace, but this
-        // is not per-frame segmentation. Keep the distinction visible.
+        // a box-only detector may use the existing GrabCut trace, but this
+        // is not per-frame segmentation. keep the distinction visible
         const auto traced = MaskGenerator::traceObjectOutline(
             frameMatches ? *latestDetectionFrame : emptyFrame, selectedBox, &usedComputerVision);
         if (traced.size() < 3) {
@@ -497,7 +497,7 @@ void MainWindow::createCustomMaskFromDetection() {
 
     size_t trackKeyCount = 0;
     const ScanPages::View scanSamples(clip->detectionScan);
-    // Live frame IDs and baked scan IDs are independent namespaces.
+    // live frame IDs and baked scan IDs are independent namespaces
     if (displayingScan && !scanSamples.isEmpty()) {
         bool visible = false;
         MaskPath::setKeyframe(mask.pathKeyframes, 0, {}, InterpolationMode::Step);
@@ -516,8 +516,8 @@ void MainWindow::createCustomMaskFromDetection() {
                 visible = false;
                 continue;
             }
-            // Contour vertices do not correspond between frames, even at equal
-            // counts. Hold shape between samples, interpolate its transform.
+            // contour vertices do not correspond between frames, even at equal
+            // counts. hold shape between samples, interpolate its transform
             if (semantic || !visible) MaskPath::setKeyframe(mask.pathKeyframes, localTime, path, InterpolationMode::Step);
             visible = true;
             mask.posXCurve.insertKeyframe(localTime, found->x + found->w * 0.5);
@@ -616,8 +616,8 @@ void MainWindow::trackSelectedCustomMaskFromDetection() {
         return;
     }
 
-    // Where the detector lost the object (a gap much longer than the scan
-    // interval), hold the last tracked position instead of inventing motion.
+    // where the detector lost the object (a gap much longer than the scan
+    // interval), hold the last tracked position instead of inventing motion
     std::sort(keys.begin(), keys.end(), [](const TransformSample& a, const TransformSample& b) { return a.time < b.time; });
     std::vector<double> intervals;
     intervals.reserve(keys.size() - 1);
@@ -670,8 +670,8 @@ void MainWindow::removeSelectedCustomMask() {
 }
 
 namespace {
-// Edits a possibly animated value: with keys, it keys the playhead (auto-key,
-// as in the preview); otherwise it changes the static value.
+// edits a possibly animated value: with keys, it keys the playhead (auto-key,
+// as in the preview); otherwise it changes the static value
 void setAnimatedValue(AnimationCurve& curve, double& base, double value, double localTime) {
     if (curve.getKeyframes().empty()) {
         base = value;
@@ -692,8 +692,8 @@ void MainWindow::updateSelectedCustomMask() {
     if (customMaskInvertCheck) it->inverted = customMaskInvertCheck->isChecked();
     if (customMaskClosedCheck && it->hasEditablePath()) it->closed = customMaskClosedCheck->isChecked();
     const MaskGenerator::Sample current = MaskGenerator::sample(*it, localTime);
-    // Only write values the user changed so untouched animated properties
-    // do not gain keys.
+    // only write values the user changed so untouched animated properties
+    // do not gain keys
     if (customMaskFeatherSlider && customMaskFeatherSlider->value() != static_cast<int>(std::round(current.feather))) {
         setAnimatedValue(it->featherCurve, it->feather, customMaskFeatherSlider->value(), localTime);
     }
@@ -705,17 +705,17 @@ void MainWindow::updateSelectedCustomMask() {
     }
     if (customMaskModeCombo) it->mode = static_cast<MaskMode>(customMaskModeCombo->currentData().toInt());
 
-    // Which effects use the mask lives on the effects (AppliedEffect::maskRefs);
-    // these controls edit it from the mask's side.
+    // which effects use the mask lives on the effects (AppliedEffect::maskRefs);
+    // these controls edit it from the mask's side
     const int target = customMaskTargetCombo ? customMaskTargetCombo->currentIndex() : 0;
     const bool wasClipMask = it->maskSourceClip;
     it->maskSourceClip = target >= 2;
     if (it->maskSourceClip) {
         it->excludeRegion = target == 3;
-        // A clip mask cuts the clip; it no longer limits effects.
+        // a clip mask cuts the clip; it no longer limits effects
         EffectMasks::removeMask(*owner.effects, it->id);
     } else {
-        // 0 effects on inside, 1 effects off inside, 2 mixed (kept per effect).
+        // 0 effects on inside, 1 effects off inside, 2 mixed (kept per effect)
         int action = customMaskEffectActionCombo ? customMaskEffectActionCombo->currentIndex() : 0;
         if (wasClipMask) action = 0;
         if (action < 2) it->excludeRegion = action == 1;
@@ -761,8 +761,8 @@ void MainWindow::updateSelectedCustomMask() {
     }
     syncMaskToPreview(owner);
 
-    // Update this row's label only; rebuilding lists here would re-enter the
-    // signal handlers that called us.
+    // update this row's label only; rebuilding lists here would re-enter the
+    // signal handlers that called us
     if (customMaskList && customMaskList->currentItem()) {
         QListWidgetItem* item = customMaskList->currentItem();
         item->setText(maskListLabel(*it, customMaskList->currentRow() + 1, owner.effects));
@@ -812,8 +812,8 @@ void MainWindow::removeMaskKeyframesAtPlayhead() {
         return;
     }
     AppState::instance().pushUndoState();
-    // Removing the last key of a property keeps its current value as the
-    // static value, so the mask does not jump back to an old setting.
+    // removing the last key of a property keeps its current value as the
+    // static value, so the mask does not jump back to an old setting
     const MaskGenerator::Sample sample = MaskGenerator::sample(*it, localTime);
     const std::array<double*, 8> bases = { &it->posX, &it->posY, &it->scaleX, &it->scaleY,
         &it->rotation, &it->feather, &it->opacity, &it->expansion };
@@ -840,8 +840,8 @@ void MainWindow::jumpToMaskKeyframe(int direction) {
         for (const auto& key : curve->getKeyframes()) times.push_back(key.time);
     }
     for (const auto& key : it->pathKeyframes) times.push_back(key.time);
-    // Keys are in content time; compare where they sit on the timeline so a
-    // retimed or reversed clip still steps left/right in timeline order.
+    // keys are in content time; compare where they sit on the timeline so a
+    // retimed or reversed clip still steps left/right in timeline order
     const auto map = owner.clip ? owner.clip->timeMap() : ClipTimeMap{};
     const double now = currentPlayhead;
     double best = direction > 0 ? std::numeric_limits<double>::max() : -std::numeric_limits<double>::max();
@@ -882,8 +882,8 @@ void MainWindow::insertMaskVertex(int segment, float t) {
     MaskOwner owner;
     ClipMask* mask = editableMask(&owner);
     if (!mask || !mask->hasEditablePath()) return;
-    // Insert into the base path and every key with the same topology so the
-    // path stays interpolable.
+    // insert into the base path and every key with the same topology so the
+    // path stays interpolable
     const size_t count = mask->evalPoints(owner.localTime).size();
     if (mask->points.size() == count) MaskPath::insertPoint(mask->points, mask->closed, segment, t);
     for (auto& key : mask->pathKeyframes) {
@@ -969,8 +969,8 @@ void MainWindow::moveSelectedCustomMask(int direction) {
 }
 
 void MainWindow::updateEffectMaskBadges() {
-    // Mask names, states and usage changed: refresh each effect's
-    // "applies to" dropdown in place (rows and selection stay).
+    // mask names, states and usage changed: refresh each effect's
+    // "applies to" dropdown in place (rows and selection stay)
     if (!activeEffectsList) return;
     const MaskOwner owner = currentMaskOwner();
     if (!owner) return;

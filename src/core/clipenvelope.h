@@ -1,8 +1,8 @@
 #ifndef CLIPENVELOPE_H
 #define CLIPENVELOPE_H
 
-// Gain keys use source time; fades use timeline seconds from the clip edges.
-// `outside` preserves the ramp when a split falls inside a fade.
+// gain keys use source time; fades use timeline seconds from the clip edges.
+// `outside` preserves the ramp when a split falls inside a fade
 
 #include "core/cliptime.h"
 
@@ -25,7 +25,7 @@ struct ClipFade {
 struct GainKey {
     double sourceTime = 0.0; // pinned to the footage
     double gainDb = 0.0;
-    bool smooth = false;     // eased (S-curve in dB) towards the next key
+    bool smooth = false;     // eased (s-curve in dB) towards the next key
     bool operator==(const GainKey&) const = default;
 };
 
@@ -47,13 +47,13 @@ inline double clampDb(double db) {
     return std::clamp(db, kSilenceDb, kMaxGainDb);
 }
 
-// Gain of a fade at progress x (0 = silent end, 1 = full level).
+// gain of a fade at progress x (0 = silent end, 1 = full level)
 inline double fadeShape(FadeShape shape, double x) {
     x = std::clamp(x, 0.0, 1.0);
     return shape == FadeShape::EqualPower ? std::sin(x * 1.5707963267948966) : x;
 }
 
-// Level in dB at `sourceTime` for keys sorted by sourceTime.
+// level in dB at `sourceTime` for keys sorted by sourceTime
 inline double keyLevelDb(const std::vector<GainKey>& keys, double sourceTime) {
     if (keys.empty()) return 0.0;
     if (sourceTime <= keys.front().sourceTime) return keys.front().gainDb;
@@ -89,7 +89,7 @@ struct ClipEnvelope {
     }
     double levelDb(double local) const { return levelDbAtSource(map.sourceAt(local)); }
 
-    // Product of both fades at `local` timeline seconds into the clip.
+    // product of both fades at `local` timeline seconds into the clip
     double fadeFactor(double local) const {
         double factor = 1.0;
         if (fadeIn.active()) {

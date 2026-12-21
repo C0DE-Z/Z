@@ -1,6 +1,7 @@
 #include "engine/colourspace.h"
 #include "engine/compositing.h"
 #include "engine/videodecoder.h"
+#include "engine/framepool.h"
 
 #include <QCoreApplication>
 #include <QFile>
@@ -52,7 +53,7 @@ bool ffmpeg(const QStringList& args) {
         process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
 }
 
-// Largest per-channel error at the patch centres of a decoded (bottom-up RGB) frame.
+// largest per-channel error at the patch centres of a decoded (bottom-up rgb) frame
 int maxPatchError(const DecodedVideoFrame& frame, std::string* worst = nullptr) {
     int maxError = 0;
     for (int i = 0; i < kCols * kRows; ++i) {
@@ -78,7 +79,7 @@ struct Variant {
     const char* name;
     int width;
     int height;
-    const char* matrix;     // matrix used to make the YUV
+    const char* matrix;     // matrix used to make the yuv
     const char* range;      // tv / pc
     const char* tag;        // nullptr: leave colour description unspecified
     bool expectMatch;       // false: documented limitation (untagged, unconventional)
@@ -91,7 +92,7 @@ int main(int argc, char** argv) {
     QTemporaryDir dir;
     Z_REQUIRE(dir.isValid());
 
-    // Pure coefficient checks (no FFmpeg needed).
+    // pure coefficient checks (no FFmpeg needed)
     {
         const YuvCoefficients bt601 = yuvCoefficients(YuvMatrix::Bt601);
         Z_REQUIRE(std::abs(bt601.y[0] - 65.481f) < 0.001f && std::abs(bt601.y[1] - 128.553f) < 0.001f);
@@ -119,8 +120,8 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] Colour interpretation rules\n";
     }
 
-    // CPU export conversion: RGB -> I420 (BT.709) -> RGB with an independent
-    // libswscale decode reproduces the patches.
+    // cpu export conversion: rgb -> i420 (bt.709) -> rgb with an independent
+    // libswscale decode reproduces the patches
     {
         const int w = 320;
         const int h = 180;
@@ -158,7 +159,7 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] Export conversion round trip (BT.601 and BT.709)\n";
     }
 
-    // Decoder: clips made by FFmpeg with known matrices, ranges and tags.
+    // decoder: clips made by FFmpeg with known matrices, ranges and tags
     const int hdW = 1280, hdH = 720, sdW = 720, sdH = 480;
     for (const auto& [w, h] : {std::pair{hdW, hdH}, std::pair{sdW, sdH}}) {
         QFile raw(dir.filePath(QString("patches_%1x%2.rgb").arg(w).arg(h)));
@@ -178,8 +179,8 @@ int main(int argc, char** argv) {
         {"sd_bt601_untagged", sdW, sdH, "bt601", "tv", nullptr, true},
         {"sd_bt601_tv", sdW, sdH, "bt601", "tv", "smpte170m", true},
         {"sd_bt709_tv", sdW, sdH, "bt709", "tv", "bt709", true},
-        // Untagged HD made with BT.601 cannot be identified from the stream;
-        // it is decoded as BT.709 like other players do. Reported, not asserted.
+        // untagged hd made with bt.601 cannot be identified from the stream;
+        // it is decoded as bt.709 like other players do. reported, not asserted
         {"hd_bt601_untagged", hdW, hdH, "bt601", "tv", nullptr, false},
     };
     int failures = 0;
@@ -210,7 +211,7 @@ int main(int argc, char** argv) {
             error > 3 ? worst.c_str() : "");
         if (v.expectMatch && error > 3) ++failures;
     }
-    // 10-bit HEVC (when libx265 is available).
+    // 10-bit hevc (when libx265 is available)
     {
         const QString raw = dir.filePath(QString("patches_%1x%2.rgb").arg(hdW).arg(hdH));
         const QString out = dir.filePath("hd_bt709_tv_10bit.mkv");
@@ -232,7 +233,7 @@ int main(int argc, char** argv) {
     Z_REQUIRE(failures == 0);
     std::cout << "[PASS] Decoder colour interpretation\n";
 
-    // Requesting the same frame twice must not advance the decoder output.
+    // requesting the same frame twice must not advance the decoder output
     {
         const QString clip = dir.filePath("identity.mp4");
         if (ffmpeg({"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-frames:v", "90",
@@ -253,8 +254,8 @@ int main(int argc, char** argv) {
             Z_REQUIRE(decoder.canDecodeWithoutSeek(2.5 + 1.0 / fps));
             std::cout << "[PASS] Repeated and sub-frame requests return the covering frame\n";
 
-            // The last frames of a clip: sequentially, by seeking, and the
-            // last frame requested again (the decoder has already drained).
+            // the last frames of a clip: sequentially, by seeking, and the
+            // last frame requested again (the decoder has already drained)
             const double last = 89.0 / fps;
             const std::vector<double> endRequests = {last - 2.0 / fps, last - 1.0 / fps, last, last,
                                                      last + 0.9 / fps, last - 1.0 / fps, last};
@@ -272,6 +273,102 @@ int main(int argc, char** argv) {
             std::cout << "[PASS] Last frames of a clip decode (sequential, seek, repeated)\n";
         } else {
             std::cout << "[SKIP] Frame identity (could not encode test clip)\n";
+        }
+    }
+
+    // slice threads and recycled buffers are only an optimisation: the pixels must not change
+    {
+        struct Source { const char* name; QStringList format; };
+        const Source sources[] = {
+            {"threads_8bit.mp4", {"-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast"}},
+            // ten bit goes through swscale's general scaler instead of its fast 4:2:0 path
+            {"threads_10bit.mp4", {"-pix_fmt", "yuv420p10le", "-c:v", "libx264", "-preset", "veryfast"}},
+            {"threads_alpha.mov", {"-pix_fmt", "yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4444"}},
+        };
+        const auto decode = [](const QString& clip, const char* threads, int divisor) {
+            qputenv("Z_CONVERT_THREADS", threads);
+            VideoDecoder decoder;
+            Z_REQUIRE(decoder.openFile(clip.toStdString(), false, false));
+            decoder.setPlaybackQuality(divisor);
+            DecodedVideoFrame frame;
+            Z_REQUIRE(decoder.decodeFrameAt(0.2, frame) && !frame.rgbData.empty());
+            return frame;
+        };
+        int compared = 0;
+        for (const Source& source : sources) {
+            const QString clip = dir.filePath(source.name);
+            if (!ffmpeg(QStringList{"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-frames:v", "12"} +
+                        source.format + QStringList{clip})) {
+                std::cout << "[SKIP] Threaded conversion for " << source.name << " (could not encode it)\n";
+                continue;
+            }
+            for (const int divisor : {1, 2}) {
+                const DecodedVideoFrame single = decode(clip, "1", divisor);
+                // a spare of the right size full of junk: every byte has to be written again
+                FramePool::release(std::vector<uint8_t>(single.rgbData.size(), 0xAB));
+                for (const char* threads : {"2", "5", "8"}) {
+                    const DecodedVideoFrame sliced = decode(clip, threads, divisor);
+                    Z_REQUIRE(sliced.width == single.width && sliced.height == single.height);
+                    Z_REQUIRE(sliced.rgbData == single.rgbData);
+                    Z_REQUIRE(sliced.hasAlpha == single.hasAlpha && sliced.alphaData == single.alphaData);
+                    ++compared;
+                }
+            }
+        }
+        qunsetenv("Z_CONVERT_THREADS");
+        FramePool::clear();
+        if (compared) std::cout << "[PASS] Threaded conversion matches single threaded (" << compared << " comparisons)\n";
+    }
+
+    // an idle decoder lets go of the file, its codec and its threads, and nobody can tell afterwards
+    {
+        const QString clip = dir.filePath("sleeper.mp4");
+        if (ffmpeg({"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-frames:v", "60",
+                "-c:v", "libx264", "-g", "30", "-preset", "veryfast", clip})) {
+            const auto pixelsAt = [](VideoDecoder& decoder, double time) {
+                DecodedVideoFrame frame;
+                Z_REQUIRE(decoder.decodeFrameAt(time, frame));
+                return std::pair{frame.timestamp, frame.rgbData};
+            };
+            VideoDecoder decoder;
+            Z_REQUIRE(decoder.openFile(clip.toStdString(), false, false) && decoder.isAwake());
+            const auto first = pixelsAt(decoder, 0.5);
+            const auto next = pixelsAt(decoder, 0.5 + 1.0 / 30.0);
+            const double duration = decoder.getDuration();
+
+            decoder.sleep();
+            Z_REQUIRE(!decoder.isAwake());
+            Z_REQUIRE(decoder.getWidth() == 320 && decoder.getHeight() == 180 && decoder.getDuration() == duration);
+            // nothing holds the file while it sleeps, so it can be moved out of the way and back
+            const QString moved = dir.filePath("sleeper-moved.mp4");
+            Z_REQUIRE(QFile::rename(clip, moved) && QFile::rename(moved, clip));
+            Z_REQUIRE(pixelsAt(decoder, 0.5) == first && decoder.isAwake());
+            Z_REQUIRE(pixelsAt(decoder, 0.5 + 1.0 / 30.0) == next);
+            // recently used: a sweep that asks for 10 idle seconds leaves it alone
+            decoder.sleep(10000);
+            Z_REQUIRE(decoder.isAwake());
+
+            // the engine opens every cursor this way: asleep until its first frame
+            VideoDecoder probed;
+            Z_REQUIRE(probed.probeFile(clip.toStdString(), false) && !probed.isAwake());
+            Z_REQUIRE(probed.getWidth() == 320 && probed.getHeight() == 180 && probed.getDuration() == duration);
+            Z_REQUIRE(probed.getFps() == decoder.getFps() && probed.hasAudioStream() == decoder.hasAudioStream());
+            const auto clone = probed.cloneAsleep(false);
+            Z_REQUIRE(clone && !clone->isAwake() && clone->getWidth() == 320 && clone->getDuration() == duration);
+            Z_REQUIRE(pixelsAt(*clone, 0.5) == first && clone->isAwake() && !probed.isAwake());
+            Z_REQUIRE(pixelsAt(probed, 0.5 + 1.0 / 30.0) == next);
+
+            // a source that vanishes while every cursor sleeps fails the decode, it does not crash
+            decoder.sleep();
+            probed.sleep();
+            clone->sleep();
+            Z_REQUIRE(QFile::remove(clip));
+            DecodedVideoFrame missing;
+            Z_REQUIRE(!decoder.decodeFrameAt(0.5, missing) && !decoder.decodeFrameAt(0.6, missing));
+            Z_REQUIRE(!VideoDecoder().probeFile(clip.toStdString(), false));
+            std::cout << "[PASS] Sleeping decoders release the file and wake to the same frames\n";
+        } else {
+            std::cout << "[SKIP] Sleeping decoders (could not encode test clip)\n";
         }
     }
     return 0;

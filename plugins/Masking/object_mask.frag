@@ -12,7 +12,7 @@ out vec4 FragColor;
 uniform sampler2D videoTexture;
 uniform sampler2D maskTexture;
 uniform int hasMask;       // a tracked or clip mask targets this effect
-uniform float invertMask;  // Detect → Mask "Invert mask"
+uniform float invertMask;  // detect → mask "Invert mask"
 uniform float strength;
 uniform float invert;
 uniform float soft;
@@ -21,12 +21,12 @@ uniform float time;
 
 void main() {
     vec4 color = texture(videoTexture, TexCoord);
-    // Without a mask there is nothing to isolate: keep the whole frame.
+    // without a mask there is nothing to isolate: keep the whole frame
     float m = hasMask != 0 ? texture(maskTexture, TexCoord).r : 1.0;
 
-    // Slight analytical feather if mask is hard-edged
+    // slight analytical feather if mask is hard-edged
     float maskVal = smoothstep(0.0, max(0.001, feather * 0.5 + 0.001), m);
-    // This effect's own Invert and the panel's Invert combine.
+    // this effect's own Invert and the panel's invert combine
     if ((invert > 0.5) != (invertMask > 0.5)) {
         maskVal = 1.0 - maskVal;
     }

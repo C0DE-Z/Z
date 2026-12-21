@@ -6,7 +6,7 @@
 #include <QString>
 #include <QWidget>
 
-// Pass clicks outside the box through to the mask tools.
+// pass clicks outside the box through to the mask tools
 class TransformOverlay : public QWidget {
     Q_OBJECT
 public:
@@ -27,20 +27,20 @@ public:
 
     void setState(const State& state);
     const State& state() const { return current; }
-    // Shown (with the box) or hidden; hidden overlays never take input.
+    // shown (with the box) or hidden; hidden overlays never take input
     void setActive(bool active);
     bool isActive() const { return active; }
     bool isDragging() const { return drag != Handle::None; }
 
-    // Geometry in overlay pixels (tests and hit testing).
+    // geometry in overlay pixels (tests and hit testing)
     QSizeF fittedSize() const;
-    // A picture point (fractions, y down) on screen.
+    // a picture point (fractions, y down) on screen
     QPointF pictureToScreen(double u, double v) const;
     QPointF anchorScreenPoint() const { return pictureToScreen(current.anchorX, current.anchorY); }
     QPointF rotationHandlePoint() const;
 
 signals:
-    // A drag began (`what` names the undo step), changed the values, ended.
+    // a drag began (`what` names the undo step), changed the values, ended
     void editStarted(const QString& what);
     void edited(const TransformOverlay::State& state);
     void editFinished();

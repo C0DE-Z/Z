@@ -14,8 +14,8 @@
 
 struct TimelineTrack;
 
-// A disposable picture cache, not media in the project. Frame ranges are
-// half-open, on the sequence clock; source time is only presentation metadata.
+// a disposable picture cache, not media in the project. frame ranges are
+// half-open, on the sequence clock; source time is only presentation metadata
 class StackPreview {
 public:
     struct Range {
@@ -31,8 +31,8 @@ public:
     using Render = std::function<QString(qint64, Picture&)>;
     using Stop = std::function<bool(int)>;
 
-    // Restrict to the union of the selected video clips when selection is
-    // nonempty. Other tracks still contribute to the picture in those intervals.
+    // restrict to the union of the selected video clips when selection is
+    // nonempty. other tracks still contribute to the picture in those intervals
     static Ranges overlaps(const std::vector<TimelineTrack>& tracks, Timecode::FrameGrid grid,
                            double start, double end, const std::set<std::string>& selection = {});
     static qint64 count(const Ranges& ranges);
@@ -46,8 +46,8 @@ public:
     int frameCount() const { return static_cast<int>(index.size()); }
     qint64 bytes() const { return committed; }
     QSize size() const { return frameSize; }
-    // Submit just missing ranges in ascending order. Nothing becomes readable
-    // until the complete batch is flushed. A cancellation has no error text.
+    // submit just missing ranges in ascending order. nothing becomes readable
+    // until the complete batch is flushed. a cancellation has no error text
     bool append(const Ranges& batch, const Render& render, const Stop& stop, QString& error);
     Picture read(qint64 slot);
 

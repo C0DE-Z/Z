@@ -1,7 +1,7 @@
 #ifndef THUMBNAILCACHE_H
 #define THUMBNAILCACHE_H
 
-// Use independent decoders so thumbnail seeks cannot disrupt playback.
+// use independent decoders so thumbnail seeks cannot disrupt playback
 
 #include <QImage>
 #include <QObject>
@@ -26,19 +26,19 @@ public:
     enum class Sample { Nearby, At, Before };
     QImage thumbnail(const QString& path, double sourceTime, int height, bool queueMissing = true,
                      Sample sample = Sample::Nearby);
-    // True when the file could not be opened (it gets no thumbnails).
+    // true when the file could not be opened (it gets no thumbnails)
     bool failed(const QString& path) const;
-    // Drop a restored file's previous results, or all sources on a project switch.
+    // drop a restored file's previous results, or all sources on a project switch
     void invalidate(const QString& path = {});
-    // Stops the worker (application exit); later requests are ignored.
+    // stops the worker (application exit); later requests are ignored
     void shutdown();
-    // Test hook: waits until every queued request is done (or timeout).
+    // test hook: waits until every queued request is done (or timeout)
     bool waitIdle(int timeoutMs);
-    // Number of images held (tests and diagnostics).
+    // number of images held (tests and diagnostics)
     size_t cachedCount() const;
 
 signals:
-    // New thumbnails of a file are ready (on the GUI thread).
+    // new thumbnails of a file are ready (on the gui thread)
     void updated(const QString& path);
 
 private:
@@ -72,7 +72,7 @@ private:
     bool stopping_ = false;
     std::thread worker_;
 
-    // Worker thread only.
+    // worker thread only
     std::map<QString, std::unique_ptr<VideoDecoder>> decoders_;
     std::list<QString> decoderOrder_; // most recently used first
 };

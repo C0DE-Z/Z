@@ -28,21 +28,21 @@ class Timeline : public QWidget {
     Q_OBJECT
     friend class EditorHarness; // tests/editor: geometry for synthetic input
 public:
-    // Layout. The track header column stays at the left edge of the visible
-    // area while scrolling (it covers the start of the time axis there).
+    // layout. the track header column stays at the left edge of the visible
+    // area while scrolling (it covers the start of the time axis there)
     static constexpr int kRulerHeight = 25;
-    static constexpr int kHeaderWidth = 160;
+    static constexpr int kHeaderWidth = 168;
     static constexpr int kVideoTrackHeight = 35;
     static constexpr int kAudioTrackHeight = 64;
     static constexpr int kMinTrackHeight = 28;
     static constexpr int kMaxTrackHeight = 260;
-    // Volume line scale inside audio clips (linear in dB).
+    // volume line scale inside audio clips (linear in dB)
     static constexpr double kLineMinDb = -60.0;
     static constexpr double kLineMaxDb = 12.0;
 
     enum class Tool { Selection, Razor, Ripple, Rolling, Slip, Slide, RateStretch, TrackSelectForward, TrackSelectBackward,
                       Hand, Zoom };
-    // What an edge or clip drag does (sent with trimStarted).
+    // what an edge or clip drag does (sent with trimStarted)
     enum TrimMode { TrimNormal = 0, TrimRipple, TrimRoll, TrimSlip, TrimSlide, TrimRateStretch };
 
     explicit Timeline(QWidget* parent = nullptr);
@@ -59,11 +59,11 @@ public:
     bool fitSelection();
     void zoomPlayhead(bool frameLevel);
     void setSequenceRate(double fps);
-    // Zooms by `factor` keeping the time under widget x `anchorX` in place.
+    // zooms by `factor` keeping the time under widget x `anchorX` in place
     void zoomAt(double factor, int anchorX);
     double scale() const { return pixelsPerSecond; }
-    // Show Duplicate Frame Markers: a coloured stripe under the
-    // parts of video clips whose footage another clip also shows.
+    // show duplicate frame markers: a coloured stripe under the
+    // parts of video clips whose footage another clip also shows
     void setShowDuplicateFrames(bool show) {
         showDuplicateFrames = show;
         update();
@@ -78,11 +78,11 @@ public:
     Tool tool() const { return currentTool; }
     void setSnappingEnabled(bool enabled);
     bool snappingEnabled() const { return snappingOn; }
-    // Linked Selection: clicking one clip of a linked pair selects (and
-    // moves and trims) both. Off: each clip on its own (as Alt-click).
+    // linked selection: clicking one clip of a linked pair selects (and
+    // moves and trims) both. off: each clip on its own (as alt-click)
     void setLinkedSelection(bool enabled);
     bool linkedSelection() const { return linkedSelectionOn; }
-    // Video clip thumbnails.
+    // video clip thumbnails
     enum class Thumbnails { Off, Head, HeadAndTail, Continuous };
     void setThumbnailMode(Thumbnails mode);
     Thumbnails thumbnailMode() const { return thumbnails; }
@@ -91,31 +91,31 @@ public:
     bool selectGapAt(int row, double time);
     bool closeSelectedGap();
 
-    // Clip selection (by clip id). Linked clips are selected together unless
-    // Alt is held. The primary clip is the one shown in the inspector.
+    // clip selection (by clip id). linked clips are selected together unless
+    // alt is held. the primary clip is the one shown in the inspector
     const std::set<std::string>& selectedClips() const { return selectedIds; }
     std::string primaryClip() const { return primaryId; }
     bool clipDragActive() const { return draggingClip; }
     void setSelection(const std::set<std::string>& ids, const std::string& primary);
-    // Forgets clips that no longer exist (after undo, delete, load).
+    // forgets clips that no longer exist (after undo, delete, load)
     void pruneSelection();
     void setPasteAvailable(bool available) { pasteAvailable = available; }
-    // Extra text shown on a transition's label (e.g. "rendering 40%"), by transition id.
+    // extra text shown on a transition's label (e.g. "rendering 40%"), by transition id
     void setTransitionStatus(const std::map<std::string, QString>& status) { transitionStatus = status; update(); }
-    // Track highlighted in the header column (the track the panels act on).
+    // track highlighted in the header column (the track the panels act on)
     void setSelectedTrack(int index);
-    // Live levels from the audio engine (peak since the last call, linear):
-    // per track index (before the master gain) and master L/R (after it).
+    // live levels from the audio engine (peak since the last call, linear):
+    // per track index (before the master gain) and master L/R (after it)
     void setMeterLevels(const std::array<float, 32>& trackPeaks, float masterLeft, float masterRight, bool clipped);
-    // Shows / hides the editable speed curve of a clip.
+    // shows / hides the editable speed curve of a clip
     void setSpeedCurveVisible(const std::string& clipId, bool visible);
     bool speedCurveVisible(const std::string& clipId) const { return speedCurveClips.count(clipId) > 0; }
 
-    // Inline rename in the track header (double-click the header, or the
-    // header menu's Rename Track): Enter applies, Esc cancels.
+    // inline rename in the track header (double-click the header, or the
+    // header menu's rename track): enter applies, esc cancels
     void beginTrackRename(int trackIndex);
     bool renamingTrack() const { return renameTrackIndex >= 0; }
-    // The marker selected on the ruler (Delete removes it); empty if none.
+    // the marker selected on the ruler (delete removes it); empty if none
     std::string selectedMarker() const { return selectedMarkerId; }
     void setSelectedMarker(const std::string& markerId) {
         if (selectedMarkerId == markerId) return;
@@ -128,7 +128,7 @@ public:
     int getSelectedTransTrackIndex() const { return selectedTransTrackIndex; }
     int getSelectedTransIndex() const { return selectedTransIndex; }
 
-    // Geometry (also used by the editor tests).
+    // geometry (also used by the editor tests)
     void revealTrack(int index);
     int trackTop(int index) const;
     int trackHeight(int index) const;
@@ -143,8 +143,8 @@ signals:
     void keyframeAdded(double time, double value);
     void clipDragChanged(bool active);
     void selectionMoveRequested(double deltaTime, int trackSteps, bool copy);
-    // Edge trimming and the trim tools: delta is relative to where the drag
-    // began; `mode` is a TrimMode (normal, ripple, roll, slip, slide).
+    // edge trimming and the trim tools: delta is relative to where the drag
+    // began; `mode` is a TrimMode (normal, ripple, roll, slip, slide)
     void trimStarted(const QString& clipId, bool leftEdge, int mode);
     void trimRequested(double delta);
     void trimFinished();
@@ -154,32 +154,32 @@ signals:
     void renameClipRequested(int trackIndex, int clipIndex);
     void effectDropped(int trackIndex, double time, const QString& effectName);
     void filesDropped(int trackIndex, double time, const QStringList& paths);
-    // A media item dragged from the Project panel (`insert` with Ctrl held).
+    // a media item dragged from the project panel (`insert` with ctrl held)
     void mediaDropped(int trackIndex, double time, const QString& mediaId, bool insert);
     void transitionSelected(int trackIndex, int transIndex);
     void deleteTransitionRequested(int trackIndex, int transIndex);
     void transitionApplyRequested(int trackIndex, double cutTime, const QString& transitionId);
     void transitionEditRequested(int trackIndex, int transIndex);
 
-    // Bracket each drag with one undo step, even when it updates playback repeatedly.
+    // bracket each drag with one undo step, even when it updates playback repeatedly
     void audioEditStarted(const QString& description);
     void audioEditChanged();
     void audioEditFinished();
-    // Track header: "mute", "solo", "lock", "hide".
+    // track header: "mute", "solo", "lock", "hide"
     void trackToggleRequested(int trackIndex, const QString& what);
     void trackHeaderClicked(int trackIndex);
-    // Speed curve edits: the receiver applies `speed` to the clip (and its
-    // linked partners) starting from the state when the gesture began.
+    // speed curve edits: the receiver applies `speed` to the clip (and its
+    // linked partners) starting from the state when the gesture began
     void speedEditStarted(const QString& clipId);
     void speedEditRequested(const QString& clipId, const ClipSpeed& speed);
     void speedEditFinished();
-    // Marker drags share the audio edit undo boundary.
+    // marker drags share the audio edit undo boundary
     void markerAddRequested(double time);
     void markerEditRequested(const QString& markerId);
-    // Razor tool click on a clip: cut it (and its linked clips unless
-    // `alone`) at `time`, or every unlocked track there with `allTracks`.
+    // razor tool click on a clip: cut it (and its linked clips unless
+    // `alone`) at `time`, or every unlocked track there with `allTracks`
     void razorRequested(int trackIndex, double time, bool allTracks, bool alone);
-    // Right-click on an empty stretch of a track: close it.
+    // right-click on an empty stretch of a track: close it
     void rippleDeleteGapRequested(int trackIndex, double gapStart, double gapEnd);
     void toolChanged();
     void snappingChanged(bool enabled);
@@ -213,9 +213,9 @@ private:
     void paintGeneratorPreview(QPainter& painter, const ProjectClip& clip, const QRect& area, const QRect& exposed);
     bool snappingOn = true;
     bool linkedSelectionOn = true;
-    // Snap distance in pixels: 0 while snapping is off.
+    // snap distance in pixels: 0 while snapping is off
     int snapPx() const { return snappingOn ? snapDistancePx : 0; }
-    // Razor hover: where a click would cut.
+    // razor hover: where a click would cut
     int razorTrack = -1;
     double razorTime = 0.0;
     bool razorAllTracks = false;
@@ -247,11 +247,11 @@ private:
     bool pasteAvailable = false;
     std::map<std::string, QString> transitionStatus;
 
-    // Group drag state (pending until the mouse moves a few pixels)
+    // group drag state (pending until the mouse moves a few pixels)
     bool dragPending = false;
     bool draggingClip = false;
     bool collapseOnRelease = false;   // plain click inside a multi-selection
-    bool collapseAlone = false;       // ... with Alt: to the clicked clip alone
+    bool collapseAlone = false;       // ... with alt: to the clicked clip alone
     QPoint dragPressPos;
     double dragPressTime = 0.0;
     int dragAnchorTrack = -1;
@@ -293,7 +293,7 @@ private:
     void scrollDuringDrag();
     void cancelClipDrag(bool publishSelection = true);
 
-    // Edge trim drag (and slip/slide drags of a clip body)
+    // edge trim drag (and slip/slide drags of a clip body)
     bool trimming = false;
     bool trimLeftEdge = false;
     int trimMode = TrimNormal;
@@ -302,7 +302,7 @@ private:
     std::vector<double> trimSnapEdges;
     bool hitTestClipEdge(const QPoint& pos, int& trackIndex, int& clipIndex, bool& leftEdge) const;
 
-    // Marquee (rubber band) selection on empty track space
+    // marquee (rubber band) selection on empty track space
     bool marqueePending = false;
     bool marqueeActive = false;
     bool marqueeAdditive = false;
@@ -321,7 +321,7 @@ private:
     double dragTransOriginalCutTime = 0.0;
     double dragTransAnchorX = 0.0;
 
-    // Clip audio automation and track header controls.
+    // clip audio automation and track header controls
     enum class Part {
         None,
         FadeIn, FadeOut,       // fade handles (top corners of audio clips)
@@ -338,12 +338,12 @@ private:
         QString button;        // HeaderButton: "mute", "solo", "lock", "hide"
     };
     Hit hitTestControls(const QPoint& pos) const;
-    // Selected automation element (keyboard nudges, Delete, highlight).
+    // selected automation element (keyboard nudges, delete, highlight)
     Part selectedPart = Part::None;
     std::string selectedPartClip;
     int selectedPartIndex = -1;
 
-    // Active gesture on a control.
+    // active gesture on a control
     Part dragPart = Part::None;
     std::string dragClipId;
     int dragTrack = -1;
@@ -364,7 +364,7 @@ private:
     void changedAudio();
     void finishAudioGesture();
 
-    // Meters (ballistics: instant attack, 20 dB/s release, 1.5 s peak hold).
+    // meters (ballistics: instant attack, 20 dB/s release, 1.5 s peak hold)
     struct Meter {
         float level = 0.0f;   // displayed, linear
         float hold = 0.0f;
@@ -380,22 +380,22 @@ private:
     std::set<std::string> speedCurveClips;
 
     bool showDuplicateFrames = false;
-    // Hand tool drag: where it started and the scroll positions then.
+    // hand tool drag: where it started and the scroll positions then
     bool handDragging = false;
     QPoint handOrigin;
     int handStartX = 0;
     int handStartY = 0;
     class QScrollArea* scrollArea() const;
-    // The nearest edit point, marker or In/Out within the snap distance.
+    // the nearest edit point, marker or in/out within the snap distance
     double snapPlayheadTime(double time) const;
 
-    // Track rename editor (over the header name).
+    // track rename editor (over the header name)
     QLineEdit* renameEditor = nullptr;
     int renameTrackIndex = -1;
     void commitTrackRename();
     void cancelTrackRename();
 
-    // Markers on the ruler.
+    // markers on the ruler
     std::string selectedMarkerId;
     bool markerPressed = false;
     bool markerDragging = false;
@@ -406,10 +406,10 @@ private:
     void deleteMarker(std::string markerId);
     void paintMarkers(QPainter& painter, const QRect& exposed, int tracksBottom);
 
-    // Clip labels (the selection) and "Select Label Group".
+    // clip labels (the selection) and "Select Label Group"
     void setSelectionLabel(const std::string& hex);
     void selectLabelGroup(int trackIndex, int clipIndex);
-    // A one-step edit of project data from a menu (one undo step).
+    // a one-step edit of project data from a menu (one undo step)
     void applyEdit(const QString& description, const std::function<void()>& change);
 
     int timeToX(double time) const;

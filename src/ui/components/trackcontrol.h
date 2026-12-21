@@ -33,7 +33,7 @@ signals:
     void volumeRequested();
     void renameRequested();
     void duplicateRequested();
-    // Track colour picked from the list's menu ("" = the default colour).
+    // track colour picked from the list's menu ("" = the default colour)
     void colorRequested(const QString& hex);
 
 private:

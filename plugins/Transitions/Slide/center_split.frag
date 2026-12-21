@@ -13,8 +13,8 @@ uniform vec2 resolution;
 uniform float time;
 uniform float splitMode;
 
-// Weight of B for a reveal driven by `value` (0..1 over the frame): B where
-// value is below the moving edge. Exactly A at progress 0, B at progress 1.
+// weight of B for a reveal driven by `value` (0..1 over the frame): B where
+// value is below the moving edge. exactly A at progress 0, B at progress 1
 float reveal(float value, float soft) {
     float s = max(soft, 1e-4);
     float edge = mix(-s, 1.0 + s, progress);
@@ -36,7 +36,7 @@ void main() {
     vec2 moveAxis = mode == 0 ? vec2(1.0) : (mode == 1 ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
     float eased = progress * progress * (3.0 - 2.0 * progress);
     vec2 source = p - side * moveAxis * eased * 0.5;
-    // Still on its own side of the split (and inside the frame): part of A.
+    // still on its own side of the split (and inside the frame): part of A
     bool stillA = all(greaterThanEqual((source - 0.5) * side * moveAxis, vec2(0.0))) &&
                   all(greaterThanEqual(source, vec2(0.0))) && all(lessThanEqual(source, vec2(1.0)));
     if (progress >= 1.0) stillA = false;

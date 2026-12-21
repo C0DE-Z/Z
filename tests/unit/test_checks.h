@@ -18,7 +18,7 @@ inline void check(bool condition, const char* what) {
 }
 } // namespace ZTest
 
-// Unlike assert, a required setup operation must also run in a release build.
+// unlike assert, a required setup operation must also run in a release build
 #define Z_REQUIRE(expression) \
     do { \
         if (!(expression)) ZTest::fail(#expression, __FILE__, __LINE__); \

@@ -28,7 +28,7 @@ void MainWindow::selectAtPlayhead() {
     const auto& tracks = Project::instance().getTracks();
     const int videos = TrackLayout::videoCount(tracks);
     const bool targeted = TimelineEdit::hasTargets(tracks);
-    // Match the order on screen, including which clip is on top within a row.
+    // match the order on screen, including which clip is on top within a row
     for (int row = 0; row < static_cast<int>(tracks.size()); ++row) {
         const int index = TrackLayout::flipVideoBand(row, videos);
         const auto& track = tracks[index];

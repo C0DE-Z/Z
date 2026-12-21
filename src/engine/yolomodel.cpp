@@ -1,4 +1,5 @@
 #include "yolomodel.h"
+#include "core/utf8path.h"
 
 #include <algorithm>
 #include <cctype>
@@ -8,7 +9,7 @@
 
 namespace {
 
-// Minimal protobuf wire-format reader over an istream.
+// minimal protobuf wire-format reader over an istream
 class WireReader {
 public:
     explicit WireReader(std::istream& in, int64_t limit) : stream(in), end(limit) {}
@@ -61,7 +62,7 @@ private:
     int64_t end;
 };
 
-// Read only graph input/output metadata. Skip weights and node bodies by wire length.
+// read only graph input/output metadata. skip weights and node bodies by wire length
 bool tensorFields(std::istream& in, int64_t end, int level, YoloTensor& tensor) {
     WireReader fields(in, end);
     while (!fields.atEnd()) {
@@ -112,7 +113,7 @@ void inspectGraph(std::istream& in, int64_t end, YoloModelInfo& info) {
     in.seekg(end);
 }
 
-// StringStringEntryProto { string key = 1; string value = 2; } from a buffer.
+// StringStringEntryProto { string key = 1; string value = 2; } from a buffer
 bool parseEntry(const std::string& buffer, std::string& key, std::string& value) {
     size_t pos = 0;
     auto readVarint = [&](uint64_t& v) {
@@ -148,7 +149,7 @@ std::string trim(const std::string& text) {
     return text.substr(a, b - a);
 }
 
-// Reads a quoted Python string literal starting at text[pos] (' or ").
+// reads a quoted python string literal starting at text[pos] (' or ")
 bool readQuoted(const std::string& text, size_t& pos, std::string& out) {
     if (pos >= text.size() || (text[pos] != '\'' && text[pos] != '"')) return false;
     const char quote = text[pos++];
@@ -263,7 +264,7 @@ YoloModelInfo inspect(const std::string& path) {
     YoloModelInfo info;
     info.path = path;
     std::error_code ec;
-    const std::filesystem::path file(path);
+    const std::filesystem::path file = utf8Path(path);
     if (!std::filesystem::is_regular_file(file, ec)) {
         info.error = std::filesystem::exists(file, ec) ? "not a regular file" : "file not found";
         return info;
@@ -324,7 +325,7 @@ YoloModelInfo inspect(const std::string& path) {
         if (digit != std::string::npos) info.imageSize = std::atoi(v.c_str() + digit);
     }
 
-    // Darknet-style sidecar: <model>.names, one class per line.
+    // darknet-style sidecar: <model>.names, one class per line
     if (info.classNames.empty()) {
         std::filesystem::path sidecar = file;
         sidecar.replace_extension(".names");
@@ -338,7 +339,7 @@ YoloModelInfo inspect(const std::string& path) {
             }
             if (!list.empty()) {
                 info.classNames = std::move(list);
-                info.classSource = sidecar.filename().string();
+                info.classSource = utf8String(sidecar.filename());
             }
         }
     }

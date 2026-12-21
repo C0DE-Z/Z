@@ -18,13 +18,13 @@
 
 namespace LabelUi {
 
-// `hex` as a colour, or `fallback` when it is empty or invalid.
+// `hex` as a colour, or `fallback` when it is empty or invalid
 inline QColor color(const std::string& hex, const char* fallback) {
     const std::string normal = Labels::normalized(hex);
     return QColor(QString::fromStdString(normal.empty() ? std::string(fallback) : normal));
 }
 
-// A colour that stays legible as text on the dark panels.
+// a colour that stays legible as text on the dark panels
 inline QColor readable(const QColor& color) {
     return color.lightness() < 120 ? color.lighter(170) : color;
 }
@@ -42,7 +42,7 @@ inline QIcon swatch(const QColor& fill, bool dimmed = false, int size = 12) {
     return QIcon(pixmap);
 }
 
-// An empty colour means default; "custom" opens the picker.
+// an empty colour means default; "custom" opens the picker
 inline QMap<QAction*, QString> addColorActions(QMenu* menu, const std::string& current,
     const QString& defaultText = QString(), const QColor& defaultColor = QColor()) {
     QMap<QAction*, QString> actions;
@@ -71,7 +71,7 @@ inline QMap<QAction*, QString> addColorActions(QMenu* menu, const std::string& c
     return actions;
 }
 
-// Empty means default. Cancellation returns nullopt.
+// empty means default. cancellation returns nullopt
 inline std::optional<std::string> resolve(QWidget* parent, QAction* chosen, const QMap<QAction*, QString>& actions,
     const std::string& current, const QString& title) {
     if (!chosen || !actions.contains(chosen)) return std::nullopt;

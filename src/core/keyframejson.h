@@ -1,7 +1,7 @@
 #ifndef KEYFRAMEJSON_H
 #define KEYFRAMEJSON_H
 
-// Keep Qt serialization out of the curve model.
+// keep qt serialization out of the curve model
 
 #include "core/keyframe.h"
 
@@ -25,7 +25,7 @@ inline QJsonObject write(const Keyframe& key) {
     return object;
 }
 
-// Preserve legacy interpolation when the incoming mode is absent.
+// preserve legacy interpolation when the incoming mode is absent
 inline void read(AnimationCurve& curve, const QJsonObject& object) {
     const double time = object.value("time").toDouble();
     const double value = object.value("value").toDouble();

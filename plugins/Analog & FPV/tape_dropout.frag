@@ -35,24 +35,24 @@ void main() {
         return;
     }
 
-    // 1. Sticky shed burst envelope
+    // sticky shed burst envelope
     float burstCycle = fract(time * 0.35);
     float burstEnv = smoothstep(0.65, 0.8, burstCycle) * (1.0 - smoothstep(0.85, 0.95, burstCycle));
     float activeSticky = stickyBurst * burstEnv;
 
-    // 2. Tape speed wobble (capstan flutter / wow and binder drag)
+    // tape speed wobble (capstan flutter / wow and binder drag)
     float totalWobble = speedWobble + activeSticky * 0.7;
     float flutterY = (sin(time * 30.0) * 0.0015 + sin(time * 6.0) * 0.004) * totalWobble;
     float stretchY = sin(TexCoord.y * 8.0 + time * 3.5) * 0.003 * totalWobble;
     float jitterX = sin(time * 48.0 + TexCoord.y * 110.0) * 0.0012 * totalWobble;
     vec2 uv = TexCoord + vec2(jitterX, flutterY + stretchY);
 
-    // 3. Head clog buildup & sudden dislodgement
+    // head clog buildup & sudden dislodgement
     float clogCycle = fract(time * 0.1);
     float clogRamp = smoothstep(0.0, 0.82, clogCycle) * (1.0 - step(0.88, clogCycle));
     float currentClog = headClog * clogRamp;
 
-    // Head clog high-frequency loss (horizontal blurring)
+    // head clog high-frequency loss (horizontal blurring)
     vec4 sampledColor = texture(videoTexture, uv);
     vec3 procCol = sampledColor.rgb;
     if (currentClog > 0.01) {
@@ -64,11 +64,11 @@ void main() {
         procCol = (procCol * 2.0 + b1 + b2 + (b3 + b4) * 0.5) / 5.0;
     }
 
-    // 4. Edge damage weighting (tape edges crinkling near top and bottom)
+    // edge damage weighting (tape edges crinkling near top and bottom)
     float distFromEdge = min(uv.y, 1.0 - uv.y);
     float edgeFactor = 1.0 + edgeDamage * 5.0 * exp(-distFromEdge * 14.0);
 
-    // 5. Helical scanline dropout generation
+    // helical scanline dropout generation
     float scanline = floor(uv.y * 480.0);
     float frameTick = floor(time * 29.97);
     float effDropRate = clamp(dropoutRate * edgeFactor + activeSticky * 0.45 + currentClog * 0.35, 0.0, 1.0);
@@ -87,14 +87,14 @@ void main() {
             inDropout = 1.0;
         }
 
-        // Chroma bleed: horizontal color smear trailing the dropout streak
+        // chroma bleed: horizontal color smear trailing the dropout streak
         float trail = uv.x - (startX + dLen);
         if (trail > 0.0 && trail < 0.08) {
             chromaBleed = 1.0 - trail / 0.08;
         }
     }
 
-    // Dropout clustering on nearby scanlines
+    // dropout clustering on nearby scanlines
     float clusterSeed = hash12(vec2(floor(scanline * 0.5), frameTick * 0.7));
     if (clusterSeed < effDropRate * 0.3) {
         float cStartX = hash12(vec2(scanline * 8.33, frameTick * 4.91));
@@ -104,7 +104,7 @@ void main() {
         }
     }
 
-    // Head clog dropout bands
+    // head clog dropout bands
     if (currentClog > 0.45) {
         float clogBandY = fract(time * 0.04 + 0.35);
         if (abs(uv.y - clogBandY) < 0.035 * currentClog) {
@@ -115,7 +115,7 @@ void main() {
         }
     }
 
-    // 6. Render dropout: replacement signal from DOC (previous line) or white/gray RF spike
+    // render dropout: replacement signal from doc (previous line) or white/gray rf spike
     if (inDropout > 0.5) {
         vec2 docUV = vec2(uv.x, uv.y - 1.0 / 480.0);
         vec3 docColor = texture(videoTexture, docUV).rgb;

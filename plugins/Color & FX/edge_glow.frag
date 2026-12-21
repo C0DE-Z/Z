@@ -26,8 +26,8 @@ void main() {
     vec4 bm = texture(videoTexture, TexCoord + vec2(0.0, px.y));
     vec4 br = texture(videoTexture, TexCoord + vec2(px.x, px.y));
 
-    // Transparent RGB values are often black. Weight samples by alpha so
-    // hidden color values cannot create false dark edges or halos.
+    // transparent rgb values are often black. weight samples by alpha so
+    // hidden color values cannot create false dark edges or halos
     float gx = -(tl.r * tl.a) - 2.0*(ml.r * ml.a) - (bl.r * bl.a)
              + (tr.r * tr.a) + 2.0*(mr.r * mr.a) + (br.r * br.a);
     float gy = -(tl.r * tl.a) - 2.0*(tm.r * tm.a) - (tr.r * tr.a)

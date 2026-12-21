@@ -17,8 +17,8 @@
 
 class AudioSourceReader;
 
-// The mixer is the sole ring producer; the device callback is the sole consumer.
-// Never lock, allocate or decode in the callback.
+// the mixer is the sole ring producer; the device callback is the sole consumer.
+// never lock, allocate or decode in the callback
 class AudioEngine {
 public:
     static AudioEngine& instance() {
@@ -54,9 +54,12 @@ public:
     };
 
     bool init();
+    // open the device on a helper thread so the launch doesnt sit waiting for the audio
+    // system. calls that need the device wait for it. owner thread only, like init
+    void initInBackground();
     void shutdown();
 
-    // start(): begin producing timeline audio from the current playhead.
+    // start(): begin producing timeline audio from the current playhead
     bool start();
     void stop();
     bool isPlaying() const { return activePlayback.load(std::memory_order_acquire); }
@@ -65,25 +68,25 @@ public:
     float getMid() const { return midValue.load(std::memory_order_relaxed); }
     float getHigh() const { return highValue.load(std::memory_order_relaxed); }
 
-    // Seek: audio restarts at `time` (flushes queued audio).
+    // seek: audio restarts at `time` (flushes queued audio)
     void setPlayheadTime(double time);
-    // Audible position while playing; the last seek position otherwise.
+    // audible position while playing; the last seek position otherwise
     double getPlayheadTime() const;
     double getOutputLatency() const;
 
-    // Flush re-renders queued audio except blocks already reserved for playback.
+    // flush re-renders queued audio except blocks already reserved for playback
     void setTimeline(std::vector<AudioTimelineSegment> segments, bool flush = true);
-    // Discard cached readers on the mixer thread, including failed opens at unchanged paths.
+    // discard cached readers on the mixer thread, including failed opens at unchanged paths
     void invalidateSources();
-    // The track and master effect chains (AudioTimeline::buses); heard after
-    // the queued audio like a timeline change.
+    // the track and master effect chains (AudioTimeline::buses); heard after
+    // the queued audio like a timeline change
     void setBuses(AudioBusConfig buses);
 
-    // Apply linear master gain in the callback for immediate response.
+    // apply linear master gain in the callback for immediate response
     void setMasterGain(float gain);
     float masterGain() const { return masterGainValue.load(std::memory_order_relaxed); }
 
-    // Peaks since the last read: tracks before master gain, master after.
+    // peaks since the last read: tracks before master gain, master after
     struct Meters {
         std::array<float, kMeterTracks> track{};
         float master[2] = {0.0f, 0.0f};
@@ -91,22 +94,22 @@ public:
     };
     Meters takeMeters();
 
-    // Test hook: records up to `maxFrames` stereo frames of exactly what the
-    // callback hands to the device (before test muting). 0 disables.
+    // test hook: records up to `maxFrames` stereo frames of exactly what the
+    // callback hands to the device (before test muting). 0 disables
     void setOutputCapture(int maxFrames);
     std::vector<float> takeOutputCapture();
 
     std::vector<DeviceInfo> outputDevices();
-    // An empty name selects the default. A failed selection falls back to it.
+    // an empty name selects the default. a failed selection falls back to it
     bool setOutputDevice(const std::string& deviceName);
     std::string outputDeviceName() const;
     Status status() const;
     uint64_t underrunCount() const { return underruns.load(std::memory_order_relaxed); }
 
-    // Real-time callback body (public for the PortAudio trampoline and tests).
+    // real-time callback body (public for the PortAudio trampoline and tests)
     void processAudio(float* outputBuffer, unsigned long framesPerBuffer);
 
-    // Offline tests require interleaved stereo output storage.
+    // offline tests require interleaved stereo output storage
     static void renderOffline(const std::vector<AudioTimelineSegment>& segments, int sampleRate,
                               double startSeconds, int frames, std::vector<float>& out, float masterGain = 1.0f,
                               const AudioBusConfig* buses = nullptr);
@@ -123,7 +126,7 @@ private:
     static constexpr int kMaxChunkFrames = 4096;  // callback work buffer (larger callbacks run in chunks)
     static constexpr int kMaxDeclickFrames = 512; // 2.5 ms up to 192 kHz
     struct Block {
-        // Atomic so a soft flush (see mixerLoop) never races on the header.
+        // atomic so a soft flush (see mixerLoop) never races on the header
         std::atomic<uint32_t> generation{0};
         std::atomic<int64_t> timelineFrame{0};    // first frame, timeline position
         std::array<float, kBlockFrames * 2> samples{};
@@ -133,6 +136,17 @@ private:
         bool clockSet = false;
         bool starved = false;
     };
+
+    bool initNow();
+    void shutdownNow();
+    void awaitInit() const;
+    // runs initNow, then parks until shutdown so portaudio is torn down on the thread that set it up
+    std::thread initThread;
+    mutable std::mutex initMutex;
+    mutable std::condition_variable initCv;
+    bool initFinished = false;
+    bool initSucceeded = false;
+    bool teardownRequested = false;
 
     bool openStreamLocked(const std::string& deviceName);
     void closeStreamLocked();
@@ -147,7 +161,7 @@ private:
     std::atomic<bool> isInitialized{false};
     bool mutedOutput = false;                     // Z_AUDIO_MUTED=1 (automated tests)
 
-    // Stream (guarded by streamMutex; never touched by the callback).
+    // stream (guarded by streamMutex; never touched by the callback)
     mutable std::mutex streamMutex;
     void* paStream = nullptr;
     std::string requestedDevice;
@@ -159,17 +173,17 @@ private:
     std::atomic<double> outputLatency{0.0};
     std::atomic<uint64_t> deviceRecoveries{0};
 
-    // Ring (SPSC: mixer writes, callback reads).
+    // ring (spsc: mixer writes, callback reads)
     std::unique_ptr<Block[]> ring{new Block[kRingBlocks]};
     std::atomic<uint64_t> ringWrite{0};
     std::atomic<uint64_t> ringRead{0};
     int blockReadOffset = 0;                      // callback only
 
-    // Playback / seek state.
+    // playback / seek state
     std::atomic<bool> activePlayback{false};
     std::atomic<uint32_t> generation{1};
     std::atomic<double> seekTime{0.0};            // timeline seconds of the last seek
-    // Clock published by the callback.
+    // clock published by the callback
     std::atomic<int64_t> callbackTimelineFrame{0};
     std::atomic<int64_t> callbackSteadyNs{0};
     std::atomic<int64_t> lastCallbackNs{0};       // watchdog: any callback
@@ -180,7 +194,7 @@ private:
     std::atomic<float> recentPeak{0.0f};
     std::atomic<uint64_t> audibleCallbacks{0};
 
-    // Master gain, meters and output capture (callback writes, UI reads).
+    // master gain, meters and output capture (callback writes, ui reads)
     std::atomic<float> masterGainValue{1.0f};
     std::array<std::atomic<float>, kMeterTracks> meterTrack{};
     std::array<std::atomic<float>, 2> meterMaster{};
@@ -192,14 +206,14 @@ private:
     int captureMax = 0;
     std::atomic<bool> captureEnabled{false};
     std::atomic<bool> captureBusy{false};
-    // Callback-only state: de-click and master gain ramp.
+    // callback-only state: de-click and master gain ramp
     float appliedMasterGain = 1.0f;
     float lastOut[2] = {0.0f, 0.0f};              // last frame sent (before the master gain)
     uint32_t playingGeneration = 0;               // generation heard at the end of the last buffer (0: silence)
     std::unique_ptr<float[]> callbackMix{new float[kMaxChunkFrames * 2]};
     std::array<float, kMaxDeclickFrames * 2> declickTail{};
 
-    // Timeline snapshot handed to the mixer.
+    // timeline snapshot handed to the mixer
     mutable std::mutex timelineMutex;
     std::shared_ptr<const std::vector<AudioTimelineSegment>> timeline =
         std::make_shared<const std::vector<AudioTimelineSegment>>();
@@ -208,7 +222,7 @@ private:
     std::atomic<uint64_t> timelineVersion{0};
     std::atomic<int> unreadableSources{0};
 
-    // Mixer thread.
+    // mixer thread
     std::thread mixerThread;
     std::atomic<bool> mixerRunning{false};
     std::mutex wakeMutex;

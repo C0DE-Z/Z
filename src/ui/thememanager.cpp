@@ -370,7 +370,7 @@ void ThemeManager::initialize(QApplication& app, const QString& customDirectory)
 void ThemeManager::setReducedMotion(bool reduced) {
     reduceMotion = reduced;
     if (!application) return;
-    // Popup effects are controlled by the platform rather than QStyle on Windows.
+    // popup effects are controlled by the platform rather than QStyle on windows
     for (auto effect : {Qt::UI_AnimateMenu, Qt::UI_FadeMenu, Qt::UI_AnimateCombo,
                         Qt::UI_AnimateTooltip, Qt::UI_FadeTooltip}) {
         const auto key = QByteArray("zPlatformEffect") + QByteArray::number(int(effect));
@@ -491,7 +491,7 @@ bool ThemeManager::applyCustomChanges(const QMap<QString, Theme>& edits, const Q
     };
     if (!QDir().mkpath(directory)) return fail("Cannot create the themes folder. Check write permissions.");
 
-    // Loaded themes can be renamed on disk. Check the original path and bytes before replacing or deleting anything.
+    // loaded themes can be renamed on disk. check the original path and bytes before replacing or deleting anything
     auto unchanged = [](const ThemeSource& source) {
         QFile file(source.path);
         return file.open(QIODevice::ReadOnly) && file.readAll() == source.contents && file.error() == QFileDevice::NoError;
@@ -525,7 +525,7 @@ bool ThemeManager::applyCustomChanges(const QMap<QString, Theme>& edits, const Q
         }
     }
 
-    // Commit files before publishing the new palette list. Preserve original bytes for rollback.
+    // commit files before publishing the new palette list. preserve original bytes for rollback
     QMap<QString, ThemeSource> written;
     QSet<QString> deleted;
     const auto rollback = [&](QString reason) {

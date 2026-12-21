@@ -43,7 +43,7 @@ std::string clipKeyOf(const ProjectClip& clip) {
     return clip.mediaId.empty() ? clip.id : clip.mediaId;
 }
 
-// The transition playing on `track` at `time`, with its two (enabled) clips.
+// the transition playing on `track` at `time`, with its two (enabled) clips
 bool activeTransitionAt(const TimelineTrack& track, double time, const ProjectTransition*& transition,
                         const ProjectClip*& left, const ProjectClip*& right) {
     for (const auto& trans : track.transitions) {
@@ -70,7 +70,7 @@ bool activeTransitionAt(const TimelineTrack& track, double time, const ProjectTr
 } // namespace
 
 void MainWindow::refreshAutoSequenceSize() {
-    // Generated clips follow the sequence size and cannot define it.
+    // generated clips follow the sequence size and cannot define it
     const ProjectClip* first = nullptr;
     for (const auto& track : Project::instance().getTracks()) {
         if (track.type == TimelineTrackType::Audio) continue;
@@ -87,8 +87,8 @@ void MainWindow::refreshAutoSequenceSize() {
         const double fps = VideoEngine::instance().getFps(key);
         autoSequenceFps = fps > 0.0 ? fps : 0.0;
     } else {
-        // No footage (or not loaded yet): the defaults, never another
-        // project's size.
+        // no footage (or not loaded yet): the defaults, never another
+        // project's size
         autoSequenceSize = QSize();
         autoSequenceFps = 0.0;
     }
@@ -108,8 +108,8 @@ double MainWindow::sequenceFrameRate() const {
 }
 
 void MainWindow::updateMonitorSourceSize(const std::string&) {
-    // The monitor shows the sequence frame: its aspect ratio, and 100% zoom
-    // is its size. Clips of another shape are fitted inside it.
+    // the monitor shows the sequence frame: its aspect ratio, and 100% zoom
+    // is its size. clips of another shape are fitted inside it
     refreshAutoSequenceSize();
     const QSize frame = sequenceFrameSize();
     if (timelinePanel) timelinePanel->setSequenceRate(sequenceFrameRate());
@@ -303,7 +303,7 @@ bool MainWindow::layerCoversFrame(const TimelineTrack& track, const ProjectClip&
            std::none_of(track.layerEffects.begin(), track.layerEffects.end(), changesAlpha);
 }
 
-// Only for moves and removals: no parameter or media edits, and no retained model pointers.
+// only for moves and removals: no parameter or media edits, and no retained model pointers
 MainWindow::EditView MainWindow::visibleEditView() const {
     EditView view;
     view.frame = sequenceFrameSize();
@@ -388,8 +388,8 @@ double MainWindow::pictureSourceTime(const ProjectClip& clip, double time, bool 
     return VideoEngine::instance().frameBefore(clipKeyOf(clip), source);
 }
 
-// Only predict the next simple overlay on a currently single-layer run.
-// Never evaluate future effects here: that would mutate the live decoder.
+// only predict the next simple overlay on a currently single-layer run.
+// never evaluate future effects here: that would mutate the live decoder
 VideoEngine::FrameKey MainWindow::upcomingShadow(double time, const TimelineTrack& base,
                                                 const ProjectClip& clip) const {
     if (shuttleRate != 1.0 || clip.mediaId.empty()) return {};
@@ -446,7 +446,7 @@ bool MainWindow::stagePreview(double time, const TimelineTrack* top, const Proje
             return;
         }
         if (&track != top) hasLowerSource = true;
-        // Decoder settings invalidate the cache. Resolve them before holding any source frames.
+        // decoder settings invalidate the cache. resolve them before holding any source frames
         computeLayerEffects(time, track, item, handles);
         if (!engine.isClipCacheable(id)) return;
         const VideoEngine::FrameKey key{id, pictureSourceTime(item, time, handles)};
@@ -491,7 +491,7 @@ bool MainWindow::stagePreview(double time, const TimelineTrack* top, const Proje
     }
     if (sources.empty()) return direct();
     const bool single = !hasLowerSource && !transition && sources.size() == 1 && clip && clip->generator.empty();
-    // Do not attach a new foreground stack to a previous clip's picture on a cold cut.
+    // do not attach a new foreground stack to a previous clip's picture on a cold cut
     if (single && isPlaying && latestDetectionFrame && latestDetectionFrameClipId == QString::fromStdString(clip->id)) {
         engine.primePreviewShadow(upcomingShadow(time, *top, *clip));
         setPreviewPending(false);
@@ -533,11 +533,12 @@ std::shared_ptr<const DecodedVideoFrame> MainWindow::underlayFrame(const std::st
         frame = engine.tryGetCachedFrameAtOrBefore(clipKey, sourceTime, 3.0 / fps);
         if (frame) ++previewFrameStats.nearest;
     }
+    if (!frame && prefetch && preparingExportFrame && engine.isExportPrefetchEnabled()) {
+        frame = engine.waitForFrame(clipKey, sourceTime, kExportFrameWaitMs);
+    }
     if (!frame) {
-        DecodedVideoFrame decoded;
-        if (engine.getFrame(clipKey, sourceTime, decoded) && !decoded.rgbData.empty() && decoded.width > 0) {
-            frame = std::make_shared<DecodedVideoFrame>(std::move(decoded));
-        }
+        auto decoded = engine.getFramePtr(clipKey, sourceTime);
+        if (decoded && !decoded->rgbData.empty() && decoded->width > 0) frame = std::move(decoded);
     }
     if (prefetch) engine.requestFrameAsync(clipKey, sourceTime);
     if (!frame && preparingExportFrame) {
@@ -596,7 +597,7 @@ bool MainWindow::buildUnderlay(const TimelineTrack& track, double time, GLWidget
                 layer.transitionUniforms = transitionUniformValues(*transition);
             }
         }
-        // A codec (datamosh) transition below the top layer shows a cut.
+        // a codec (datamosh) transition below the top layer shows a cut
         if (!layer.transition) clip = time < transition->cutTime ? left : right;
     } else {
         for (const auto& c : track.clips) {
@@ -657,8 +658,8 @@ bool MainWindow::buildUnderlay(const TimelineTrack& track, double time, GLWidget
         layer.composite.secondPremultiplied = right->premultipliedAlpha;
     }
     if (layer.adjustment) {
-        // An adjustment layer covers the frame: only its Opacity and blend
-        // mode apply (Motion would move a picture it does not have).
+        // an adjustment layer covers the frame: only its opacity and blend
+        // mode apply (motion would move a picture it does not have)
         GLWidget::LayerComposite adjusted;
         adjusted.transform.opacity = layer.composite.transform.opacity;
         adjusted.transform.blend = layer.composite.transform.blend;
@@ -686,7 +687,7 @@ void MainWindow::updateCompositeLayers(double time, const TimelineTrack* topTrac
 
     std::vector<GLWidget::UnderlayLayer> stack; // top-down
     const auto& tracks = Project::instance().getTracks();
-    // A generated front layer leaves the background decoder to the layers below.
+    // a generated front layer leaves the background decoder to the layers below
     underlayPrefetchFree = topClip && !topClip->generator.empty() && !topIsTransition;
     const bool topCovers = topTrack && topClip && !topIsTransition && layerCoversFrame(*topTrack, *topClip, topComposite);
     if (topTrack && !topCovers) {
@@ -694,7 +695,7 @@ void MainWindow::updateCompositeLayers(double time, const TimelineTrack* topTrac
         for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
             if (&tracks[static_cast<size_t>(i)] == topTrack) topIndex = i;
         }
-        // Down the stack until a layer hides everything below it.
+        // down the stack until a layer hides everything below it
         for (int i = topIndex - 1; i >= 0; --i) {
             const TimelineTrack& track = tracks[static_cast<size_t>(i)];
             if (track.type == TimelineTrackType::Audio || track.hidden) continue;
@@ -709,7 +710,7 @@ void MainWindow::updateCompositeLayers(double time, const TimelineTrack* topTrac
     std::reverse(stack.begin(), stack.end());
     glWidget->setUnderlays(std::move(stack));
 
-    // Adjustment layers above the front clip apply to everything under them.
+    // adjustment layers above the front clip apply to everything under them
     std::vector<GLWidget::UnderlayLayer> overlays;
     if (topTrack) {
         bool above = false;
@@ -767,7 +768,7 @@ void MainWindow::createEffectControlsPanel(QDockWidget* tabWith) {
     });
     connect(generatorPanel, &GeneratorPanel::settingsChanged, this, &MainWindow::onGeneratorSettingsChanged);
     effectControlsDock = dock;
-    // The clip's box in the Program Monitor (on while Effect Controls shows).
+    // the clip's box in the program monitor (on while effect controls shows)
     transformOverlay = new TransformOverlay(glWidget);
     connect(transformOverlay, &TransformOverlay::editStarted, this, &MainWindow::onDirectEditStarted);
     connect(transformOverlay, &TransformOverlay::edited, this, &MainWindow::onDirectEdited);
@@ -810,8 +811,8 @@ void MainWindow::createScopesPanel(QDockWidget* tabWith) {
         QSettings().setValue("Scopes/Mode", mode);
         refreshScopes(true);
     });
-    // Measured a few times a second while the panel is in view, only when
-    // the preview shows a new picture.
+    // measured a few times a second while the panel is in view, only when
+    // the preview shows a new picture
     scopesTimer = new QTimer(this);
     scopesTimer->setInterval(150);
     connect(scopesTimer, &QTimer::timeout, this, [this] { refreshScopes(false); });
@@ -893,7 +894,7 @@ void MainWindow::onDirectEditStarted(const QString& what) {
     const TimelineTrack* track = nullptr;
     ProjectClip* clip = motionTargetClip(&track);
     if (!clip || (track && track->locked)) return;
-    // One undo step per drag; a following typed value is a new step.
+    // one undo step per drag; a following typed value is a new step
     AppState::instance().pushUndoState(what);
     transformEditClock.invalidate();
 }
@@ -904,8 +905,8 @@ void MainWindow::onDirectEdited(const TransformOverlay::State& state) {
     if (!clip || (track && track->locked)) return;
     const double content = std::clamp(clip->contentAtTimeline(currentPlayhead), 0.0, std::max(0.0, clip->sourceSpan()));
     const ClipTransform::Sample before = clip->transform.sample(content);
-    // Only what the drag changed: an animated property that did not change
-    // gets no new keyframe.
+    // only what the drag changed: an animated property that did not change
+    // gets no new keyframe
     const auto setIfChanged = [&](ClipTransform::Property property, double value, double old) {
         if (std::abs(value - old) > 1e-7) clip->transform.set(property, value, content);
     };
@@ -938,7 +939,7 @@ void MainWindow::onGeneratorSettingsChanged(const QJsonObject& settings, const Q
         refreshGeneratorPanel();
         return;
     }
-    // Typing or spinning one setting is one undo step.
+    // typing or spinning one setting is one undo step
     const bool sameGesture = generatorEditClock.isValid() && generatorEditClock.elapsed() < 1500 &&
                              what == lastGeneratorEditWhat && clip->id == lastGeneratorEditClip &&
                              editCounter == generatorEditCounter;
@@ -949,7 +950,7 @@ void MainWindow::onGeneratorSettingsChanged(const QJsonObject& settings, const Q
     clip = motionTargetClip();
     if (!clip) return;
     lastGeneratorEditClip = clip->id;
-    // A name that was derived from the settings follows them ("Text: Hello").
+    // a name that was derived from the settings follows them ("Text: Hello")
     const bool automaticName = QString::fromStdString(clip->name) == Generators::clipName(clip->generator, clip->generatorSettings);
     clip->generatorSettings = settings;
     if (automaticName) clip->name = Generators::clipName(clip->generator, settings).toStdString();
@@ -967,7 +968,7 @@ bool MainWindow::beginTransformEdit(const QString& stepName, int property) {
         refreshMotionPanel();
         return false;
     }
-    // Rapid changes of one value (spin arrows, typing) are one undo step.
+    // rapid changes of one value (spin arrows, typing) are one undo step
     const bool sameGesture = transformEditClock.isValid() && transformEditClock.elapsed() < 900 &&
                              property == lastTransformEditProperty && clip->id == lastTransformEditClip &&
                              editCounter == transformEditCounter;
@@ -1017,7 +1018,7 @@ void MainWindow::onMotionKeyframeToggled(int property) {
     if (present) {
         const double keep = transform.at(prop, content);
         transform.curves[property].removeKeyframeAt(content, 0.0005);
-        // The last key gone: the property holds its value, unanimated.
+        // the last key gone: the property holds its value, unanimated
         if (!transform.animated(prop)) transform.values[property] = keep;
     } else {
         const double value = transform.at(prop, content);
@@ -1056,7 +1057,7 @@ void MainWindow::onMotionUniformScale(bool uniform) {
     ProjectClip* clip = motionTargetClip();
     ClipTransform& transform = clip->transform;
     if (!uniform && !transform.animated(ClipTransform::ScaleWidth)) {
-        // Starts from the current uniform scale.
+        // starts from the current uniform scale
         transform.values[ClipTransform::ScaleWidth] = transform.values[ClipTransform::Scale];
         transform.curves[ClipTransform::ScaleWidth] = transform.curves[ClipTransform::Scale];
     }
@@ -1095,7 +1096,7 @@ void MainWindow::onMotionKeysInterpolation(const QVector<QPair<int, double>>& ke
     if (keys.isEmpty() || command < 0 || command >= static_cast<int>(KeyframeInterpolation::Count)) return;
     const auto interpolation = static_cast<KeyframeInterpolation>(command);
     const QString name = QString::fromLatin1(AnimationCurve::commandName(interpolation));
-    // Each command is its own undo step.
+    // each command is its own undo step
     transformEditClock.invalidate();
     if (!beginTransformEdit(QString("Keyframes: %1").arg(name), -600 - command)) return;
     ProjectClip* clip = motionTargetClip();
@@ -1117,8 +1118,8 @@ void MainWindow::onMotionKeysMoved(const QVector<QPair<int, double>>& keys, doub
     const double span = std::max(0.0, clip->sourceSpan());
     for (int property = 0; property < ClipTransform::PropertyCount; ++property) {
         auto& curveKeys = clip->transform.curves[static_cast<size_t>(property)].getKeyframes();
-        // Take the moved keyframes out, then put them back at their new
-        // times; one landing on another keyframe replaces it.
+        // take the moved keyframes out, then put them back at their new
+        // times; one landing on another keyframe replaces it
         std::vector<Keyframe> moving;
         for (auto it = curveKeys.begin(); it != curveKeys.end();) {
             const bool chosen = std::any_of(keys.begin(), keys.end(), [&](const QPair<int, double>& key) {
@@ -1158,7 +1159,7 @@ void MainWindow::onMotionKeysDeleted(const QVector<QPair<int, double>>& keys) {
         for (const auto& [keyProperty, time] : keys) {
             if (keyProperty == property) transform.curves[static_cast<size_t>(property)].removeKeyframeAt(time, 0.0005);
         }
-        // The last keyframe gone: the property holds its value, unanimated.
+        // the last keyframe gone: the property holds its value, unanimated
         if (!transform.animated(prop)) transform.values[static_cast<size_t>(property)] = keep;
     }
     finishTransformEdit();
@@ -1171,7 +1172,7 @@ QString MainWindow::addGeneratorClip(const std::string& generator, QJsonObject s
     for (auto it = defaults.begin(); it != defaults.end(); ++it) {
         if (!settings.contains(it.key())) settings.insert(it.key(), it.value());
     }
-    // The counting leader runs for its full duration.
+    // the counting leader runs for its full duration
     const double duration = generator == Generators::kCountdown
         ? std::max(1.0, settings.value("start").toDouble(8.0) - 1.0) : 5.0;
     auto& tracks = Project::instance().getTracks();
@@ -1183,7 +1184,7 @@ QString MainWindow::addGeneratorClip(const std::string& generator, QJsonObject s
             return c.timelineStart < end - 1e-6 && c.timelineStart + c.sourceDuration > start + 1e-6;
         });
     };
-    // Use the first free track above the selection, adding one if necessary.
+    // use the first free track above the selection, adding one if necessary
     int first = 0;
     const int selected = trackControl ? trackControl->getSelectedTrack() : -1;
     if (selected >= 0 && selected < static_cast<int>(tracks.size()) && tracks[static_cast<size_t>(selected)].type == TimelineTrackType::Video) {
@@ -1205,9 +1206,9 @@ QString MainWindow::addGeneratorClip(const std::string& generator, QJsonObject s
     clip.generator = generator;
     clip.generatorSettings = settings;
     clip.name = Generators::clipName(generator, settings).toStdString();
-    clip.label = generator == Generators::kText || generator == Generators::kShape ? "#A690E0" // Violet (graphics)
-               : generator == Generators::kAdjustment ? "#E384E3"    // Lavender
-                                                      : "#CEC195";   // Tan
+    clip.label = generator == Generators::kText || generator == Generators::kShape ? "#A690E0" // violet (graphics)
+               : generator == Generators::kAdjustment ? "#E384E3"    // lavender
+                                                      : "#CEC195";   // tan
     clip.sourceStart = 0.0;
     clip.sourceDuration = duration;
     clip.timelineStart = start;

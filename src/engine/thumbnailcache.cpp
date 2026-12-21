@@ -10,7 +10,7 @@
 #include <tuple>
 
 namespace {
-constexpr size_t kMaxImages = 900;   // ~30 KB each at timeline sizes
+constexpr size_t kMaxImages = 900;   // ~30 kb each at timeline sizes
 constexpr size_t kMaxQueued = 240;   // older requests are dropped
 constexpr size_t kMaxDecoders = 3;
 }
@@ -71,8 +71,8 @@ void ThumbnailCache::invalidate(const QString& path) {
 
 QImage ThumbnailCache::thumbnail(const QString& path, double sourceTime, int height, bool queueMissing, Sample sample) {
     if (path.isEmpty() || height < 8 || !std::isfinite(sourceTime)) return {};
-    // Reuse nearby samples inside long strips. At a cut, either rounding
-    // or dropping the side of the boundary can show the adjacent shot.
+    // reuse nearby samples inside long strips. at a cut, either rounding
+    // or dropping the side of the boundary can show the adjacent shot
     sourceTime = std::max(0.0, sourceTime);
     if (sample == Sample::Nearby) sourceTime = std::round(sourceTime * 10.0) / 10.0;
     const Key key{path, sourceTime, height, sample == Sample::Before};
@@ -115,8 +115,8 @@ bool ThumbnailCache::waitIdle(int timeoutMs) {
 }
 
 void ThumbnailCache::notify(const QString& path) {
-    // Called with mutex_ held: one queued signal per file until the GUI
-    // thread has handled it.
+    // called with mutex_ held: one queued signal per file until the gui
+    // thread has handled it
     if (notifyPending_.count(path) || !QCoreApplication::instance()) return;
     notifyPending_.insert(path);
     QMetaObject::invokeMethod(this, [this, path] {
@@ -154,7 +154,7 @@ void ThumbnailCache::workerLoop() {
                 busy_ = false;
                 continue;
             }
-            // Newest first: what is on screen now.
+            // newest first: what is on screen now
             key = queue_.back();
             queue_.pop_back();
             queued_.erase(key);
@@ -171,8 +171,8 @@ void ThumbnailCache::workerLoop() {
             if (openFailed) {
                 failed_.insert(key.path);
             } else {
-                // A frame that can't be decoded is remembered too (as a null
-                // image), so it isn't retried on every repaint.
+                // a frame that can't be decoded is remembered too (as a null
+                // image), so it isn't retried on every repaint
                 const bool decoded = !image.isNull();
                 images_[key] = std::move(image);
                 recent_.push_front(key);
@@ -196,8 +196,8 @@ VideoDecoder* ThumbnailCache::decoderFor(const QString& path) {
         return found->second.get();
     }
     auto decoder = std::make_unique<VideoDecoder>();
-    // Software decoding, no audio: thumbnails never take the hardware
-    // decoder or the memory of a preloaded soundtrack from playback.
+    // software decoding, no audio: thumbnails never take the hardware
+    // decoder or the memory of a preloaded soundtrack from playback
     if (!decoder->openFile(path.toStdString(), false, false) || decoder->getWidth() <= 0 || decoder->getHeight() <= 0) {
         return nullptr;
     }
@@ -217,7 +217,7 @@ QImage ThumbnailCache::decode(const Key& key, bool& openFailed) {
         openFailed = true;
         return {};
     }
-    // Decode at a reduced size (still at least twice the thumbnail).
+    // decode at a reduced size (still at least twice the thumbnail)
     int scale = 1;
     while (scale < 8 && decoder->getHeight() / (scale * 2) >= key.height * 2) scale *= 2;
     decoder->setPlaybackQuality(scale);
@@ -231,6 +231,6 @@ QImage ThumbnailCache::decode(const Key& key, bool& openFailed) {
         return {};
     }
     const QImage frameImage(decoded.rgbData.data(), decoded.width, decoded.height, decoded.width * 3, QImage::Format_RGB888);
-    // scaledToHeight copies: the image no longer refers to the frame buffer.
+    // scaledToHeight copies: the image no longer refers to the frame buffer
     return frameImage.scaledToHeight(key.height, Qt::SmoothTransformation);
 }

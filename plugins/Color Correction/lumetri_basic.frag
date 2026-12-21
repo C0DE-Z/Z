@@ -63,14 +63,14 @@ vec3 hsl2rgb(vec3 hsl) {
 
 void main() {
     vec4 src = texture(videoTexture, TexCoord);
-    // White balance and exposure in linear light.
+    // white balance and exposure in linear light
     vec3 lin = pow(max(src.rgb, 0.0), vec3(2.2));
     float warm = temperature / 100.0;
     float magenta = tint / 100.0;
     lin *= vec3(1.0 + 0.3 * warm, 1.0 - 0.3 * magenta, 1.0 - 0.3 * warm);
     lin *= exp2(exposure);
     vec3 c = pow(max(lin, 0.0), vec3(1.0 / 2.2));
-    // Whites and blacks move the end points; highlights and shadows bend the curve.
+    // whites and blacks move the end points; highlights and shadows bend the curve
     float whitePoint = 1.0 - whites / 100.0 * 0.3;
     float blackPoint = -blacks / 100.0 * 0.15;
     c = (c - blackPoint) / max(whitePoint - blackPoint, 0.05);
@@ -79,9 +79,9 @@ void main() {
     float highlightWeight = smoothstep(0.35, 1.0, l);
     c += shadows / 100.0 * 0.35 * shadowWeight;
     c += highlights / 100.0 * 0.35 * highlightWeight;
-    // Contrast about mid grey.
+    // contrast about mid grey
     c = (c - 0.5) * (1.0 + contrast / 100.0) + 0.5;
-    // Saturation, then vibrance (stronger on muted colors).
+    // saturation, then vibrance (stronger on muted colors)
     float grey = luma(c);
     c = mix(vec3(grey), c, saturation / 100.0);
     float chroma = clamp(max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b), 0.0, 1.0);

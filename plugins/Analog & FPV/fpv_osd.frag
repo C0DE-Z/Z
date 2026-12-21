@@ -26,7 +26,7 @@ uniform float fontScale;
 uniform float horizonTilt;
 uniform float active;
 
-// Pack 5x7 glyph: 25 bits in .x (rows 0-4), 10 bits in .y (rows 5-6)
+// pack 5x7 glyph: 25 bits in .x (rows 0-4), 10 bits in .y (rows 5-6)
 uvec2 fontGlyph(int ch) {
     switch (ch) {
         case 48: return uvec2(20637230u, 465u); // 0
@@ -250,7 +250,7 @@ void main() {
 
     vec4 osd = vec4(0.0);
 
-    // 1. Top-left: Battery voltage (with green/yellow/red color)
+    // top-left: battery voltage (with green/yellow/red color)
     int bv = int(clamp(batteryVoltage, 0.0, 99.9) * 10.0 + 0.5);
     int b1 = (bv / 100) % 10;
     int b2 = (bv / 10) % 10;
@@ -265,7 +265,7 @@ void main() {
     float marginY = res.y * 0.07;
     drawText8(osd, pix, vec2(marginX, marginY), cellSize, pixSize, battStr, 8, voltCol);
 
-    // 2. Top-center: Flight Mode
+    // top-center: flight mode
     uvec2 modeStr;
     int modeLen;
     if (flightMode < 0.5) {
@@ -281,23 +281,23 @@ void main() {
     float modeX = res.x * 0.5 - float(modeLen) * cellSize.x * 0.5;
     drawText8(osd, pix, vec2(modeX, marginY), cellSize, pixSize, modeStr, modeLen, vec3(1.0));
 
-    // 3. Top-right: RSSI Signal + Bars
+    // top-right: rssi signal + bars
     int rVal = int(clamp(rssi, 0.0, 99.0));
     uvec2 rssiStr = pack7(82, 83, 83, 73, 32, 48 + (rVal / 10), 48 + (rVal % 10)); // RSSI XX
     float rssiX = res.x - marginX - float(7) * cellSize.x - pixSize * 15.0;
     drawText8(osd, pix, vec2(rssiX, marginY), cellSize, pixSize, rssiStr, 7, vec3(1.0));
     drawRssiBars(osd, pix, vec2(rssiX + float(7) * cellSize.x + pixSize * 2.5, marginY + pixSize * 0.5), pixSize, rssi);
 
-    // 4. Artificial Horizon (Upper/top area)
+    // artificial horizon (upper/top area)
     vec2 hCenter = vec2(res.x * 0.5, res.y * 0.38);
     drawHorizon(osd, pix, hCenter, horizonTilt, pixSize, res.x);
 
-    // 5. Center Reticle
+    // center reticle
     if (showCrosshair > 0.5) {
         drawCrosshair(osd, pix, res * 0.5, pixSize);
     }
 
-    // 6. Bottom-left: Flight Timer (MM:SS)
+    // bottom-left: flight timer (mm:ss)
     int totalSec = int(max(time, 0.0));
     int tmMin = (totalSec / 60) % 100;
     int tmSec = totalSec % 60;
@@ -305,7 +305,7 @@ void main() {
     float botY = res.y - marginY - cellSize.y;
     drawText8(osd, pix, vec2(marginX, botY), cellSize, pixSize, timerStr, 5, vec3(1.0));
 
-    // 7. Bottom-center: Throttle %
+    // bottom-center: throttle %
     int thrVal = int(clamp(throttle, 0.0, 100.0));
     uvec2 thrStr;
     int thrLen;
@@ -319,7 +319,7 @@ void main() {
     float thrX = res.x * 0.5 - float(thrLen) * cellSize.x * 0.5;
     drawText8(osd, pix, vec2(thrX, botY), cellSize, pixSize, thrStr, thrLen, vec3(1.0));
 
-    // 8. Bottom-right: Altitude & Speed
+    // bottom-right: altitude & speed
     int altVal = int(clamp(25.0 + throttle * 0.4 + sin(time * 0.7) * 4.0, 0.0, 999.0));
     uvec2 altStr;
     int altLen;
@@ -346,7 +346,7 @@ void main() {
     drawText8(osd, pix, vec2(rightX, botY - cellSize.y * 1.3), cellSize, pixSize, altStr, altLen, vec3(1.0));
     drawText8(osd, pix, vec2(rightX, botY), cellSize, pixSize, spdStr, spdLen, vec3(1.0));
 
-    // Overlay onto base video with opacity preservation
+    // overlay onto base video with opacity preservation
     vec3 finalRGB = mix(baseColor.rgb, osd.rgb, osd.a * clamp(osdOpacity, 0.0, 1.0));
     FragColor = vec4(finalRGB, baseColor.a);
 }

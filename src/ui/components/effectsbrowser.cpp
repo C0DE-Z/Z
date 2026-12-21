@@ -8,6 +8,8 @@
 #include <QWheelEvent>
 #include <QKeyEvent>
 #include <QSignalBlocker>
+#include <QStyleOptionComboBox>
+#include <QStylePainter>
 #include <QTreeWidgetItemIterator>
 #include <functional>
 #include <QDir>
@@ -20,6 +22,18 @@ EffectTargetCombo::EffectTargetCombo(QWidget* parent) : QComboBox(parent) {
 
 void EffectTargetCombo::wheelEvent(QWheelEvent* event) {
     event->ignore(); // let the enclosing stack scroll instead
+}
+
+// long mask names get an ellipsis instead of a hard clip
+void EffectTargetCombo::paintEvent(QPaintEvent*) {
+    QStylePainter painter(this);
+    QStyleOptionComboBox option;
+    initStyleOption(&option);
+    painter.drawComplexControl(QStyle::CC_ComboBox, option);
+    const QRect field = style()->subControlRect(QStyle::CC_ComboBox, &option, QStyle::SC_ComboBoxEditField, this);
+    const int icon = option.currentIcon.isNull() ? 0 : option.iconSize.width() + 4;
+    option.currentText = option.fontMetrics.elidedText(option.currentText, Qt::ElideRight, std::max(0, field.width() - icon - 2));
+    painter.drawControl(QStyle::CE_ComboBoxLabel, option);
 }
 
 EffectsBrowser::EffectsBrowser(QWidget* parent) : QWidget(parent) {
@@ -58,7 +72,7 @@ EffectsBrowser::EffectsBrowser(QWidget* parent) : QWidget(parent) {
     });
 
     searchBar = new QLineEdit(this);
-    searchBar->setPlaceholderText("Search effects & transitions...");
+    searchBar->setPlaceholderText("Search effects & transitions…");
     searchBar->setObjectName("effectSearch");
     searchBar->setAccessibleName("Search effects and transitions");
     enableClearButton(searchBar, "Clear effect search");
@@ -94,8 +108,8 @@ EffectsBrowser::EffectsBrowser(QWidget* parent) : QWidget(parent) {
 void EffectsBrowser::populateEffects() {
     effectsTree->clear();
 
-    // Built-in (decoder) effects and shader plugins share one category tree,
-    // so related effects sit together whatever they are implemented with.
+    // built-in (decoder) effects and shader plugins share one category tree,
+    // so related effects sit together whatever they are implemented with
     QTreeWidgetItem* effectsFolder = new QTreeWidgetItem(effectsTree);
     effectsFolder->setText(0, "Effects");
 
@@ -144,12 +158,12 @@ void EffectsBrowser::populateEffects() {
         effects.push_back({builtin.category, builtin.name, builtin.id, builtin.description});
     }
     for (const auto& plugin : PluginManager::instance().getPlugins()) {
-        // Object masks are renderer-owned editor functionality, not stack effects.
+        // object masks are renderer-owned editor functionality, not stack effects
         if (plugin.id == "object_mask") {
             continue;
         }
-        // A shader file using a built-in id (for example left over from an
-        // older release) would only list the built-in effect a second time.
+        // a shader file using a built-in id (for example left over from an
+        // older release) would only list the built-in effect a second time
         if (BuiltinEffects::find(plugin.id)) {
             continue;
         }
@@ -176,12 +190,12 @@ void EffectsBrowser::populateEffects() {
     for (const auto& entry : effects) {
         addItem(getOrCreateFolder(effectsFolder, entry.category), entry.name, entry.id, entry.description);
     }
-    // "Transitions/Glitch" -> Transitions > Glitch.
+    // "Transitions/Glitch" -> transitions > glitch
     for (const auto& entry : transitions) {
         addItem(getOrCreateFolder(transitionsFolder, entry.category.section('/', 1)), entry.name, entry.id, entry.description);
     }
 
-    // Audio transitions (crossfades) are built in, applied to audio edits.
+    // audio transitions (crossfades) are built in, applied to audio edits
     QTreeWidgetItem* audioTransitionsFolder = new QTreeWidgetItem(effectsTree);
     audioTransitionsFolder->setText(0, "Audio Transitions");
     QTreeWidgetItem* crossfadeFolder = getOrCreateFolder(audioTransitionsFolder, "Crossfade");
@@ -212,7 +226,7 @@ void EffectsBrowser::setTarget(const QString& clip, const QString& layer, bool l
 }
 
 void EffectsBrowser::onSearchTextChanged(const QString& text) {
-    // Match words across both the category and the effect (e.g. "audio fade").
+    // match words across both the category and the effect (e.g. "audio fade")
     const auto words = text.toLower().split(' ', Qt::SkipEmptyParts);
     QTreeWidgetItem* first = nullptr;
     std::function<bool(QTreeWidgetItem*, QString)> visit = [&](QTreeWidgetItem* item, QString path) {

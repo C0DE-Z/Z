@@ -1,7 +1,7 @@
 
 enable_testing()
 
-# Keep assert checks active in Release tests.
+# keep assert checks active in release tests
 foreach(z_flag_var CMAKE_CXX_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
     string(REPLACE "-DNDEBUG" "" ${z_flag_var} "${${z_flag_var}}")
     string(REPLACE "/DNDEBUG" "" ${z_flag_var} "${${z_flag_var}}")
@@ -99,7 +99,7 @@ target_link_libraries(test_colour PRIVATE Qt6::Core
     PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
 add_test(NAME ColourTests COMMAND test_colour)
 
-# Drives the real OpenGL pipeline shared by preview and export.
+# drives the real OpenGL pipeline shared by preview and export
 add_executable(test_render_masks
     unit/test_render_masks.cpp
     ../src/core/keyframe.cpp
@@ -139,8 +139,8 @@ if(OpenCV_FOUND)
 endif()
 add_test(NAME RenderMaskTests COMMAND test_render_masks)
 set_tests_properties(RenderMaskTests PROPERTIES LABELS "gpu")
-# Resolve runtimes from the selected toolchain. Deployment DLLs can shadow
-# a different version of Qt, FFmpeg or the compiler runtime next to a test.
+# resolve runtimes from the selected toolchain. deployment DLLs can shadow
+# a different version of qt, FFmpeg or the compiler runtime next to a test
 if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
     set(Z_QT_BIN_DIR "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_BINS}")
     set(Z_QT_PLUGIN_DIR "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_PLUGINS}")
@@ -150,7 +150,7 @@ if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
         "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
 endif()
 
-# Performance benchmark; built with the tests but not run by ctest.
+# performance benchmark; built with the tests but not run by ctest
 add_executable(bench_playback
     bench/bench_playback.cpp
     ../src/engine/videodecoder.cpp
@@ -167,7 +167,7 @@ if(WIN32)
     target_link_libraries(bench_playback PRIVATE psapi)
 endif()
 
-# Export / per-effect benchmark harness (not run by ctest).
+# export / per-effect benchmark harness (not run by ctest)
 add_executable(bench_export
     bench/bench_export.cpp
     ../src/core/keyframe.cpp
@@ -206,7 +206,7 @@ if(OpenCV_FOUND)
     target_compile_definitions(bench_export PRIVATE Z_HAS_OPENCV_DNN=1)
 endif()
 
-# Editor harness
+# editor harness
 set(Z_EDITOR_APP_SOURCES)
 foreach(z_src IN LISTS Z_SOURCES Z_HEADERS)
     if(NOT z_src STREQUAL "src/main.cpp")
@@ -218,7 +218,7 @@ function(z_add_editor_executable target_name)
     add_executable(${target_name} ${ARGN} editor/editor_harness.cpp editor/editor_harness.h ${Z_EDITOR_APP_SOURCES})
     target_include_directories(${target_name} PRIVATE ../src editor)
     target_compile_definitions(${target_name} PRIVATE Z_APP_VERSION="${PROJECT_VERSION}")
-    # Function names and line tables for debugger backtraces of hangs.
+    # function names and line tables for debugger backtraces of hangs
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target_name} PRIVATE -g1)
     endif()
@@ -235,7 +235,7 @@ function(z_add_editor_executable target_name)
     endif()
 endfunction()
 
-# Editing-experience benchmarks (not run by ctest).
+# editing-experience benchmarks (not run by ctest)
 z_add_editor_executable(editor_bench editor/editor_bench.cpp)
 if(WIN32)
     target_link_libraries(editor_bench PRIVATE psapi)
@@ -260,18 +260,18 @@ if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
     set_tests_properties(EditorTests PROPERTIES ENVIRONMENT
         "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
 endif()
-# Playback checks verify the signal through the capture tap; keep the speakers quiet.
+# playback checks verify the signal through the capture tap; keep the speakers quiet
 set_property(TEST EditorTests APPEND PROPERTY ENVIRONMENT "Z_AUDIO_MUTED=1")
 if(EXISTS "${CMAKE_SOURCE_DIR}/media/Example.mp4")
     set_property(TEST EditorTests APPEND PROPERTY ENVIRONMENT "Z_EDITOR_DEMO=${CMAKE_SOURCE_DIR}/media/Example.mp4")
 endif()
 
-# Stacked preview scheduling and storage do not require an OpenGL context.
+# stacked preview scheduling and storage do not require an OpenGL context
 add_executable(test_stackpreview unit/test_stackpreview.cpp ../src/core/keyframe.cpp)
 target_link_libraries(test_stackpreview PRIVATE z_stack_preview)
 add_test(NAME StackPreviewTests COMMAND test_stackpreview)
 
-# Timeline editing model (linked selection, group moves, clipboard, links).
+# timeline editing model (linked selection, group moves, clipboard, links)
 add_executable(test_timelineedit
     unit/test_timelineedit.cpp
     ../src/core/timelineedit.cpp
@@ -285,7 +285,7 @@ target_include_directories(test_timelineedit PRIVATE ../src)
 target_link_libraries(test_timelineedit PRIVATE Qt6::Core Qt6::Gui OpenGL::GL)
 add_test(NAME TimelineEditTests COMMAND test_timelineedit)
 
-# Clip time remapping, volume envelope and the edits that must preserve them.
+# clip time remapping, volume envelope and the edits that must preserve them
 add_executable(test_cliptime
     unit/test_cliptime.cpp
     ../src/core/timelineedit.cpp
@@ -298,8 +298,8 @@ target_include_directories(test_cliptime PRIVATE ../src)
 target_link_libraries(test_cliptime PRIVATE Qt6::Core Qt6::Gui OpenGL::GL)
 add_test(NAME ClipTimeTests COMMAND test_cliptime)
 
-# Audio playback: timeline segment building, streaming decode, mixing,
-# sample-rate conversion and the real-time ring/clock (device optional).
+# audio playback: timeline segment building, streaming decode, mixing,
+# sample-rate conversion and the real-time ring/clock (device optional)
 add_executable(test_audio
     unit/test_audio.cpp
     ../src/core/audiotimeline.cpp
@@ -322,10 +322,10 @@ target_link_libraries(test_audio PRIVATE Qt6::Core Qt6::Gui OpenGL::GL
     PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWRESAMPLE PkgConfig::PORTAUDIO)
 set_target_properties(test_audio PROPERTIES AUTOMOC ON)
 add_test(NAME AudioTests COMMAND test_audio)
-# The device part still runs (callbacks, clock, levels) but writes silence.
+# the device part still runs (callbacks, clock, levels) but writes silence
 set_tests_properties(AudioTests PROPERTIES ENVIRONMENT "Z_AUDIO_MUTED=1")
 
-# Skip codec transition tests without the FFmpeg CLI.
+# skip codec transition tests without the FFmpeg cli
 add_executable(test_transitions
     unit/test_transitions.cpp
     ../src/media/datamoshtransition.cpp
@@ -341,8 +341,14 @@ target_link_libraries(test_transitions PRIVATE Qt6::Core Qt6::Gui
 add_test(NAME TransitionTests COMMAND test_transitions)
 set_tests_properties(TransitionTests PROPERTIES TIMEOUT 300)
 
-# Effect library organisation: bundled plugin folders, generated default
-# plugins, duplicate plugin ids and the effects browser tree.
+# encoder choice, fallback and FFmpeg arguments. no encoder runs
+add_executable(test_exportencoder unit/test_exportencoder.cpp ../src/media/exportencoder.cpp)
+target_include_directories(test_exportencoder PRIVATE ../src)
+target_link_libraries(test_exportencoder PRIVATE Qt6::Core PkgConfig::AVUTIL)
+add_test(NAME ExportEncoderTests COMMAND test_exportencoder)
+
+# effect library organisation: bundled plugin folders, generated default
+# plugins, duplicate plugin ids and the effects browser tree
 add_executable(test_plugins
     unit/test_plugins.cpp
     ../src/core/keyframe.cpp

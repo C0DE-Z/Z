@@ -17,8 +17,8 @@ uniform float perspective;
 uniform float shading;
 uniform float vertical;
 
-// Weight of B for a reveal driven by `value` (0..1 over the frame): B where
-// value is below the moving edge. Exactly A at progress 0, B at progress 1.
+// weight of B for a reveal driven by `value` (0..1 over the frame): B where
+// value is below the moving edge. exactly A at progress 0, B at progress 1
 float reveal(float value, float soft) {
     float s = max(soft, 1e-4);
     float edge = mix(-s, 1.0 + s, progress);
@@ -33,8 +33,8 @@ float hash12(vec2 p) {
 
 vec4 sampleA(vec2 uv) { return texture(videoTexture, uv); }
 vec4 sampleB(vec2 uv) { return texture(videoTexture2, uv); }
-// Ray against the two rotated faces of a unit cube centered at z = 0.5 (the
-// front face at rest fills the frame exactly).
+// ray against the two rotated faces of a unit cube centered at z = 0.5 (the
+// front face at rest fills the frame exactly)
 bool face(vec3 origin, vec3 ray, vec3 center, vec3 normal, vec3 axisU, vec3 axisV, out vec2 uv, out float t) {
     float denom = dot(ray, normal);
     if (denom >= -1e-5) return false;

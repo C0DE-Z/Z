@@ -38,7 +38,7 @@ void put(std::ofstream& out, T value) {
     out.write(reinterpret_cast<const char*>(&value), sizeof(T));
 }
 
-// 32-bit float PCM WAV (exact values survive decoding).
+// 32-bit float pcm wav (exact values survive decoding)
 void writeWav(const std::string& path, int rate, int channels, int frames,
               const std::function<float(int frame, int channel)>& sample) {
     std::ofstream out(path, std::ios::binary);
@@ -47,7 +47,7 @@ void writeWav(const std::string& path, int rate, int channels, int frames,
     put<uint32_t>(out, 36 + dataBytes);
     out.write("WAVEfmt ", 8);
     put<uint32_t>(out, 16);
-    put<uint16_t>(out, 3); // IEEE float
+    put<uint16_t>(out, 3); // ieee float
     put<uint16_t>(out, static_cast<uint16_t>(channels));
     put<uint32_t>(out, static_cast<uint32_t>(rate));
     put<uint32_t>(out, static_cast<uint32_t>(rate * channels * 4));
@@ -84,7 +84,7 @@ AudioTimelineSegment segment(const std::string& id, const std::string& file, dou
     return s;
 }
 
-// Segments of a set of audio tracks, exactly as playback and export build them.
+// segments of a set of audio tracks, exactly as playback and export build them
 std::vector<AudioTimelineSegment> segmentsOf(const std::vector<TimelineTrack>& tracks) {
     return AudioTimeline::build(tracks);
 }
@@ -117,7 +117,7 @@ double rms(const std::vector<float>& stereo, int rate, double from, double to, i
     return b > a ? std::sqrt(sum / static_cast<double>(b - a)) : 0.0;
 }
 
-// Frequency of a tone from its rising zero crossings (interpolated).
+// frequency of a tone from its rising zero crossings (interpolated)
 double toneFrequency(const std::vector<float>& stereo, int rate, double from, double to, int channel = 0) {
     const size_t a = static_cast<size_t>(from * rate);
     const size_t b = std::min(stereo.size() / 2, static_cast<size_t>(to * rate));
@@ -179,7 +179,7 @@ void testTimelineBuild() {
           std::abs(segments[0].envelope.fadeIn.length - 0.7) < 1e-9 && segments[0].gainAt(0.0) == 0.0,
           "track volume multiplies clip volume; fades are part of the envelope");
 
-    // Solo: only soloed tracks are heard; mute still wins on a soloed track.
+    // solo: only soloed tracks are heard; mute still wins on a soloed track
     tracks[2].muted = false;
     tracks[2].solo = true;
     segments = AudioTimeline::build(tracks);
@@ -190,7 +190,7 @@ void testTimelineBuild() {
     tracks[2].muted = false;
     tracks[2].solo = false;
 
-    // A disabled clip (Clip > Enable off) is silent; the others still play.
+    // a disabled clip (clip > enable off) is silent; the others still play
     tracks[2].clips[0].enabled = false;
     segments = AudioTimeline::build(tracks);
     check(std::none_of(segments.begin(), segments.end(), [](const AudioTimelineSegment& s) { return s.clipId == "m"; }) &&
@@ -208,7 +208,7 @@ void testTimelineBuild() {
     check(ranged.size() == 1 && std::abs(ranged[0].timelineStart) < 1e-9 && std::abs(ranged[0].sourceStart() - 1.5) < 1e-9 &&
           std::abs(ranged[0].duration - 1.0) < 1e-9, "clipToRange trims and rebases segments");
 
-    // Project round trip keeps the whole audio state.
+    // project round trip keeps the whole audio state
     tracks[1].solo = true;
     tracks[1].height = 120;
     tracks[1].clips[0].fadeInShape = FadeShape::EqualPower;
@@ -239,7 +239,7 @@ void testReader(const std::string& dir) {
     std::vector<float> buffer(48000 * 2);
     const int decoded = reader.read(buffer.data(), 48000);
     check(decoded > 47000, "resampled to 48 kHz (frame count)");
-    // libswresample's mono->stereo upmix uses the -3 dB centre level.
+    // libswresample's mono->stereo upmix uses the -3 dB centre level
     check(std::abs(buffer[24000 * 2] - 0.0707f) < 0.005f && std::abs(buffer[24000 * 2 + 1] - buffer[24000 * 2]) < 1e-6f,
           "mono upmixed equally to both channels (-3 dB centre)");
     std::vector<float> tail(1000 * 2, 1.0f);
@@ -249,7 +249,7 @@ void testReader(const std::string& dir) {
     AudioSourceReader bad;
     check(!bad.open(dir + "/missing.wav", 48000), "missing file is reported, not crashed");
 
-    // Sample-accurate seek on a ramp (value = frame / N).
+    // sample-accurate seek on a ramp (value = frame / N)
     const int n = 96000;
     const std::string ramp = dir + "/ramp48k.wav";
     writeWav(ramp, 48000, 2, n, [n](int frame, int channel) { return (channel == 0 ? 1.0f : -1.0f) * frame / static_cast<float>(n); });
@@ -277,20 +277,20 @@ void testMixer(const std::string& dir) {
     check(std::abs(at(out, rate, 1.25, 0) - monoLevel) < 0.01f, "second clip continues after the first ends");
     check(std::abs(at(out, rate, 1.75, 0)) < 1e-6f, "gap after the last clip is silent");
 
-    // Trim: sourceStart is honoured, sample accurately, from any timeline start.
+    // trim: sourceStart is honoured, sample accurately, from any timeline start
     const std::string ramp = dir + "/ramp48k.wav";
     out = render({segment("r", ramp, 1.0, 0.5, 1.0)}, 0.9, 0.5);
     check(std::abs(at(out, rate, 0.05, 0)) < 1e-6f, "silence before a clip starts");
     const float expected = (0.5f * rate + 0.1f * rate) / 96000.0f; // timeline 1.0 -> source 0.5
     check(std::abs(at(out, rate, 0.2, 0) - expected) < 2.0f / 96000.0f, "trimmed clip lands at the right source sample");
 
-    // Starting mid-clip (seek) gives the same samples as playing through.
+    // starting mid-clip (seek) gives the same samples as playing through
     const auto through = render({segment("r", ramp, 0.0, 0.0, 2.0)}, 0.0, 2.0);
     const auto seeked = render({segment("r", ramp, 0.0, 0.0, 2.0)}, 1.3, 0.25);
     check(std::abs(seeked[0] - through[static_cast<size_t>(1.3 * rate) * 2]) < 1e-6f, "seeking matches continuous playback");
 }
 
-// A constant source isolates envelope gain.
+// a constant source isolates envelope gain
 void testGainAndFades(const std::string& dir) {
     const int rate = 48000;
     const std::string dc = dir + "/dc.wav";
@@ -340,7 +340,7 @@ void testGainAndFades(const std::string& dir) {
         check(envelopeError(clip) < 1e-4, "equal-power fades: every sample follows the drawn envelope");
     }
 
-    // Keyframes (dB, pinned to source time) under the fades.
+    // keyframes (dB, pinned to source time) under the fades
     clip.fadeInShape = FadeShape::Linear;
     clip.gainKeys = {{0.5, -12.0, false}, {1.5, 0.0, true}, {1.75, -6.0, false}};
     {
@@ -352,7 +352,7 @@ void testGainAndFades(const std::string& dir) {
               "level holds at the first key before it (and multiplies with the fade)");
         check(envelopeError(clip) < 1e-4, "keyframes x fades: every sample follows the drawn envelope");
     }
-    // Track volume and master gain apply on top.
+    // track volume and master gain apply on top
     {
         auto track = audioTrack({clip});
         track.volume = 0.5;
@@ -365,7 +365,7 @@ void testGainAndFades(const std::string& dir) {
     }
 }
 
-// Splits and trims must not change what is heard (split) or cause jumps (trim).
+// splits and trims must not change what is heard (split) or cause jumps (trim)
 void testSplitAndTrim(const std::string& dir) {
     const int rate = 48000;
     const std::string ramp = dir + "/ramp4s.wav";
@@ -392,7 +392,7 @@ void testSplitAndTrim(const std::string& dir) {
         std::vector<TimelineTrack> tracks = {audioTrack({clip})};
         const double end = clip.timelineStart + clip.sourceDuration;
         const auto before = render(segmentsOf(tracks), 0.0, end + 0.1);
-        // Cuts on 16-frame boundaries (inside the fade in, mid-clip, inside the fade out).
+        // cuts on 16-frame boundaries (inside the fade in, mid-clip, inside the fade out)
         check(splitLinkedClips(tracks, "s", 1.0) && tracks[0].clips.size() == 2, "split inside the fade in");
         check(splitLinkedClips(tracks, tracks[0].clips[1].id, 2.0) && tracks[0].clips.size() == 3, "split mid-clip");
         check(splitLinkedClips(tracks, tracks[0].clips[2].id, 3.0) && tracks[0].clips.size() == 4, "split inside the fade out");
@@ -404,8 +404,8 @@ void testSplitAndTrim(const std::string& dir) {
                                                          : "split reversed speed ramp: audible result unchanged"));
     }
 
-    // Trim the start by 0.4 s: the fade in follows the new edge (no jump) and
-    // the keys stay on the same footage.
+    // trim the start by 0.4 s: the fade in follows the new edge (no jump) and
+    // the keys stay on the same footage
     ProjectClip clip = makeClip("t", ramp, 0.0, 0.25, 3.0);
     clip.fadeIn = 0.2;
     clip.gainKeys = {{1.0, -6.0, false}, {2.0, -12.0, false}};
@@ -418,7 +418,7 @@ void testSplitAndTrim(const std::string& dir) {
           "start trim moves the in-point with the edge");
     const auto trimmed = render(segmentsOf(tracks), 0.0, 3.0);
     check(std::abs(at(trimmed, rate, 0.4, 0)) < 1e-6f, "trimmed clip still fades in from silence (no jump)");
-    // Same footage, same level once past the fade: source 1.5 s plays at 1.25 s in both.
+    // same footage, same level once past the fade: source 1.5 s plays at 1.25 s in both
     check(std::abs(at(trimmed, rate, 1.25, 0) - at(untrimmed, rate, 1.25, 0)) < 1e-6f, "keys stay pinned to the footage through a trim");
 }
 
@@ -449,7 +449,7 @@ void testSoloMuteMasterMeters(const std::string& dir) {
     state[2].volume = 0.25;
     check(std::abs(level(state, 0.5f) - 0.5f * (0.1f + 0.2f + 0.1f)) < 1e-6f, "track volume and master gain");
 
-    // Meters: per-track peaks before the master gain, master after; clipping.
+    // meters: per-track peaks before the master gain, master after; clipping
     AudioMixer mixer(rate);
     std::vector<float> block(512 * 2);
     MixMeters meters;
@@ -482,7 +482,7 @@ void testTrackPan(const std::string& dir) {
     std::tie(l, r) = levels(1.0);
     check(std::abs(l) < 1e-7f && std::abs(r - 0.2f) < 1e-6f, "pan hard right silences the left channel only");
 
-    // Two tracks panned apart, with track volume on top of pan.
+    // two tracks panned apart, with track volume on top of pan
     tracks[0].pan = -1.0;
     TimelineTrack second = audioTrack({makeClip("q", file, 0.0, 0.0, 1.0)});
     second.id = 2;
@@ -502,7 +502,7 @@ void testTrackPan(const std::string& dir) {
     Project::instance().clear();
 }
 
-// Reference cases: EBU Tech 3341 (gating) and 3342 (loudness range).
+// reference cases: ebu tech 3341 (gating) and 3342 (loudness range)
 void testLoudness(const std::string& dir) {
     const auto sine = [](Loudness::Meter& meter, double seconds, double dbfs, bool left = true, bool right = true,
                          double frequency = 1000.0) {
@@ -581,7 +581,7 @@ void testLoudness(const std::string& dir) {
               "silence has no loudness (-inf), no peak and no range");
     }
 
-    // Measured through the shared mixer (track gain, pan, master gain).
+    // measured through the shared mixer (track gain, pan, master gain)
     const int rate = 48000;
     const std::string file = dir + "/loudness.wav";
     writeWav(file, rate, 2, rate * 5, [&](int frame, int) {
@@ -602,7 +602,7 @@ void testLoudness(const std::string& dir) {
     check(result.cancelled && !result.ok && calls == 3, "measuring can be cancelled");
 }
 
-// A short media handle must shorten the fade, not truncate it.
+// a short media handle must shorten the fade, not truncate it
 void testCrossfades(const std::string& dir) {
     const int rate = 48000;
     const std::string fileA = dir + "/xfade_a.wav";
@@ -646,24 +646,24 @@ void testCrossfades(const std::string& dir) {
               near(level(tracks, 1.25, durations), 0.2),
           "Exponential Fade: 60 dB curves, full level at both ends of the window");
 
-    // No incoming head handle: the fade must start at the cut.
+    // no incoming head handle: the fade must start at the cut
     tracks = {makeTrack(0.0, "audio_constant_gain")};
     check(near(level(tracks, 0.875, durations), 0.4 * 0.75) && near(level(tracks, 1.125, durations), 0.4 * 0.25 + 0.2 * 0.5),
           "no head handle: the incoming fade is shortened to start at its media");
-    // The outgoing clip ends at its media end: no tail handle (known length).
+    // the outgoing clip ends at its media end: no tail handle (known length)
     std::map<std::string, double> shortA{{"a", 2.0}, {"b", 4.0}};
     tracks = {makeTrack(1.0, "audio_constant_gain")};
     check(near(level(tracks, 0.875, shortA), 0.4 * 0.5 + 0.2 * 0.25) && near(level(tracks, 1.1, shortA), 0.2 * 0.7),
           "no tail handle: the outgoing fade ends at its media end");
     check(near(level(tracks, 1.0, {}), 0.3), "unknown media length: the tail handle is assumed");
 
-    // Mute and solo still apply; video transitions on audio tracks are ignored.
+    // mute and solo still apply; video transitions on audio tracks are ignored
     tracks = {makeTrack(1.0, "audio_constant_gain")};
     tracks[0].transitions[0].pluginId = "cross_dissolve";
     check(near(level(tracks, 1.0, durations), 0.2) && near(level(tracks, 0.99, durations), 0.4),
           "a video transition id on an audio track is not a crossfade (hard cut)");
 
-    // Saved with the project.
+    // saved with the project
     tracks = {makeTrack(1.0, "audio_constant_power")};
     Project::instance().clear();
     Project::instance().getTracks() = tracks;
@@ -719,8 +719,8 @@ void testAudioEffects(const std::string& dir) {
     const double lowpass = gainDb(high, {effect("lowpass", {{"cutoff", 1000.0}})});
     std::printf("      Highpass 1 kHz at 100 Hz %.1f dB, at 8 kHz %.2f dB; lowpass 1 kHz at 8 kHz %.1f dB\n",
                 highpass, highpassPass, lowpass);
-    // Digital Butterworth (bilinear transform): |H| = 1 / sqrt(1 + r^4) with
-    // r the ratio of the prewarped frequencies tan(pi f / fs).
+    // digital butterworth (bilinear transform): |H| = 1 / sqrt(1 + r^4) with
+    // r the ratio of the prewarped frequencies tan(pi f / fs)
     const auto butterworthDb = [&](double f, double cutoff, bool high) {
         const double r = std::tan(kPi * f / rate) / std::tan(kPi * cutoff / rate);
         return -10.0 * std::log10(1.0 + std::pow(high ? 1.0 / r : r, 4.0));
@@ -729,8 +729,8 @@ void testAudioEffects(const std::string& dir) {
               std::abs(lowpass - butterworthDb(8000.0, 1000.0, false)) < 0.3,
           "Highpass / Lowpass: second-order digital Butterworth responses (12 dB per octave)");
 
-    // Compressor statics on a steady level (0.5 = -6 dBFS): 14 dB over a
-    // -20 dB threshold at 4:1 leaves 3.5 dB over: 0.1495.
+    // compressor statics on a steady level (0.5 = -6 dBFS): 14 dB over a
+    // -20 dB threshold at 4:1 leaves 3.5 dB over: 0.1495
     const std::string steady = dir + "/fxdc.wav";
     writeWav(steady, rate, 2, rate * 2, [](int, int) { return 0.5f; });
     auto squeezed = renderWith(steady, 2.0, {effect("compressor", {{"threshold", -20.0}, {"ratio", 4.0}})});
@@ -741,7 +741,7 @@ void testAudioEffects(const std::string& dir) {
     check(std::abs(compressed - 0.1495f) < 0.0015f && std::abs(madeUp / compressed - 1.9953f) < 0.01f,
           "Compressor: threshold, ratio and make-up give the expected steady level");
 
-    // Hard limiter: a 0 dBFS tone boosted 6 dB never exceeds a -3 dBFS ceiling.
+    // hard limiter: a 0 dBFS tone boosted 6 dB never exceeds a -3 dBFS ceiling
     const std::string loud = toneFile("fxloud", 1000.0, 1.0, 2.0);
     const auto limited = renderWith(loud, 2.0, {effect("limiter", {{"ceiling", -3.0}, {"boost", 6.0}})});
     float limitedPeak = 0.0f;
@@ -750,7 +750,7 @@ void testAudioEffects(const std::string& dir) {
     check(limitedPeak <= static_cast<float>(std::pow(10.0, -3.0 / 20.0)) + 1e-6f && limitedPeak > 0.69f,
           "Hard Limiter: every sample at or below the ceiling, the level pushed up to it");
 
-    // Delay: an impulse repeats every 100 ms at half the level, also after the clip ends.
+    // delay: an impulse repeats every 100 ms at half the level, also after the clip ends
     const std::string click = dir + "/fxclick.wav";
     writeWav(click, rate, 2, rate * 3 / 10, [&](int frame, int) { return frame == rate / 10 ? 0.5f : 0.0f; });
     const auto echoes = renderWith(click, 0.3, {effect("delay", {{"time", 100.0}, {"feedback", 50.0}, {"mix", 100.0}})});
@@ -765,7 +765,7 @@ void testAudioEffects(const std::string& dir) {
               std::abs(at(longer, rate, 0.3, 0) - 0.25f) < 1e-6f && std::abs(at(longer, rate, 0.4, 0) - 0.125f) < 1e-6f,
           "Delay: echoes at 100 ms intervals, halved by the feedback, continuing after the clip ends");
 
-    // Bypass, master chain, block sizes.
+    // bypass, master chain, block sizes
     AudioEffect bypassed = effect("eq", {{"midGain", 12.0}});
     bypassed.enabled = false;
     const auto plain = renderWith(mid, 1.0, {});
@@ -816,7 +816,7 @@ void testAudioEffects(const std::string& dir) {
     }
 }
 
-// Remove Silence: quiet runs longer than the minimum, shortened by the padding.
+// remove silence: quiet runs longer than the minimum, shortened by the padding
 void testSilence() {
     Silence::Options options;
     options.thresholdDb = -45.0;
@@ -838,7 +838,7 @@ void testSilence() {
           "Remove Silence: pauses over 0.5 s go (padded by 0.1 s), a 0.2 s pause stays");
 }
 
-// Clip channel routing and clip pan, on the rendered signal.
+// clip channel routing and clip pan, on the rendered signal
 void testClipChannels(const std::string& dir) {
     const int rate = 48000;
     const std::string file = dir + "/channels.wav";
@@ -873,8 +873,8 @@ void testClipChannels(const std::string& dir) {
     Project::instance().clear();
 }
 
-// Studio Reverb: decay time follows the room size, the tail outlasts the
-// clip, width 0 is mono, mix 0 is the dry signal.
+// studio reverb: decay time follows the room size, the tail outlasts the
+// clip, width 0 is mono, mix 0 is the dry signal
 void testReverb(const std::string& dir) {
     const int rate = 48000;
     const std::string click = dir + "/reverb_click.wav";
@@ -891,7 +891,7 @@ void testReverb(const std::string& dir) {
         AudioEngine::renderOffline(AudioTimeline::build(tracks), rate, 0.0, rate * 4, out, 1.0f, &buses);
         return out;
     };
-    // Time after the click until the 10 ms RMS envelope stays 60 dB below its peak.
+    // time after the click until the 10 ms rms envelope stays 60 dB below its peak
     const auto decay = [&](const std::vector<float>& out) {
         std::vector<double> envelope;
         for (double t = 0.11; t + 0.01 < 4.0; t += 0.01) envelope.push_back(rms(out, rate, t, t + 0.01));
@@ -962,7 +962,7 @@ void testDeNoise(const std::string& dir) {
         AudioEngine::renderOffline(AudioTimeline::build(tracks), rate, start, static_cast<int>(length * rate), out, 1.0f, &buses);
         return out;
     };
-    // RMS over windows (seconds), both channels, of out - reference (or of out).
+    // rms over windows (seconds), both channels, of out - reference (or of out)
     const auto windowRms = [&](const std::vector<float>& out, const std::vector<std::pair<double, double>>& windows,
                                const std::function<double(size_t frame, int channel)>& reference) {
         double sum = 0.0;
@@ -994,7 +994,7 @@ void testDeNoise(const std::string& dir) {
     const auto wet = renderTrack(0.0, seconds, {denoise(18.0)});
     const double renderSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const double pauseDb = db(windowRms(wet, pauses, {}) / noiseRms(pauses));
-    // Voice level: wet vs clean over the voiced windows.
+    // voice level: wet vs clean over the voiced windows
     const std::vector<float> zeros(dry.size(), 0.0f);
     const double cleanRms = windowRms(zeros, voiced, [&](size_t f, int) { return -cleanAt(f, 0); });
     const double wetRms = windowRms(wet, voiced, {});
@@ -1005,7 +1005,7 @@ void testDeNoise(const std::string& dir) {
     check(pauseDb < -16.5 && pauseDb > -19.0, "DeNoise: steady noise in the pauses goes down by about the set 18 dB");
     check(std::abs(db(wetRms / cleanRms)) < 1.0 && snrOut > snrIn + 3.0, "DeNoise: the voice keeps its level and gains over 3 dB of SNR");
 
-    // Alignment: the cross-correlation with the clean voice peaks at lag 0.
+    // alignment: the cross-correlation with the clean voice peaks at lag 0
     int bestLag = 9999;
     double best = -1e300;
     for (int lag = -200; lag <= 200; ++lag) {
@@ -1044,8 +1044,8 @@ void testDeNoise(const std::string& dir) {
         check(large.size() == wet.size() && difference < 1e-6f, "DeNoise: the same samples in preview-sized and export-sized blocks");
     }
 
-    // Playback started at 4.0 s primes the effect with the audio before it.
-    // Cost of the first block after such a jump, with and without DeNoise.
+    // playback started at 4.0 s primes the effect with the audio before it.
+    // cost of the first block after such a jump, with and without DeNoise
     const auto timeFirstBlock = [&](const std::vector<AudioEffect>& fx) {
         double fastest = 1e9;
         for (int run = 0; run < 5; ++run) {
@@ -1084,7 +1084,7 @@ void testDeNoise(const std::string& dir) {
     check(keenError < gentleError && keenLevel <= gentleLevel && std::abs(keenLevel) < 1.0,
           "higher sensitivity takes more noise from under the voice (and a little more of the voice)");
 
-    // CPU: one minute of stereo through the processor alone.
+    // cpu: one minute of stereo through the processor alone
     {
         auto processor = AudioFx::create(denoise(18.0), rate);
         std::vector<float> block(512 * 2);
@@ -1114,7 +1114,7 @@ void testLatencyCompensation(const std::string& dir) {
     const int rate = 48000;
     const int frames = rate * 3 / 10;
     const std::string click = dir + "/latency_click.wav";
-    // Clicks at 0.1 s and 10 frames before the clip ends.
+    // clicks at 0.1 s and 10 frames before the clip ends
     writeWav(click, rate, 2, frames, [&](int frame, int) { return frame == rate / 10 || frame == frames - 10 ? 0.25f : 0.0f; });
     AudioEffect limiter = AudioEffects::make("limiter");
     limiter.params["ceiling"] = 0.0;
@@ -1157,8 +1157,8 @@ void testLatencyCompensation(const std::string& dir) {
     check(maxDifference(late, expected) < 1e-5f, "after a jump the chains are primed: starting at 0.05 s gives the same samples");
 }
 
-// Auto ducking: speech detection on RMS levels (pauses joined, blips
-// ignored), keyframes with fades, and the whole flow on rendered audio.
+// auto ducking: speech detection on rms levels (pauses joined, blips
+// ignored), keyframes with fades, and the whole flow on rendered audio
 void testAutoDuck(const std::string& dir) {
     AutoDuck::Options options;
     options.reduceDb = 12.0;
@@ -1197,7 +1197,7 @@ void testAutoDuck(const std::string& dir) {
           "passages whose fades would meet stay ducked in between");
     check(AutoDuck::keysFor(clip, {{6.0, 7.0}}, options).empty(), "speech outside the clip leaves it untouched");
 
-    // The full flow on rendered audio: dialogue bursts at 1-2 s and 3-3.5 s.
+    // the full flow on rendered audio: dialogue bursts at 1-2 s and 3-3.5 s
     const std::string dialogue = dir + "/duck_dialogue.wav";
     writeWav(dialogue, rate, 2, rate * 5, [&](int frame, int) {
         const double t = static_cast<double>(frame) / rate;
@@ -1240,8 +1240,8 @@ void testVarispeed(const std::string& dir) {
               std::abs(level - 1.0) < 0.02, what);
     }
 
-    // A speed ramp plays exactly the source time its map gives (ramp source:
-    // value = source seconds / 8), and reverse plays it backwards.
+    // a speed ramp plays exactly the source time its map gives (ramp source:
+    // value = source seconds / 8), and reverse plays it backwards
     const std::string ramp = dir + "/ramp8s.wav";
     writeWav(ramp, rate, 2, rate * 8, [](int frame, int) { return frame / (8.0f * 48000.0f); });
     for (bool reverse : {false, true}) {
@@ -1264,7 +1264,7 @@ void testVarispeed(const std::string& dir) {
 void testTimeStretch(const std::string& dir) {
     const int rate = 48000;
     const std::string tone = dir + "/tone440.wav";
-    // 440 Hz with two loud 10 ms markers at source 3.0 s and 5.0 s.
+    // 440 hz with two loud 10 ms markers at source 3.0 s and 5.0 s
     writeWav(tone, rate, 2, rate * 8, [](int frame, int) {
         const double t = frame / 48000.0;
         const bool marker = (t >= 3.0 && t < 3.01) || (t >= 5.0 && t < 5.01);
@@ -1290,8 +1290,8 @@ void testTimeStretch(const std::string& dir) {
         std::snprintf(what, sizeof(what), "time-stretch %.2fx: pitch kept (440 Hz +/-0.5%%), level within 1 dB", speed);
         check(std::abs(freq / 440.0 - 1.0) < 0.005 && 20.0 * std::log10(lowest) > -1.0 && 20.0 * std::log10(highest) < 1.0, what);
     }
-    // Anchoring: at 0.5x the markers (source 3.0 s and 5.0 s) must land at
-    // timeline 5.0 s and 9.0 s - grains follow the time map, nothing drifts.
+    // anchoring: at 0.5x the markers (source 3.0 s and 5.0 s) must land at
+    // timeline 5.0 s and 9.0 s - grains follow the time map, nothing drifts
     {
         ProjectClip clip = makeClip("m", tone, 0.0, 0.5, 1.0);
         clip.speed.speed = 0.5;
@@ -1309,7 +1309,7 @@ void testTimeStretch(const std::string& dir) {
         std::printf("info: time-stretch 0.5x markers at %.4f s (expect 5.0) and %.4f s (expect 9.0)\n", m1, m2);
         check(std::abs(m1 - 5.0) < 0.035 && std::abs(m2 - 9.0) < 0.035, "time-stretch stays anchored to the time map (no drift)");
     }
-    // Varispeed vs time-stretch on the same clip: only the mode differs.
+    // varispeed vs time-stretch on the same clip: only the mode differs
     {
         ProjectClip clip = makeClip("p", tone, 0.0, 0.5, 1.0);
         clip.speed.speed = 0.5;
@@ -1322,7 +1322,7 @@ void testTimeStretch(const std::string& dir) {
         check(std::abs(fv - 220.0) < 1.0 && std::abs(fk - 440.0) < 2.0, "same 0.5x clip: varispeed 220 Hz, preserve pitch 440 Hz");
     }
 
-    // CPU cost per second of output (single thread), 60 s renders.
+    // cpu cost per second of output (single thread), 60 s renders
     const auto bench = [&](double speed, bool preserve) {
         ProjectClip clip = makeClip("b", tone, 0.0, 0.0, 1.0);
         clip.speed.speed = speed;
@@ -1352,8 +1352,8 @@ void testTimeStretch(const std::string& dir) {
           "speed processing runs well above real time (>10x per clip)");
 }
 
-// Copy/paste and duplicate carry the clip's whole audio state: the pasted
-// clip sounds exactly like the original, wherever it lands.
+// copy/paste and duplicate carry the clip's whole audio state: the pasted
+// clip sounds exactly like the original, wherever it lands
 void testCopyPasteDuplicate(const std::string& dir) {
     const int rate = 48000;
     const std::string tone = dir + "/tone440.wav";
@@ -1380,7 +1380,7 @@ void testCopyPasteDuplicate(const std::string& dir) {
         check(same, id == *pasted.begin() ? "pasted clip keeps keyframes, fades, speed and pitch mode"
                                           : "duplicated clip keeps keyframes, fades, speed and pitch mode");
         if (!copy) continue;
-        // Render each clip alone and compare sample by sample.
+        // render each clip alone and compare sample by sample
         std::vector<TimelineTrack> alone = {audioTrack({*original})};
         const auto a = render(segmentsOf(alone), original->timelineStart, original->sourceDuration);
         alone = {audioTrack({*copy})};
@@ -1389,8 +1389,8 @@ void testCopyPasteDuplicate(const std::string& dir) {
     }
 }
 
-// The export renderer (4096-frame blocks) and the playback mixer (256-frame
-// blocks) must produce the same samples for a mixed timeline.
+// the export renderer (4096-frame blocks) and the playback mixer (256-frame
+// blocks) must produce the same samples for a mixed timeline
 void testPreviewEqualsExport(const std::string& dir) {
     const int rate = 48000;
     const std::string tone = dir + "/tone440.wav";
@@ -1453,7 +1453,7 @@ void testPreviewEqualsExport(const std::string& dir) {
     }
 }
 
-// Each pyramid level must preserve the source extrema.
+// each pyramid level must preserve the source extrema
 void testWaveforms(const std::string& dir) {
     const int rate = 44100;
     const int frames = rate * 5;
@@ -1485,7 +1485,7 @@ void testWaveforms(const std::string& dir) {
     if (!peaks || !monoPeaks) return;
     std::printf("info: two waveforms (7 s of audio) analysed in %.3f s\n", seconds);
 
-    // Exact extremes over the same buckets the query reads.
+    // exact extremes over the same buckets the query reads
     const auto expected = [&](double from, double to, int channel, float& low, float& high) {
         const double f0 = from * rate;
         const double f1 = to * rate;
@@ -1537,7 +1537,7 @@ void testWaveforms(const std::string& dir) {
           "mono lane shows the file's own amplitude (no -3 dB upmix)");
     check(!peaks->range(5.2, 5.4, 0, low, high), "no peaks past the end of the media");
 
-    // Decode speed on a longer file (10 minutes, stereo 48 kHz).
+    // decode speed on a longer file (10 minutes, stereo 48 kHz)
     const std::string longFile = dir + "/wave_long.wav";
     writeWav(longFile, 48000, 2, 48000 * 600, [](int f, int c) {
         return static_cast<float>((c == 0 ? 0.3 : 0.2) * std::sin(2.0 * kPi * 200.0 * f / 48000.0));
@@ -1571,8 +1571,8 @@ void testDevice(const std::string& dir, double seconds) {
     const std::string tone = dir + "/tone.wav";
     const int toneRate = 44100;
     const int toneFrames = static_cast<int>(toneRate * (seconds + 6.0));
-    // 0.2 amplitude; 300 Hz in [0, 1) s, 600 Hz in [1, 2) s, 900 Hz from 2 s
-    // (phase-continuous), so the position being played can be identified.
+    // 0.2 amplitude; 300 hz in [0, 1) s, 600 hz in [1, 2) s, 900 hz from 2 s
+    // (phase-continuous), so the position being played can be identified
     std::vector<float> toneSamples(static_cast<size_t>(toneFrames));
     double phase = 0.0;
     for (int f = 0; f < toneFrames; ++f) {
@@ -1625,7 +1625,7 @@ void testDevice(const std::string& dir, double seconds) {
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     const std::vector<float> captured = engine.takeOutputCapture();
 
-    // The tone starts at a zero crossing, so align near the first nonzero sample.
+    // the tone starts at a zero crossing, so align near the first nonzero sample
     {
         size_t nonZero = 0;
         while (nonZero < captured.size() / 2 && captured[nonZero * 2] == 0.0f && captured[nonZero * 2 + 1] == 0.0f) ++nonZero;
@@ -1658,8 +1658,8 @@ void testDevice(const std::string& dir, double seconds) {
         check(longestGap < 8, "no dropouts: the first buffer starts with a whole block (start gate), no gaps");
     }
 
-    // Seek, stop, play and master-gain changes: transitions are smooth and the
-    // audio after a seek is the new position's.
+    // seek, stop, play and master-gain changes: transitions are smooth and the
+    // audio after a seek is the new position's
     engine.setPlayheadTime(0.5);
     engine.setOutputCapture(rate * 4);
     engine.start(); // immediately after a seek (the case that used to drop out)
@@ -1687,12 +1687,12 @@ void testDevice(const std::string& dir, double seconds) {
             maxStep = std::max(maxStep, static_cast<double>(std::abs(sequence[i * 2] - sequence[(i - 1) * 2])));
             if (std::abs(sequence[i * 2]) > 1e-4f) lastLoud = i;
         }
-        // Natural maximum step of a 900 Hz, 0.2 sine: 0.2 x 2 pi x 900 / rate.
+        // natural maximum step of a 900 hz, 0.2 sine: 0.2 x 2 pi x 900 / rate
         const double natural = 0.2 * 2.0 * kPi * 900.0 / rate;
         std::printf("info: seek/stop/play/gain sequence: max sample step %.4f (natural %.4f, a hard cut would be up to 0.4)\n",
                     maxStep, natural);
         check(maxStep < natural * 2.0, "no clicks: seeks, stops, starts and gain changes are ramped");
-        // Last 200 ms before the final stop: 900 Hz (source 2.2 s +), at half level.
+        // last 200 ms before the final stop: 900 hz (source 2.2 s +), at half level
         const double endTime = static_cast<double>(lastLoud) / rate;
         const double freq = toneFrequency(sequence, rate, endTime - 0.22, endTime - 0.02);
         const double level = rms(sequence, rate, endTime - 0.22, endTime - 0.02) / (0.2 / std::sqrt(2.0));
@@ -1707,6 +1707,43 @@ void testDevice(const std::string& dir, double seconds) {
     const double stopped = engine.getPlayheadTime();
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     check(std::abs(engine.getPlayheadTime() - stopped) < 1e-9, "clock holds while stopped");
+    engine.shutdown();
+}
+
+// the editor opens the device on a helper thread while it builds its window. the engine
+// has to end up exactly where a plain init leaves it
+void testBackgroundInit() {
+    AudioEngine& engine = AudioEngine::instance();
+    engine.shutdown();
+    engine.initInBackground();
+    // status waits for the helper thread instead of reporting a half open device
+    const AudioEngine::Status status = engine.status();
+    if (!status.initialized) {
+        std::printf("skip: audio system unavailable\n");
+        engine.shutdown();
+        return;
+    }
+    check(engine.init(), "init after a background start reports the device that is already open");
+    if (status.streamOpen) {
+        // preferences reopens the output from the ui thread, not the helper
+        check(engine.setOutputDevice(status.deviceName) && engine.status().streamOpen,
+              "the output reopens from another thread after a background start");
+        check(!engine.outputDevices().empty(), "devices are listed after a background start");
+        const uint64_t before = engine.status().callbacks;
+        check(engine.start(), "playback starts after a background start");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        check(engine.status().callbacks > before, "the device callback runs after a background start");
+        engine.stop();
+    } else {
+        std::printf("skip: no output device (%s)\n", status.error.c_str());
+    }
+    engine.shutdown();
+    check(!engine.status().initialized, "shutdown also ends the helper thread");
+    // closing straight after launching must not hang on a device that is still opening
+    engine.initInBackground();
+    engine.shutdown();
+    check(!engine.status().initialized, "shutdown right behind a background start returns");
+    check(engine.init() && engine.status().initialized, "a plain init still works afterwards");
     engine.shutdown();
 }
 
@@ -1744,6 +1781,7 @@ int main(int argc, char** argv) {
     testCopyPasteDuplicate(dir);
     testWaveforms(dir);
     if (device) testDevice(dir, seconds);
+    if (device) testBackgroundInit();
     WaveformCache::instance().shutdown();
     std::printf(failures ? "%d FAILURE(S)\n" : "All audio tests passed\n", failures);
     return failures ? 1 : 0;

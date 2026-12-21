@@ -1,5 +1,5 @@
-; Z Video Editor Windows installer.
-; Build from the repository root after staging the distributable in release_pkg:
+; Z video editor windows installer.
+; build from the repository root after staging the distributable in release_pkg:
 ;   iscc /DMyAppVersion=1.1.2 installer\Z.iss
 
 #ifndef MyAppVersion
@@ -44,9 +44,9 @@ FinishedLabelNoIcons=Z Video Editor is ready to use.%n%nYou can open Z from the 
 Source: "..\release_pkg\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-; {autoprograms} registers Z in the Start menu, making it discoverable from Apps search.
+; {autoprograms} registers Z in the start menu, making it discoverable from apps search
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-; Always create the requested desktop shortcut instead of leaving it behind an unchecked task.
+; always create the requested desktop shortcut instead of leaving it behind an unchecked task
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 
 [Run]

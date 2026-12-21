@@ -1,7 +1,7 @@
 #ifndef TIMECODE_H
 #define TIMECODE_H
 
-// Bare digits are packed HHMMSSFF. Signed digits are relative frame counts.
+// bare digits are packed hhmmssff. signed digits are relative frame counts
 
 #include <QString>
 #include <QStringList>
@@ -13,8 +13,8 @@
 
 namespace Timecode {
 
-// Use integer sequence frames for navigation, not a sum of frame durations.
-// The conversion boundary remains seconds for old projects, audio and source PTS.
+// use integer sequence frames for navigation, not a sum of frame durations.
+// the conversion boundary remains seconds for old projects, audio and source pts
 struct FrameGrid {
     qint64 numerator = 30;
     qint64 denominator = 1;
@@ -115,8 +115,8 @@ inline bool parse(QString text, double fps, double current, double& result) {
     return true;
 }
 
-// A time as the timecode field shows it: style 0 "HH:MM:SS:FF" (frames at
-// fps), 1 "MM:SS.mmm", 2 "12.345 s".
+// a time as the timecode field shows it: style 0 "HH:MM:SS:FF" (frames at
+// fps), 1 "MM:SS.mmm", 2 "12.345 s"
 inline QString format(double seconds, double fps, int style = 0) {
     seconds = std::isfinite(seconds) ? std::max(0.0, seconds) : 0.0;
     const long long totalMs = static_cast<long long>(seconds * 1000.0);

@@ -14,7 +14,7 @@ ProgramMonitor::ProgramMonitor(QWidget* parent) : QScrollArea(parent) {
     setAlignment(Qt::AlignCenter);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    // The letterbox around the picture.
+    // the letterbox around the picture
     viewport()->setObjectName("programMonitorViewport");
     viewport()->setAutoFillBackground(true);
     QPalette palette = viewport()->palette();
@@ -38,7 +38,7 @@ QString ProgramMonitor::zoomLabel(int percent) {
 
 void ProgramMonitor::setZoom(int percent) {
     if (percent != kFit && !zoomLevels().contains(percent)) {
-        // Nearest supported level.
+        // nearest supported level
         int best = 100;
         for (int level : zoomLevels()) {
             if (level != kFit && std::abs(level - percent) < std::abs(best - percent)) best = level;
@@ -48,7 +48,7 @@ void ProgramMonitor::setZoom(int percent) {
     if (percent == zoomPercent) return;
     zoomPercent = percent;
     relayout();
-    // Zooming in starts at the middle of the picture.
+    // zooming in starts at the middle of the picture
     if (zoomPercent != kFit) {
         horizontalScrollBar()->setValue((horizontalScrollBar()->minimum() + horizontalScrollBar()->maximum()) / 2);
         verticalScrollBar()->setValue((verticalScrollBar()->minimum() + verticalScrollBar()->maximum()) / 2);
@@ -79,10 +79,10 @@ void ProgramMonitor::relayout() {
     const double aspect = static_cast<double>(source.width()) / std::max(1, source.height());
     QSize target;
     if (zoomPercent == kFit) {
-        // The largest picture of the footage's aspect inside the panel.
+        // the largest picture of the footage's aspect inside the panel
         const QSize area = maximumViewportSize();
-        // Rounded to the nearest pixel (closest to the true aspect), never
-        // larger than the panel.
+        // rounded to the nearest pixel (closest to the true aspect), never
+        // larger than the panel
         int width = std::max(1, area.width());
         int height = static_cast<int>(std::lround(width / aspect));
         if (height > area.height()) {
@@ -94,7 +94,7 @@ void ProgramMonitor::relayout() {
         setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         glView->setPreviewRenderLimit(QSize());
     } else {
-        // 100% = one source pixel per screen pixel.
+        // 100% = one source pixel per screen pixel
         const double scale = zoomPercent / 100.0 / std::max(0.5, devicePixelRatioF());
         double width = source.width() * scale;
         double height = source.height() * scale;
@@ -106,8 +106,8 @@ void ProgramMonitor::relayout() {
         target = QSize(std::max(1, static_cast<int>(std::lround(width))), std::max(1, static_cast<int>(std::lround(height))));
         setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        // Above 100% the effects still run at the source's size; the picture
-        // is only scaled up for display (as in the export, never sharper).
+        // above 100% the effects still run at the source's size; the picture
+        // is only scaled up for display (as in the export, never sharper)
         glView->setPreviewRenderLimit(source);
     }
     if (glView->size() != target) {

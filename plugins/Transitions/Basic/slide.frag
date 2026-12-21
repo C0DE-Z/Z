@@ -35,7 +35,7 @@ void main() {
         FragColor = texture(videoTexture2, uvB);
         return;
     }
-    // Distance from B's leading edge, for the shadow it casts on A.
+    // distance from b's leading edge, for the shadow it casts on A
     float edgePos = dir.x + dir.y < 0.0 ? 1.0 - t : t;
     float distanceToEdge = abs((dir.x != 0.0 ? TexCoord.x : TexCoord.y) - edgePos);
     float shade = 1.0 - shadow * 0.6 * exp(-distanceToEdge * 30.0) * step(0.001, t);

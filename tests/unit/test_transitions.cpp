@@ -1,5 +1,6 @@
 #include "test_checks.h"
 #include "media/datamoshtransition.h"
+#include "media/mediaimporter.h"
 #include "engine/videodecoder.h"
 #include "engine/builtintransitions.h"
 #include <QCoreApplication>
@@ -59,13 +60,36 @@ int main(int argc, char** argv) {
     QTemporaryDir temp;
     const QString a = temp.filePath("a.mp4");
     const QString b = temp.filePath("b.mp4");
-    // A: still-ish colour bars; B: strongly moving content (motion vectors to steal).
+    // a: still-ish colour bars; B: strongly moving content (motion vectors to steal)
     if (!makeClip(a, "testsrc2", 4.0) || !makeClip(b, "mandelbrot", 4.0)) {
         std::printf("skip: FFmpeg CLI not available to generate test clips\n");
         return 0;
     }
 
-    // Catalogue: codec transitions have parameters and are distinct ids.
+    // the engine reads datamosh eligibility off its own probe instead of opening every import twice.
+    // it has to agree with the importer, which still decides for proxies
+    {
+        const QString plain = temp.filePath("plain.mp4");
+        const QString matroska = temp.filePath("plain.mkv");
+        QProcess ffmpeg;
+        ffmpeg.start("ffmpeg", {"-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
+                                "-t", "1", "-c:v", "libx264", "-bf", "0", "-pix_fmt", "yuv420p", plain});
+        const bool made = ffmpeg.waitForFinished(60000) && ffmpeg.exitCode() == 0;
+        ffmpeg.start("ffmpeg", {"-y", "-hide_banner", "-loglevel", "error", "-i", plain, "-c", "copy", matroska});
+        const bool remuxed = made && ffmpeg.waitForFinished(60000) && ffmpeg.exitCode() == 0;
+        check(remuxed, "clips for the eligibility check were written");
+        for (const QString& path : {a, plain, matroska}) {
+            VideoDecoder decoder;
+            const bool probed = decoder.probeFile(path.toStdString(), false);
+            const bool direct = probed && decoder.allowsPacketEdits() && path.endsWith(".mp4", Qt::CaseInsensitive);
+            check(probed && direct == MediaImporter::isDatamoshDirectSourceEligible(path),
+                  "the decoder's probe and the importer agree on packet datamosh eligibility");
+        }
+        check(MediaImporter::isDatamoshDirectSourceEligible(plain) && !MediaImporter::isDatamoshDirectSourceEligible(a) &&
+              !MediaImporter::isDatamoshDirectSourceEligible(matroska), "eligible and ineligible sources were both covered");
+    }
+
+    // catalogue: codec transitions have parameters and are distinct ids
     check(BuiltinTransitions::find("datamosh_melt") && BuiltinTransitions::find("datamosh_bloom_transition"), "datamosh transitions registered");
     check(BuiltinTransitions::isRetiredPluginId("datamosh_transition"), "fake shader datamosh is retired");
 
@@ -122,12 +146,12 @@ int main(int argc, char** argv) {
         check(dLaterVsB > 8.0, "moshed frames differ from clean B (B's motion is applied to the wrong picture)");
         check(difference(moshed2, moshed10) > 2.0, "the mosh moves (motion vectors keep being applied)");
         check(dRecovered < 6.0, "the recovery keyframe restores clean B");
-        // Cache reuse.
+        // cache reuse
         const auto again = DatamoshTransition::render(request);
         check(again.ok && again.path == result.path, "a second render reuses the cached clip");
     }
 
-    // Melt with a hold: A's picture stays for the held frames, then moves.
+    // melt with a hold: a's picture stays for the held frames, then moves
     request.style = DatamoshTransition::Style::Melt;
     request.holdOutgoing = 6;
     QFile::remove(DatamoshTransition::cachePath(request));
@@ -145,7 +169,7 @@ int main(int argc, char** argv) {
     }
     request.holdOutgoing = 0;
 
-    // Missing source: a clear error, no crash.
+    // missing source: a clear error, no crash
     request.leftPath = temp.filePath("missing.mp4");
     const auto missing = DatamoshTransition::render(request);
     check(!missing.ok && !missing.error.isEmpty(), "missing source reports an error");

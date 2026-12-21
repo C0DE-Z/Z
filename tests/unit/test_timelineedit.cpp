@@ -31,7 +31,7 @@ TimelineTrack track(int id, TimelineTrackType type) {
     return t;
 }
 
-// V1: v1 [0,4) linked to a1, v2 [5,7)   V2: (empty)   A1: a1 [0,4)   A2: a2 [10,12)
+// v1: v1 [0,4) linked to a1, v2 [5,7)   v2: (empty)   a1: a1 [0,4)   a2: a2 [10,12)
 std::vector<TimelineTrack> sample() {
     std::vector<TimelineTrack> tracks;
     tracks.push_back(track(1, TimelineTrackType::Video));
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
               "drag-copy creates independent effects with private mask references");
     }
     {
-        // Duplicate frame markers: footage shown by more than one video clip.
+        // duplicate frame markers: footage shown by more than one video clip
         std::vector<TimelineTrack> tracks;
         tracks.push_back(track(1, TimelineTrackType::Video));
         tracks.push_back(track(2, TimelineTrackType::Video));
@@ -290,8 +290,8 @@ int main(int argc, char** argv) {
               "Delete Empty Tracks: empty unlocked tracks go, a locked one stays, one audio track is kept");
     }
     {
-        // EDL (CMX 3600): one video track and the audio tracks, cut events
-        // in record order, M2 motion for speed, reel AX with clip names.
+        // edl (cmx 3600): one video track and the audio tracks, cut events
+        // in record order, m2 motion for speed, reel ax with clip names
         std::vector<TimelineTrack> tracks;
         tracks.push_back(track(1, TimelineTrackType::Video));
         tracks.push_back(track(2, TimelineTrackType::Audio));
@@ -448,7 +448,7 @@ int main(int argc, char** argv) {
         linkClips(tracks, {"v2", "a2"});
         check(expandLinked(tracks, {"a2"}) == ClipIdSet({"v2", "a2"}), "relinked clips select together");
 
-        // Links survive save/load.
+        // links survive save/load
         Project::instance().getTracks() = tracks;
         Project::instance().fromJson(Project::instance().toJson());
         check(expandLinked(Project::instance().getTracks(), {"v2"}) == ClipIdSet({"v2", "a2"}), "link groups persist through save/load");
@@ -462,7 +462,7 @@ int main(int argc, char** argv) {
         check(!expandLinked(tracks, {"v1"}).count("v2"), "same media file never implies a link");
     }
     {
-        // Linked trimming: left edge moves start and in-point together for both sides.
+        // linked trimming: left edge moves start and in-point together for both sides
         auto tracks = sample();
         tracks[0].clips[0].sourceStart = 1.0;
         tracks[2].clips[0].sourceStart = 1.0;
@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
         check(!r.ok, "locked partner blocks the trim");
     }
     {
-        // Copy/paste carries transitions between copied clips.
+        // copy/paste carries transitions between copied clips
         auto tracks = sample();
         tracks[0].clips[1].timelineStart = 4.0;
         ProjectTransition t;
@@ -504,11 +504,11 @@ int main(int argc, char** argv) {
         const auto alone = pasteClips(tracks, copyClips(tracks, {"v1"}), 40.0);
         check(tracks[0].transitions.size() == 2, "a transition is only copied with both of its clips");
     }
-    // Ripple and range edits.
+    // ripple and range edits
     const auto near = [](double a, double b) { return std::abs(a - b) < 1e-6; };
     {
-        // Ripple Delete closes the gap on the clips' tracks and every
-        // sync-locked track.
+        // ripple delete closes the gap on the clips' tracks and every
+        // sync-locked track
         auto tracks = sample();
         const auto r = rippleDeleteClips(tracks, {"v1", "a1"});
         check(r.ok && r.clipsRemoved == 2 && near(r.closed, 4.0), "ripple delete removes the clips and closes their time");
@@ -516,7 +516,7 @@ int main(int argc, char** argv) {
               "later clips on the same and sync-locked tracks move up together");
     }
     {
-        // Reject a ripple that would overlap a clip on a sync-locked track.
+        // reject a ripple that would overlap a clip on a sync-locked track
         auto tracks = sample();
         tracks[3].clips.push_back(clip("music", 0.0, 20.0));
         const auto before = tracks[3].clips.size();
@@ -575,7 +575,7 @@ int main(int argc, char** argv) {
         check(!replaceSource(tracks, {"a1"}, item, 1.0, 10.0).ok, "identical replacement is a no-op");
     }
     {
-        // Gaps.
+        // gaps
         auto tracks = sample();
         double g0 = 0.0;
         double g1 = 0.0;
@@ -597,8 +597,8 @@ int main(int argc, char** argv) {
               "a gap is only closed when the sync-locked tracks are empty there too");
     }
     {
-        // Lift leaves a gap; both sides of a cut clip keep their footage and
-        // the right halves of a linked pair stay linked to each other.
+        // lift leaves a gap; both sides of a cut clip keep their footage and
+        // the right halves of a linked pair stay linked to each other
         auto tracks = sample();
         const auto r = liftRange(tracks, 1.0, 2.0);
         check(r.ok && r.clipsRemoved == 2, "lift removes the range from every unlocked track");
@@ -625,7 +625,7 @@ int main(int argc, char** argv) {
         check(near(startOf(noSync, "a2"), 10.0), "extract leaves tracks with Sync Lock off alone");
     }
     {
-        // Q / W: ripple trim the clip under the playhead to it.
+        // Q / W: ripple trim the clip under the playhead to it
         auto tracks = sample();
         auto r = rippleTrimToTime(tracks, {"v1", "a1"}, 1.5, true);
         const ProjectClip* v = clipById(tracks, "v1");
@@ -677,7 +677,7 @@ int main(int argc, char** argv) {
         check(std::isnan(nextEditPoint(points, 12.0)), "no edit point after the end");
     }
     {
-        // Enable / disable, Sync Lock: persisted.
+        // enable / disable, sync lock: persisted
         auto tracks = sample();
         check(setClipsEnabled(tracks, {"v1", "a1"}, false) == 2 && !clipById(tracks, "v1")->enabled, "clips can be disabled");
         tracks[1].syncLocked = false;
@@ -690,8 +690,8 @@ int main(int argc, char** argv) {
         Project::instance().clear();
     }
     {
-        // Moving a clip carries its own effect keyframes (they run on
-        // timeline time).
+        // moving a clip carries its own effect keyframes (they run on
+        // timeline time)
         auto tracks = sample();
         ProjectClip& v = tracks[0].clips[1];
         v.useClipEffects = true;
@@ -709,8 +709,8 @@ int main(int argc, char** argv) {
         check(near(keys[0].time, 8.5) && near(keys[1].time, 9.5), "a moved clip's effect keyframes move with it");
     }
     {
-        // Paste Attributes: effects (with the masks they use), volume and
-        // speed, at the same place relative to the clip.
+        // paste attributes: effects (with the masks they use), volume and
+        // speed, at the same place relative to the clip
         auto tracks = sample();
         ProjectClip& source = tracks[0].clips[0]; // v1 [0, 4)
         source.useClipEffects = true;
@@ -757,11 +757,11 @@ int main(int argc, char** argv) {
         check(!pasteAttributes(tracks, sourceCopy, {"v2"}, what).ok, "paste attributes respects locked tracks");
     }
 
-    // Trim tools.
+    // trim tools
     const auto media10 = [](const ProjectClip&) { return 10.0; };
     {
-        // Ripple Edit, right edge: v1 (and a1) shorten by 1 s; everything
-        // after moves up, nothing overlaps.
+        // ripple edit, right edge: v1 (and a1) shorten by 1 s; everything
+        // after moves up, nothing overlaps
         auto tracks = sample(); // v1 [0,4) L1 a1; v2 [5,7); a2 [10,12)
         auto r = rippleTrim(tracks, {"v1", "a1"}, TrimEdge::Right, -1.0, media10);
         check(r.ok && near(clipById(tracks, "v1")->sourceDuration, 3.0) && near(startOf(tracks, "v2"), 4.0) &&
@@ -769,22 +769,22 @@ int main(int argc, char** argv) {
         r = rippleTrim(tracks, {"v1", "a1"}, TrimEdge::Right, 2.0, media10);
         check(r.ok && near(clipById(tracks, "v1")->sourceDuration, 5.0) && near(startOf(tracks, "v2"), 6.0),
               "ripple trim can lengthen too");
-        // Left edge: the start stays, the in-point moves; later clips move up.
+        // left edge: the start stays, the in-point moves; later clips move up
         auto left = sample();
         r = rippleTrim(left, {"v1", "a1"}, TrimEdge::Left, 1.5, media10);
         const ProjectClip* v = clipById(left, "v1");
         check(r.ok && near(v->timelineStart, 0.0) && near(v->sourceStart, 1.5) && near(v->sourceDuration, 2.5) &&
               near(startOf(left, "v2"), 3.5), "ripple trim (left edge) keeps the start and changes the in-point");
-        // A clip on a sync-locked track in the way limits the shortening.
+        // a clip on a sync-locked track in the way limits the shortening
         auto blocked = sample();
         blocked[3].clips[0].timelineStart = 5.0;          // A2: a2 [5, 7)
-        blocked[3].clips.push_back(clip("fx", 3.0, 1.5)); // A2: fx [3, 4.5) spans the edit point
+        blocked[3].clips.push_back(clip("fx", 3.0, 1.5)); // a2: fx [3, 4.5) spans the edit point
         r = rippleTrim(blocked, {"v1", "a1"}, TrimEdge::Right, -2.0, media10);
         check(r.ok && near(r.appliedDelta, -0.5) && near(startOf(blocked, "a2"), 4.5) && near(startOf(blocked, "fx"), 3.0),
               "ripple trim never pulls a sync-locked clip into another one (limited to the room there)");
     }
     {
-        // Rolling Edit: the cut between v1 and v2 moves; the overall length doesn't.
+        // rolling edit: the cut between v1 and v2 moves; the overall length doesn't
         auto tracks = sample();
         tracks[0].clips[1].timelineStart = 4.0; // v1 [0,4) | v2 [4,6)
         tracks[0].clips[1].sourceStart = 3.0;
@@ -799,7 +799,7 @@ int main(int argc, char** argv) {
               "rolling edit stops at the neighbour's media");
     }
     {
-        // Slip: same place and length, other footage.
+        // slip: same place and length, other footage
         auto tracks = sample();
         tracks[0].clips[1].sourceStart = 2.0; // v2 [5,7) plays 2..4
         ClipMask mask;
@@ -817,7 +817,7 @@ int main(int argc, char** argv) {
         check(r.ok && near(clipById(tracks, "v2")->sourceStart, 8.0), "slip stops at the end of the media");
     }
     {
-        // Slide: v2 moves between v1 and v3; they absorb the change.
+        // slide: v2 moves between v1 and v3; they absorb the change
         auto tracks = sample();
         tracks[0].clips[1].timelineStart = 4.0;               // v1 [0,4) | v2 [4,6) | v3 [6,9)
         tracks[0].clips[1].sourceStart = 4.0;
@@ -832,7 +832,7 @@ int main(int argc, char** argv) {
         check(r.ok && near(clipById(tracks, "v3")->sourceDuration, 1.0 / 30.0), "slide stops before the next clip vanishes");
     }
     {
-        // Frame holds.
+        // frame holds
         ClipSpeed hold;
         hold.hold = true;
         const ClipTimeMap map(2.5, 4.0, hold);
@@ -875,7 +875,7 @@ int main(int argc, char** argv) {
               near(clipById(overlap, "over")->sourceDuration, 3.0), "freeze just the chosen overlapping clip and keep its generator clock");
     }
     {
-        // Groups.
+        // groups
         auto tracks = sample();
         check(canGroup(tracks, {"v2", "a2"}) && !canGroup(tracks, {"v2"}), "two or more clips can be grouped");
         groupClips(tracks, {"v2", "a2"});
@@ -890,7 +890,7 @@ int main(int argc, char** argv) {
         check(clipById(tracks, "v1")->groupId.empty() && clipById(tracks, "v2")->groupId.empty(), "ungroup");
     }
     {
-        // Source edits: Insert (",") and Overwrite (".").
+        // source edits: insert (",") and overwrite (".")
         auto tracks = sample();
         ProjectClip source = clip("s", 0.0, 1.5);
         source.sourceStart = 2.0;
@@ -945,7 +945,7 @@ int main(int argc, char** argv) {
         check(!insertClips(tracks, 1.0, {{0, empty}}).ok, "an empty source range is refused");
     }
     {
-        // SubRip captions.
+        // SubRip captions
         QString warning;
         const auto cues = Captions::parseSrt(QString::fromUtf8("\xEF\xBB\xBF" "1\r\n00:00:01,000 --> 00:00:02,500\r\n<i>Hello</i> there\r\n\r\n"
                                                              "00:00:03.25 --> 00:00:04,000 X1:10 X2:20\nTwo\nlines\n2\n"
@@ -960,7 +960,7 @@ int main(int argc, char** argv) {
         check(Captions::parseSrt(written).size() == 3, "written captions read back");
     }
     {
-        // Rate Stretch.
+        // rate stretch
         auto tracks = sample();
         auto r = rateStretch(tracks, {"v1", "a1"}, TrimEdge::Right, 2.0);
         const ProjectClip* v1 = clipById(tracks, "v1");
@@ -982,7 +982,7 @@ int main(int argc, char** argv) {
         check(!rateStretch(held, {"v2"}, TrimEdge::Right, 1.0).ok, "a frame hold can't be rate stretched");
     }
     {
-        // Audio Gain.
+        // audio gain
         ProjectClip c = clip("g", 0.0, 2.0);
         check(near(adjustClipGain(c, -6.0), -6.0) && near(clipLevelDb(c), -6.0), "adjust gain moves the clip volume");
         check(near(setClipGain(c, 3.0), 9.0) && near(clipLevelDb(c), 3.0), "set gain");
@@ -1004,7 +1004,7 @@ int main(int argc, char** argv) {
         check(Timecode::parse("01:00:00;00", grid.fps(), 0.0, readBack) && grid.nearest(readBack) == 107892 &&
               !Timecode::parse("00:01:00;00", grid.fps(), 0.0, readBack), "drop frame input and skipped labels");
         check(!Timecode::parse("12:00:59:99", 24, 0.0, readBack), "invalid frame field is refused");
-        // Typed timecodes.
+        // typed timecodes
         double t = -1.0;
         check(Timecode::parse("00:00:05:12", 30.0, 0.0, t) && near(t, 5.4), "HH:MM:SS:FF");
         check(Timecode::parse("512", 30.0, 0.0, t) && near(t, 5.4), "digits fill from the right (5 s 12 frames)");

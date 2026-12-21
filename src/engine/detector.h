@@ -29,7 +29,7 @@ struct DetectionBox {
         float y = 0.0f;
     };
     std::vector<TrailPoint> trail;
-    // Instance-segmentation contour from a -seg model; empty for plain boxes.
+    // instance-segmentation contour from a -seg model; empty for plain boxes
     std::vector<TrailPoint> outline;
     bool outlineIsSemantic = false;
     bool recovered = false;
@@ -71,7 +71,7 @@ private:
 };
 
 // CPU-defined geometry used by the detector overlay and generated mask.
-// It deliberately lives outside the GLSL plugin system.
+// it deliberately lives outside the glsl plugin system
 enum class DetectionShape {
     Rectangle,
     Ellipse,
@@ -86,10 +86,10 @@ public:
 
     Detector() = default;
 
-    // Indexed by class ID. Use numbered labels if metadata is missing.
+    // indexed by class id. use numbered labels if metadata is missing
     std::vector<std::string> classNames() const;
-    // Where the names came from ("ONNX metadata (names)", "<model>.names"),
-    // or empty when they are numbered placeholders.
+    // where the names came from ("ONNX metadata (names)", "<model>.names"),
+    // or empty when they are numbered placeholders
     std::string classSource() const;
     std::string modelTask() const;
     std::string modelPath() const;
@@ -104,6 +104,8 @@ public:
 
     void setTrackingAssist(bool enabled);
     bool setYoloModel(const std::string& modelPath, std::string* error = nullptr);
+    // drops the network and its gpu session. the settings stay
+    void unloadModel();
     bool yoloReady() const;
     std::string status() const;
     void setPreferOpenCL(bool enabled);
@@ -111,27 +113,27 @@ public:
     float yoloConfidence() const;
     void setYoloNmsThreshold(float threshold); // 0-1
     float yoloNmsThreshold() const;
-    // Zero restores automatic sizing. Fixed-shape models ignore overrides.
+    // zero restores automatic sizing. fixed-shape models ignore overrides
     void setYoloInputSize(int pixels);
     int yoloInputSize() const;
     int yoloDefaultInputSize() const;
     bool yoloInputFixed() const;
-    // The size setYoloInputSize applies for a request; pure, for tests.
+    // the size setYoloInputSize applies for a request; pure, for tests
     static int resolveYoloInputSize(int requested, int modelDefault, bool fixedInput);
     void setAllowedClasses(std::unordered_set<std::string> classes, bool enabled);
     bool classFilterEnabled() const;
-    // When a model is active, keep its named detections and append the
-    // lightweight motion/contrast regions used by the fallback detector.
+    // when a model is active, keep its named detections and append the
+    // lightweight motion/contrast regions used by the fallback detector
     void setIncludeMotionRegions(bool enabled);
     bool includeMotionRegions() const;
 
-    // Decoder textures are bottom-up. Synthetic and external images default
-    // to top-down. Results are always returned in the caller's row order.
+    // decoder textures are bottom-up. synthetic and external images default
+    // to top-down. results are always returned in the caller's row order
     std::vector<DetectionBox> detectFrame(const DecodedVideoFrame& frame, bool bottomUp = false,
         bool peopleDetail = false, const std::function<bool()>& cancelled = {});
     static bool inferenceSucceeded(const std::string& status);
 
-    // Build a single-channel (R) mask image from boxes: 255 inside, 0 outside.
+    // build a single-channel (R) mask image from boxes: 255 inside, 0 outside
     static std::vector<uint8_t> buildMaskFromBoxes(
         int width,
         int height,

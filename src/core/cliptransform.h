@@ -1,7 +1,7 @@
 #ifndef CLIPTRANSFORM_H
 #define CLIPTRANSFORM_H
 
-// Position is relative to the frame, Anchor to the image. Keys use seconds from the in-point.
+// position is relative to the frame, anchor to the image. keys use seconds from the in-point
 
 #include "core/keyframe.h"
 #include "core/keyframejson.h"
@@ -108,7 +108,7 @@ struct ClipTransform {
     bool uniformScale = true;
     BlendMode blend = BlendMode::Normal;
 
-    // A transform evaluated at one moment.
+    // a transform evaluated at one moment
     struct Sample {
         double positionX = 0.5;
         double positionY = 0.5;
@@ -188,8 +188,8 @@ struct ClipTransform {
         return uniformScale && blend == BlendMode::Normal;
     }
 
-    // Sets a value: at `contentTime` as a keyframe when the property is
-    // animated, else the static value.
+    // sets a value: at `contentTime` as a keyframe when the property is
+    // animated, else the static value
     void set(Property property, double value, double contentTime) {
         value = std::clamp(value, minimum(property), maximum(property));
         if (animated(property)) {
@@ -198,8 +198,8 @@ struct ClipTransform {
             values[property] = value;
         }
     }
-    // The stopwatch: on adds a first key with the current value, off drops
-    // the keys and keeps the value at `contentTime`.
+    // the stopwatch: on adds a first key with the current value, off drops
+    // the keys and keeps the value at `contentTime`
     void setAnimated(Property property, bool on, double contentTime) {
         if (on == animated(property)) return;
         if (on) {
@@ -210,7 +210,7 @@ struct ClipTransform {
         }
     }
 
-    // After a split, shift right-half keys back by the split offset.
+    // after a split, shift right-half keys back by the split offset
     void shiftKeys(double delta) {
         for (auto& curve : curves) {
             for (auto& key : curve.getKeyframes()) key.time += delta;
@@ -225,7 +225,7 @@ struct ClipTransform {
             if (animated(property)) {
                 QJsonArray keys;
                 for (const Keyframe& k : curves[p].getKeyframes()) {
-                    // Compact: only what differs from a linear keyframe.
+                    // compact: only what differs from a linear keyframe
                     const QJsonObject full = KeyframeJson::write(k);
                     QJsonObject keyObj;
                     keyObj["time"] = k.time;

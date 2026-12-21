@@ -1,6 +1,8 @@
 #include "ui/launchscreen.h"
 
 #include <QApplication>
+#include <QDebug>
+#include <QElapsedTimer>
 #include <QFont>
 #include <QPainter>
 #include <QPainterPath>
@@ -76,6 +78,10 @@ void setReporter(std::function<void(const QString&, int)> reporter) {
 }
 
 void report(const QString& status, int percent) {
+    // time since the first stage, so a slow launch can be read off the log
+    static QElapsedTimer sinceFirstStage;
+    if (!sinceFirstStage.isValid()) sinceFirstStage.start();
+    qInfo().noquote() << "[Startup]" << sinceFirstStage.elapsed() << "ms:" << status;
     if (reporterSlot()) reporterSlot()(status, percent);
 }
 } // namespace StartupProgress
@@ -91,7 +97,7 @@ void LaunchScreen::setStatus(const QString& status, int percent) {
     m_status = status;
     m_percent = std::clamp(percent, 0, 100);
     repaint();
-    // Startup work runs on this thread; let the window paint between steps.
+    // startup work runs on this thread; let the window paint between steps
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 }
 
