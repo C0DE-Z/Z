@@ -16,12 +16,12 @@ uniform float mixAmount;
 
 uint rotl8(uint x, int n) {
     n = n % 8;
-    return (x << n) | (x >> (8 - n));
+    return ((x << n) | (x >> (8 - n))) & 255u;
 }
 
 void main() {
     vec4 color = texture(videoTexture, TexCoord);
-    uvec3 bits = uvec3(color.rgb * 255.0);
+    uvec3 bits = uvec3(round(clamp(color.rgb, 0.0, 1.0) * 255.0));
 
     uvec3 rotated = uvec3(
         rotl8(bits.r, int(rotateR)),

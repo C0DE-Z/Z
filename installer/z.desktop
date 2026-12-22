@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Z Video Editor
+GenericName=Video Editor
+Comment=Non-linear video editor with GLSL shader effects
+Exec=z
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=video;editor;shader;datamosh;
+StartupWMClass=z

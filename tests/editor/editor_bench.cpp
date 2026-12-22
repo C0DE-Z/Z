@@ -1,12 +1,4 @@
-// Editing-experience benchmarks: preview playback, seeking, scrubbing,
-// timeline interaction and project open/save, measured on the real
-// MainWindow. Results are CSV files in <outDir>; analysis lives in
-// tests/editor/analyze_editor_bench.py.
-//
-//   editor_bench <mediaDir> <outDir> [scenario ...]
-//   scenarios: open playback seek scrub params quality timeline save (default: all)
-//
-// Set Z_AUDIO_MUTED=1 so playback benchmarks don't play sound.
+// set Z_AUDIO_MUTED=1 for silent playback benchmarks
 
 #include "editor_harness.h"
 
@@ -16,6 +8,7 @@
 #include "engine/glwidget.h"
 #include "engine/pluginmanager.h"
 #include "engine/videoengine.h"
+#include "engine/shutdown.h"
 #include "ui/components/timeline.h"
 #include "ui/thememanager.h"
 
@@ -27,7 +20,6 @@
 #include <QFileDialog>
 #include <QDialog>
 #include <QCheckBox>
-#include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
@@ -58,8 +50,8 @@
 
 namespace {
 
-// Times every event dispatch on the UI thread; slow ones are recorded with the
-// receiver and event type, which is how UI stalls are attributed.
+// times every event dispatch on the ui thread; slow ones are recorded with the
+// receiver and event type, which is how ui stalls are attributed
 class TimedApplication : public QApplication {
 public:
     using QApplication::QApplication;
@@ -74,10 +66,10 @@ public:
     std::vector<Slow> slow;
     QElapsedTimer clock;
     int depth = 0;
-    // Start of the outermost event being dispatched on the UI thread (-1 when
-    // idle); read by the diagnostic stack sampler to attribute samples.
+    // start of the outermost event being dispatched on the ui thread (-1 when
+    // idle); read by the diagnostic stack sampler to attribute samples
     std::atomic<qint64> topEventStart{-1};
-    // Paint census (diagnostic): which widgets repaint, and how much area.
+    // paint census (diagnostic): which widgets repaint, and how much area
     bool censusEnabled = false;
     struct CensusEntry {
         int paints = 0;
@@ -95,8 +87,8 @@ public:
         return parts.join(" > ");
     }
     bool notify(QObject* receiver, QEvent* event) override {
-        // Only the UI thread is timed; other threads' event loops are not
-        // what makes the editor feel frozen.
+        // only the ui thread is timed; other threads' event loops are not
+        // what makes the editor feel frozen
         if (QThread::currentThread() != thread()) return QApplication::notify(receiver, event);
         if (censusEnabled && event->type() == QEvent::UpdateRequest && depth == 0) {
             const qint64 u0 = clock.nsecsElapsed();
@@ -199,7 +191,7 @@ AppliedEffect makeEffect(const ShaderPlugin& plugin, const std::string& instance
     return effect;
 }
 
-// Plugins with at least one numeric parameter, excluding transitions.
+// plugins with at least one numeric parameter, excluding transitions
 std::vector<ShaderPlugin> usableEffects() {
     std::vector<ShaderPlugin> result;
     for (const auto& plugin : PluginManager::instance().getPlugins()) {
@@ -230,7 +222,7 @@ TimelineTrack videoTrack(int id) {
 struct Projects {
     QString small;   // one 720p30 clip (30 s)
     QString longClip; // the 21:57 source as one clip
-    QString uhd;     // one 4K30 clip
+    QString uhd;     // one 4k30 clip
     QString hfr;     // one 1080p60 clip
     QString large;   // 6 video tracks x 40 clips, effects and masks
 };
@@ -246,7 +238,7 @@ Projects buildProjects(const QString& mediaDir, const QString& sourceVideo, cons
         t.clips.push_back(makeClip(clip720, "clip_720", 0.0, 29.0, 0.0));
         p.small = writeProject(projectDir + "/small.json", {t});
     }
-    if (QFileInfo::exists(sourceVideo)) {
+    if (!sourceVideo.isEmpty() && QFileInfo(sourceVideo).isFile()) {
         TimelineTrack t = videoTrack(1);
         t.clips.push_back(makeClip(sourceVideo, "clip_long", 0.0, 1317.0, 0.0));
         p.longClip = writeProject(projectDir + "/long.json", {t});
@@ -318,7 +310,7 @@ const ProjectClip* firstClip() {
     return nullptr;
 }
 
-// Source time shown at timeline time t for a single clip project.
+// source time shown at timeline time t for a single clip project
 double sourceTimeAt(double timelineTime) {
     const ProjectClip* clip = firstClip();
     return clip ? clip->sourceStart + (timelineTime - clip->timelineStart) : timelineTime;
@@ -338,8 +330,6 @@ double percentile(std::vector<double> values, double p) {
     const size_t index = std::min(values.size() - 1, static_cast<size_t>(std::ceil(p * values.size())) - (p > 0 ? 1 : 0));
     return values[index];
 }
-
-// ---------------------------------------------------------------- scenarios
 
 void benchOpen(EditorHarness& h, const Projects& p, const QString& outDir) {
     Csv csv(outDir + "/project_open.csv", "project,attempt,kind,open_ms,ok,tracks,clips,json_bytes,max_ui_gap_ms");
@@ -481,7 +471,7 @@ void benchScrub(EditorHarness& h, const Projects& p, const QString& outDir, Csv&
                     return EditorHarness::covers(paint.pts, sourceTimeAt(actual), fps);
                 }, 2000);
                 csv.row(name, pass, i, actual, handle, at < 0 ? -1.0 : (at - t0) / 1.0e6);
-                // ~60 Hz pointer: wait out the rest of a 16 ms frame.
+                // ~60 hz pointer: wait out the rest of a 16 ms frame
                 const qint64 elapsed = (h.nowNs() - t0) / 1000000;
                 if (elapsed < 16) h.pump(static_cast<int>(16 - elapsed));
             }
@@ -497,7 +487,7 @@ void benchScrub(EditorHarness& h, const Projects& p, const QString& outDir, Csv&
 void benchParams(EditorHarness& h, const Projects& p, const QString& outDir) {
     Csv csv(outDir + "/param_change.csv", "playing,index,handle_ms,next_paint_ms");
     if (!h.openProject(p.small)) return;
-        // Put one effect with a numeric parameter on the clip through the real slot.
+        // put one effect with a numeric parameter on the clip through the real slot
     const auto effects = usableEffects();
     if (effects.empty()) return;
     const ShaderPlugin plugin = effects.front();
@@ -561,7 +551,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
         Timeline* timeline = h.timeline();
     std::mt19937 rng(7);
     auto settle = [&](qint64 t0) {
-        // Drain posted events (queued slots, paints) until the queue is idle.
+        // drain posted events (queued slots, paints) until the queue is idle
         QCoreApplication::processEvents(QEventLoop::AllEvents);
         timeline->repaint();
         h.gl()->repaint();
@@ -570,7 +560,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
     };
     h.startHeartbeat();
     auto& tracks = Project::instance().getTracks();
-    // Click-to-select random clips.
+    // click-to-select random clips
     for (int i = 0; i < 40; ++i) {
         const int ti = static_cast<int>(rng() % tracks.size());
         const int ci = static_cast<int>(rng() % 12); // stay in the visible part
@@ -579,7 +569,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
         const double handle = (h.nowNs() - t0) / 1.0e6;
         csv.row("select_clip", i, handle, settle(t0));
     }
-    // Clip with 20 effects (track 0, clip 5).
+    // clip with 20 effects (track 0, clip 5)
     for (int i = 0; i < 10; ++i) {
         h.click(timeline, h.clipPoint(1, 1));
         settle(h.nowNs());
@@ -588,7 +578,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
         const double handle = (h.nowNs() - t0) / 1.0e6;
         csv.row("select_clip_20_effects", i, handle, settle(t0));
     }
-    // Inspector: select each effect in the active list.
+    // inspector: select each effect in the active list
     if (h.effectsList() && h.effectsList()->count() > 0) {
         for (int i = 0; i < 20; ++i) {
             QListWidgetItem* item = h.effectsList()->item(i % h.effectsList()->count());
@@ -599,7 +589,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
             csv.row("open_inspector", i, handle, settle(t0));
         }
     }
-    // Drag a clip: press, 12 moves, release.
+    // drag a clip: press, 12 moves, release
     for (int i = 0; i < 10; ++i) {
         const int ti = 2 + (i % 3);
         QPoint pos = h.clipPoint(ti, 3);
@@ -628,7 +618,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
             csv.row("drag_release", i, handleMs, settle(t0));
         }
     }
-    // Split at the playhead.
+    // split at the playhead
     QAction* cut = h.cutAction();
     for (int i = 0; i < 10; ++i) {
         const int ti = i % 6;
@@ -643,7 +633,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
             csv.row("split", i, handleMs, settle(t0));
         }
     }
-    // Undo / redo.
+    // undo / redo
     for (int i = 0; i < 10; ++i) {
         qint64 t0 = h.nowNs();
         h.undoAction()->trigger();
@@ -660,7 +650,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
             csv.row("redo", i, handleMs, settle(t0));
         }
     }
-    // Zoom and scroll.
+    // zoom and scroll
     for (int i = 0; i < 20; ++i) {
         const qint64 t0 = h.nowNs();
         (i % 2 ? h.zoomOutAction() : h.zoomInAction())->trigger();
@@ -680,7 +670,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
             csv.row("wheel", i, handleMs, settle(t0));
         }
     }
-    // Undo snapshot cost on this project (AppState::pushUndoState).
+    // undo snapshot cost on this project (AppState::pushUndoState)
     for (int i = 0; i < 10; ++i) {
         const qint64 t0 = h.nowNs();
         AppState::instance().pushUndoState();
@@ -690,7 +680,7 @@ void benchTimeline(EditorHarness& h, const Projects& p, const QString& outDir, C
     writeHeartbeat(h, beats, "timeline_ops");
 }
 
-// Diagnostic: which widgets repaint after each kind of timeline operation.
+// diagnostic: which widgets repaint after each kind of timeline operation
 void benchPaintCensus(EditorHarness& h, const Projects& p, const QString& outDir, TimedApplication& app) {
     Csv csv(outDir + "/paint_census.csv", "op,widget,paints,area_px,paint_ms");
     if (!h.openProject(p.large)) return;
@@ -748,8 +738,6 @@ void benchPaintCensus(EditorHarness& h, const Projects& p, const QString& outDir
     }
 }
 
-// Renders regions of the timeline to PNG files (used to check that paint
-// optimisations leave the pixels unchanged) and times full repaints.
 void benchTimelineGrab(EditorHarness& h, const Projects& p, const QString& outDir, const TimedApplication& app) {
     if (!h.openProject(p.large)) return;
     Timeline* timeline = h.timeline();
@@ -776,10 +764,10 @@ void benchTimelineGrab(EditorHarness& h, const Projects& p, const QString& outDi
             image.save(QString("%1/timeline_grabs/z%2_r%3.png").arg(outDir).arg(zoomStep).arg(r));
         }
     }
-    // Repeated paints of the visible region, for profiling (Z_BENCH_SAMPLE=1).
+    // repeated paints of the visible region, for profiling (Z_BENCH_SAMPLE=1)
     Csv window(outDir + "/timeline_grab_window.csv", "start_ns,end_ns,paints,mean_ms");
     const QRect visible(0, 0, std::min(1400, timeline->width()), timeline->height());
-    // Sampler timestamps use the application's clock.
+    // sampler timestamps use the application's clock
     const qint64 start = app.clock.nsecsElapsed();
     for (int i = 0; i < 300; ++i) timeline->grab(visible);
     const qint64 end = app.clock.nsecsElapsed();
@@ -822,11 +810,9 @@ int processThreadCount() {
 }
 #endif
 
-// Long session: playback, seeks, scrubs, edits with undo, parameter changes,
-// quality switches and autosaves in a loop, sampling resources every 30 s.
 void benchSoak(EditorHarness& h, const Projects& p, const QString& outDir) {
     const double minutes = qEnvironmentVariableIsSet("Z_SOAK_MINUTES") ? qEnvironmentVariable("Z_SOAK_MINUTES").toDouble() : 10.0;
-    Csv csv(outDir + "/soak.csv", "elapsed_s,cycles,private_mb,working_set_mb,handles,threads,cache_frames,max_ui_gap_ms,ui_gaps_over_100ms,exact,late,sync,deferred,watchdog");
+    Csv csv(outDir + "/soak.csv", "elapsed_s,cycles,private_mb,working_set_mb,handles,threads,cache_frames,max_ui_gap_ms,ui_gaps_over_100ms,exact,late,sync,deferred,held,clock_skips,missing,coalesced");
     std::mt19937 rng(99);
     QElapsedTimer total;
     total.start();
@@ -839,17 +825,17 @@ void benchSoak(EditorHarness& h, const Projects& p, const QString& outDir) {
         if (!h.openProject(useLarge ? p.large : (p.longClip.isEmpty() ? p.small : p.longClip))) break;
         const double length = std::max(5.0, Project::instance().getDuration() - 5.0);
         std::uniform_real_distribution<double> anywhere(0.0, length);
-        // Playback from a random position.
+        // playback from a random position
         h.scrub(anywhere(rng));
         h.togglePlayback();
         h.pump(4000);
         h.togglePlayback();
-        // Paused seeks.
+        // paused seeks
         for (int i = 0; i < 15; ++i) {
             h.scrub(anywhere(rng));
             h.pump(60);
         }
-        // Scrub drag on the ruler.
+        // scrub drag on the ruler
         Timeline* timeline = h.timeline();
         QPoint pos = h.rulerPoint(std::min(length, 2.0));
         QMouseEvent press(QEvent::MouseButtonPress, pos, timeline->mapToGlobal(pos), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -862,7 +848,7 @@ void benchSoak(EditorHarness& h, const Projects& p, const QString& outDir) {
         }
         QMouseEvent release(QEvent::MouseButtonRelease, pos, timeline->mapToGlobal(pos), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(timeline, &release);
-        // Edit + undo/redo, parameter change, quality switch.
+        // edit + undo/redo, parameter change, quality switch
         h.selectClip(0, 0);
         const auto& clip = Project::instance().getTracks()[0].clips[0];
         h.scrub(clip.timelineStart + clip.sourceDuration * 0.5);
@@ -906,27 +892,29 @@ void benchSoak(EditorHarness& h, const Projects& p, const QString& outDir) {
             const auto stats = h.previewStats();
             csv.row(total.elapsed() / 1000.0, cycles, privateMb, workingSetMb, static_cast<qint64>(handles), threads,
                 VideoEngine::instance().getCacheFrameCount(), maxGap, over100, stats.exact, stats.nearest,
-                stats.synchronous, stats.deferred, stats.watchdogDecodes);
-            h.startHeartbeat(); // per-interval UI gap statistics
+                stats.synchronous, stats.deferred, static_cast<qint64>(stats.held),
+                static_cast<qint64>(stats.skippedClock), stats.missing, static_cast<qint64>(stats.coalesced));
+            h.startHeartbeat(); // per-interval ui gap statistics
         }
     }
     h.stopHeartbeat();
 }
 
 
-// Full-length export through the real dialogs (settings dialog, file
-// dialog, progress, completion message) with the 21:57 source.
 void benchFullExport(EditorHarness& h, const Projects& p, const QString& outDir, const TimedApplication& app) {
     if (p.longClip.isEmpty() || !h.openProject(p.longClip)) return;
     Csv csv(outDir + "/full_export.csv", "encoder,output,seconds,frames_expected,dialogs");
     const QString encoderName = qEnvironmentVariable("Z_FULL_EXPORT_ENCODER", "nvenc");
     const int encoderValue = encoderName == "x264" ? static_cast<int>(ExportEncoder::X264) : static_cast<int>(ExportEncoder::Nvenc);
-    // Z_FULL_EXPORT_SECONDS: export only [60 s, 60 s + N) through the In/Out
-    // range option (quicker comparisons of the dialog path).
+    // Z_FULL_EXPORT_SECONDS: export only [60 s, 60 s + N) through the in/out
+    // range option (quicker comparisons of the dialog path)
     const double partialSeconds = qEnvironmentVariable("Z_FULL_EXPORT_SECONDS").toDouble();
     const QString output = outDir + QString("/full_export_%1%2.mp4").arg(encoderName,
         partialSeconds > 0.0 ? QString("_%1s").arg(partialSeconds) : QString());
-    QFile::remove(output);
+    if (QFileInfo::exists(output)) {
+        std::fprintf(stderr, "[editor_bench] Choose a new output folder; export already exists.\n");
+        return;
+    }
     h.setDialogHandler([&](QWidget* modal) {
         if (auto* fileDialog = qobject_cast<QFileDialog*>(modal)) {
             fileDialog->setDirectory(QFileInfo(output).absolutePath());
@@ -935,28 +923,19 @@ void benchFullExport(EditorHarness& h, const Projects& p, const QString& outDir,
             return true;
         }
         if (qobject_cast<QProgressDialog*>(modal)) return true;
-        if (auto* box = qobject_cast<QMessageBox*>(modal)) {
-            if (box->windowTitle() == "Export Complete") {
-                for (QAbstractButton* button : box->buttons()) {
-                    if (box->buttonRole(button) == QMessageBox::RejectRole) {
-                        button->click();
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
+        if (qobject_cast<QMessageBox*>(modal)) return false;
         if (auto* dialog = qobject_cast<QDialog*>(modal)) {
-            if (dialog->windowTitle() != "Export Video") return false;
-            for (QComboBox* combo : dialog->findChildren<QComboBox*>()) {
-                if (combo->itemText(0).startsWith("Auto")) combo->setCurrentIndex(combo->findData(encoderValue));
-                if (combo->itemText(0).startsWith("Source")) combo->setCurrentIndex(0);
-                if (combo->itemText(0).startsWith("Entire")) combo->setCurrentIndex(partialSeconds > 0.0 ? 1 : 0);
+            if (dialog->objectName() != "exportOptions") return false;
+            auto* encoder = dialog->findChild<QComboBox*>("exportEncoder");
+            auto* range = dialog->findChild<QComboBox*>("exportRange");
+            auto* preset = dialog->findChild<QComboBox*>("exportPreset");
+            if (!encoder || !range || !preset || (partialSeconds > 0.0 && range->count() < 2)) {
+                dialog->reject();
+                return true;
             }
-            for (QCheckBox* box : dialog->findChildren<QCheckBox*>()) {
-                if (box->text().contains("Audio")) box->setChecked(true);
-                if (box->text().contains("transparency")) box->setChecked(false);
-            }
+            preset->setCurrentIndex(preset->findData("match"));
+            encoder->setCurrentIndex(encoder->findData(encoderValue));
+            range->setCurrentIndex(partialSeconds > 0.0 ? 1 : 0);
             dialog->accept();
             return true;
         }
@@ -995,7 +974,7 @@ int main(int argc, char** argv) {
     TimedApplication app(argc, argv);
     if (!app.clock.isValid()) app.clock.start();
     AppLogging::install(); // same message handler and log file as the app
-    // Diagnostic stack sampling of the UI thread (attribution only).
+    // diagnostic stack sampling of the ui thread (attribution only)
     StackSampler sampler;
     const bool sampling = qEnvironmentVariableIntValue("Z_BENCH_SAMPLE") == 1;
     if (sampling && !sampler.start(&app.clock, &app.topEventStart)) {
@@ -1011,10 +990,13 @@ int main(int argc, char** argv) {
     QStringList scenarios;
     for (int i = 3; i < argc; ++i) scenarios << argv[i];
     auto wants = [&](const QString& name) { return scenarios.isEmpty() || scenarios.contains(name); };
-    const QString sourceVideo = qEnvironmentVariable("Z_BENCH_SOURCE_VIDEO",
-        "C:/Users/melon/Videos/2026-11-06 16-42-25.mp4");
+    const QString sourceVideo = qEnvironmentVariable("Z_BENCH_SOURCE_VIDEO");
 
     ThemeManager::instance().initialize(app);
+    // runs after the window is gone
+    struct EngineGuard {
+        ~EngineGuard() { shutdownEngines(); }
+    } engineGuard;
     MainWindow window;
     window.resize(1600, 900);
     window.setAttribute(Qt::WA_ShowWithoutActivating);
@@ -1076,7 +1058,7 @@ int main(int argc, char** argv) {
         Csv dialogs(outDir + "/dialogs.csv", "dialog");
         for (const QString& d : h.dialogLog()) dialogs.row(QString(d).replace(',', ';').replace('\n', ' '));
     }
-    // Leave without a save prompt: the benchmark projects are disposable.
+    // leave without a save prompt: the benchmark projects are disposable
     h.markSaved();
     std::printf("editor_bench done: %s\n", outDir.toStdString().c_str());
     return 0;

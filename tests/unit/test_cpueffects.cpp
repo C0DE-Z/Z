@@ -1,9 +1,7 @@
-// The optimised CPU effects (lookup tables, threading, vectorised loops) must
-// stay byte-identical to the original straightforward implementations, which
-// are kept here as the reference.
+// keep the scalar reference independent of the optimized paths
 #include "engine/cpueffects.h"
 #include <algorithm>
-#include <cassert>
+#include "test_checks.h"
 #include <cstdint>
 #include <iostream>
 #include <random>
@@ -92,8 +90,8 @@ int main() {
 
     std::mt19937 rng(1234);
     std::uniform_int_distribution<int> byte(0, 255);
-    // Sizes: tiny (single-threaded path), odd pixel counts, and a 720p frame
-    // (threaded path with a partial last block).
+    // sizes: tiny (single-threaded path), odd pixel counts, and a 720p frame
+    // (threaded path with a partial last block)
     for (const size_t pixels : {size_t{1}, size_t{7}, size_t{4099}, size_t{1280 * 720}}) {
         std::vector<uint8_t> current(pixels * 3), previous(pixels * 3);
         for (auto& v : current) v = static_cast<uint8_t>(byte(rng));
@@ -105,7 +103,7 @@ int main() {
                 auto actual = current;
                 referenceSmear(expected, previous, strength, 0.1, 0.25, luma);
                 CpuEffects::blendWithPreviousFrame(actual, previous, strength, 0.1, 0.25, luma);
-                assert(expected == actual);
+                Z_REQUIRE(expected == actual);
             }
         }
         for (const Op op : {Op::Xor, Op::Or, Op::And, Op::Xnor, Op::Nand}) {
@@ -115,7 +113,7 @@ int main() {
                     auto actual = current;
                     referenceBitwise(op, expected, previous, value, intensity);
                     optimisedBitwise(op, actual, previous, value, intensity);
-                    assert(expected == actual);
+                    Z_REQUIRE(expected == actual);
                 }
             }
         }

@@ -1,19 +1,6 @@
 #pragma once
 
-// Diagnostic sampling profiler for the editor benchmarks (Windows x64 only).
-//
-// A background thread suspends the UI thread about 1000 times per second,
-// walks its stack with the loaded modules' own unwind tables (.pdata), resumes
-// it and stores the raw return addresses. Nothing is symbolized in process;
-// tests/editor/symbolize_samples.py maps the addresses to functions offline.
-//
-// It is only used to attribute UI stalls (enable with Z_BENCH_SAMPLE=1); the
-// sampling costs a few percent of UI-thread time, so sampled runs are never
-// used for the headline measurements.
-//
-// While the UI thread is suspended the sampler must not allocate or take any
-// lock the UI thread might hold, so module and function lookups use tables
-// captured before sampling starts, and frames go into a stack buffer.
+// Z_BENCH_SAMPLE=1 adds sampling overhead. never lock or allocate while the ui thread is suspended
 
 #include <QElapsedTimer>
 #include <QFile>
@@ -36,8 +23,8 @@ class StackSampler {
 public:
     ~StackSampler() { stop(); }
 
-    // Call on the thread to sample. `clock` and `topEventStart` are read from
-    // the sampler thread; both must outlive the sampler.
+    // call on the thread to sample. `clock` and `topEventStart` are read from
+    // the sampler thread; both must outlive the sampler
     bool start(const QElapsedTimer* clock, const std::atomic<qint64>* topEventStart) {
 #ifdef Z_STACK_SAMPLER_AVAILABLE
         if (running.load()) return true;
@@ -139,8 +126,8 @@ private:
     };
 
     void refreshModules() {
-        // Samples are stored as raw addresses and attributed when written, so
-        // a module unloaded in between simply shows up as unknown.
+        // samples are stored as raw addresses and attributed when written, so
+        // a module unloaded in between simply shows up as unknown
         modules.clear();
         loadModules();
     }
@@ -213,9 +200,7 @@ private:
         HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         int sinceRefresh = 0;
         while (running.load()) {
-            // Pick up modules loaded since the last refresh (GPU drivers load
-            // late). Done while the UI thread runs: enumeration takes the
-            // loader lock.
+            // refresh late-loaded modules only while the ui thread is running
             if (++sinceRefresh >= 500) {
                 sinceRefresh = 0;
                 refreshModules();
@@ -251,7 +236,7 @@ private:
                 if (m < 0) break;
                 const RUNTIME_FUNCTION* function = functionFor(modules[m], context.Rip);
                 if (!function) {
-                    // Leaf function without unwind data: return address on top of the stack.
+                    // leaf function without unwind data: return address on top of the stack
                     context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
                     context.Rsp += 8;
                 } else {

@@ -10,22 +10,10 @@
 #include "core/project.h"
 #include "engine/detector.h"
 
-// Rasterizes clip masks. Preview, effect masking and export all go through
-// renderMask(), and the preview overlay/hit-testing use the same path
-// builders, so what is drawn while editing is what renders.
-//
-// Combination order is the list order. The first enabled mask combines with
-// an empty selection for Add/Difference and with a full selection for
-// Subtract/Intersect (so "Subtract" alone cuts a hole, as in After Effects).
-// Each mask is feathered, then inverted, then scaled by its opacity before it
-// is combined. Masks marked excludeRegion form a second group whose combined
-// area is removed from the result (or from the whole frame if no other masks
-// apply), so they block effects / punch holes in the clip.
+// start full for subtract or intersect, empty otherwise. subtract exclusions last
 class MaskGenerator {
 public:
-    // Feather and expansion values are pixels at this frame height. Masks
-    // scale with the output so a 6 px feather looks the same in a small
-    // preview and in a 4K export.
+    // feather and expansion use pixels at this reference height
     static constexpr double kReferenceHeight = 1080.0;
 
     struct Sample {
@@ -43,29 +31,43 @@ public:
 
     static Sample sample(const ClipMask& mask, double clipLocalTime);
     static QTransform transformFor(const Sample& sample, int width, int height);
-    // Shape in mask-local pixels (centre of the frame at the origin).
+    // shape in mask-local pixels (centre of the frame at the origin)
     static QPainterPath localPath(const ClipMask& mask, const Sample& sample, int width, int height);
-    // Final outline in raster pixels: transform plus expansion. Open or
-    // degenerate paths return an empty path (they select nothing).
+    // final outline in raster pixels: transform plus expansion. open or
+    // degenerate paths return an empty path (they select nothing)
     static QPainterPath outlinePath(const ClipMask& mask, const Sample& sample, int width, int height, double pixelScale);
     static bool coversArea(const ClipMask& mask, const Sample& sample);
 
-    // Mask raster size for a render target: the source's aspect ratio at the
-    // target's height. Sampling this through texture coordinates keeps mask
-    // geometry identical for any preview widget shape or export size.
+    // preserve the source aspect ratio at the target height
     static QSize rasterSize(int targetWidth, int targetHeight, int sourceWidth, int sourceHeight);
 
-    static bool appliesTo(const ClipMask& mask, const std::string& targetEffectId,
-        bool targetSourceClip, const std::string& targetPluginId);
+    // combine exclusions separately and subtract them last
+    struct Use {
+        const ClipMask* mask = nullptr;
+        bool exclude = false;
+    };
+    // clip masks (maskSourceClip) that cut the clip: cut-outs keep their
+    // area, "remove inside" masks are excluded
+    static std::vector<Use> clipUses(const std::vector<ClipMask>& masks);
+    // the masks an effect references, in mask-list order (the combination
+    // order). disabled, missing and clip masks do not limit effects
+    static std::vector<Use> effectUses(const std::vector<ClipMask>& masks, const std::vector<EffectMaskRef>& refs);
 
+    // rasterizes a selection (255 = selected). empty when nothing is used
+    static std::vector<uint8_t> renderSelection(int width, int height, const std::vector<Use>& uses,
+        double localTime, double pixelScale = 1.0);
+    // changes whenever the selection's raster would; 0 when nothing is used
+    static uint64_t selectionSignature(int width, int height, const std::vector<Use>& uses,
+        double localTime, double pixelScale = 1.0);
+
+    // every enabled mask of one kind as a single selection: effect masks
+    // (excludeRegion marks removal masks) or, with clipMasks, the clip masks
     static std::vector<uint8_t> renderMask(
         int width,
         int height,
         const std::vector<ClipMask>& masks,
         double clipLocalTime,
-        const std::string& targetEffectId = "",
-        bool targetSourceClip = false,
-        const std::string& targetPluginId = "",
+        bool clipMasks = false,
         double pixelScale = 1.0
     );
 
@@ -74,20 +76,24 @@ public:
         int height,
         const std::vector<ClipMask>& masks,
         double clipLocalTime,
-        const std::string& targetEffectId = "",
-        bool targetSourceClip = false,
-        const std::string& targetPluginId = "",
+        bool clipMasks = false,
         double pixelScale = 1.0
     );
+    // effects no longer pick masks by id here (use effectUses); keep an old
+    // effect-id argument from silently converting to `clipMasks`
+    static std::vector<uint8_t> renderMask(int, int, const std::vector<ClipMask>&, double, const char*, ...) = delete;
+    static uint64_t signature(int, int, const std::vector<ClipMask>&, double, const char*, ...) = delete;
 
+    // converts a bottom-up video contour to an editable polygon relative
+    // to its bounding box in the editor's top-down mask space
+    static std::vector<MaskPoint> subjectPath(const DetectionBox& box);
     static ClipMask createRectangleMask(const std::string& id, const std::string& name = "Mask 1");
     static ClipMask createEllipseMask(const std::string& id, const std::string& name = "Mask 1");
     static ClipMask createPolygonMask(const std::string& id, const std::vector<MaskPoint>& points, const std::string& name = "Mask 1");
-    // Converts a rectangle/ellipse into an equivalent editable path, keeping
-    // its transform, animation and settings.
+    // converts a rectangle/ellipse into an equivalent editable path, keeping
+    // its transform, animation and settings
     static void convertToPath(ClipMask& mask);
-    // Trace an editable polygon from a detected box. Uses GrabCut when OpenCV
-    // is available and falls back to the detector's guide or box rectangle.
+    // use GrabCut if available, otherwise the detector outline or box
     static std::vector<MaskPoint> traceObjectOutline(
         const DecodedVideoFrame& frame,
         const DetectionBox& box,

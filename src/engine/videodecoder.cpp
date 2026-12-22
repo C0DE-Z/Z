@@ -1,10 +1,14 @@
 #include "videodecoder.h"
+#include "engine/ffmpeglock.h"
+#include "engine/framepool.h"
+#include <chrono>
 #include <thread>
 #include "cpueffects.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <QDebug>
+#include <QString>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -15,6 +19,9 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 
+// sws_scale_frame is what runs swscale's slice threads. it showed up in ffmpeg 5.0
+#define Z_SWS_SLICE_THREADS (LIBSWSCALE_VERSION_INT >= AV_VERSION_INT(6, 1, 100))
+
 #ifndef AV_CH_LAYOUT_MONO
 #define AV_CH_LAYOUT_MONO 0x0000000000000004ULL
 #endif
@@ -24,10 +31,39 @@ extern "C" {
 
 namespace {
 constexpr int kMaxDecodedDimension = 8192;
-constexpr size_t kMaxDecodedPixels = 33'177'600; // 8K UHD; reject corrupt dimensions before allocation.
+constexpr size_t kMaxDecodedPixels = 33'177'600; // 8k uhd; reject corrupt dimensions before allocation
 constexpr size_t kMaxPreloadedAudioBytes = 128 * 1024 * 1024;
 constexpr size_t kMaxPreloadedAudioSamples = kMaxPreloadedAudioBytes / sizeof(float);
 constexpr int kMaxResampleFrameSamples = 262'144;
+
+int64_t steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int logicalCores() {
+    return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+}
+
+// every frame thread holds a picture, so only wide machines go past 8
+int decodeThreads() {
+    const int forced = qEnvironmentVariableIntValue("Z_DECODE_THREADS");
+    if (forced > 0) return forced;
+    const int cores = logicalCores();
+    if (cores >= 24) return 16;
+    if (cores >= 16) return 12;
+    return std::min(cores, 8);
+}
+
+// how many slice threads a decoder may use for colour conversion
+int convertThreadLimit() {
+#if Z_SWS_SLICE_THREADS
+    const int forced = qEnvironmentVariableIntValue("Z_CONVERT_THREADS");
+    return forced > 0 ? forced : std::clamp(logicalCores() / 2, 1, 8);
+#else
+    return 1;
+#endif
+}
 
 double datamoshPacketSample(const AVPacket* packet, uint64_t salt) {
     const uint64_t timestamp = static_cast<uint64_t>(packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts);
@@ -67,90 +103,54 @@ void VideoDecoder::setDatamoshing(bool enabled, double iDropProb, double pDupPro
         datamoshBaseKeyframeSeen = false;
         datamoshRepeatPacketsRemaining = 0;
         if (datamoshRepeatPacket) av_packet_unref(datamoshRepeatPacket);
-        hasReferenceFrame = false;
-        referenceFrameRgb.clear();
-        referenceFrameAlpha.clear();
-        referenceFrameHasAlpha = false;
+        clearReferenceLocked();
     }
 }
 
-bool VideoDecoder::hasActiveCpuEffects() const {
-    std::lock_guard<std::mutex> lock(decodeMutex);
-    return datamoshEnabled || opticalSmearEnabled || cpuXorEnabled || cpuOrEnabled ||
-        cpuAndEnabled || cpuXnorEnabled || cpuNandEnabled;
-}
-
 bool VideoDecoder::canUseAsyncFrameCache() const {
-    // Packet Datamosh is deterministic for a given proxy and settings, so its
-    // decoded output can safely travel from the worker to the preview cache.
-    // The legacy temporal RGB effects still depend on decoder-local history.
+    // packet datamosh is cacheable; temporal rgb effects depend on decoder history
     return asyncCacheAllowed.load(std::memory_order_acquire);
 }
 
-void VideoDecoder::refreshAsyncCacheAllowedLocked() {
-    asyncCacheAllowed.store(!opticalSmearEnabled && !cpuXorEnabled && !cpuOrEnabled &&
-        !cpuAndEnabled && !cpuXnorEnabled && !cpuNandEnabled, std::memory_order_release);
+void VideoDecoder::clearReferenceLocked() {
+    referenceFrameRgb.clear();
+    referenceSourceRgb.clear();
+    referenceFrameAlpha.clear();
+    referenceFrameHasAlpha = false;
+    referenceWidth = referenceHeight = 0;
+}
+
+void VideoDecoder::copyReferenceLocked(DecodedVideoFrame& out) const {
+    out.timestamp = lastDecodedTime;
+    out.width = referenceWidth;
+    out.height = referenceHeight;
+    out.rgbData = referenceFrameRgb;
+    if (captureBase) out.baseRgb = referenceSourceRgb;
+    else out.baseRgb.clear();
+    out.alphaData = referenceFrameAlpha;
+    out.hasAlpha = referenceFrameHasAlpha;
 }
 
 void VideoDecoder::setOpticalSmear(bool smearEnabled, double frameMerge, double frameSmear, double colorBleed, double lumaBias) {
     std::lock_guard<std::mutex> lock(decodeMutex);
+    if (opticalSmearEnabled != smearEnabled) clearReferenceLocked();
     opticalSmearEnabled = smearEnabled;
-    refreshAsyncCacheAllowedLocked();
+    asyncCacheAllowed.store(!smearEnabled, std::memory_order_release);
     mergeStrength = frameMerge;
     smearStrength = frameSmear;
     bleedStrength = colorBleed;
     lumaStrength = lumaBias;
 }
 
-void VideoDecoder::setCpuXor(bool xorEnabled, double xorValue, double intensity) {
-    std::lock_guard<std::mutex> lock(decodeMutex);
-    cpuXorEnabled = xorEnabled;
-    refreshAsyncCacheAllowedLocked();
-    this->cpuXorValue = xorValue;
-    this->cpuXorIntensity = intensity;
-}
-
-void VideoDecoder::setCpuOr(bool orEnabled, double orValue, double intensity) {
-    std::lock_guard<std::mutex> lock(decodeMutex);
-    cpuOrEnabled = orEnabled;
-    refreshAsyncCacheAllowedLocked();
-    this->cpuOrValue = orValue;
-    this->cpuOrIntensity = intensity;
-}
-
-void VideoDecoder::setCpuAnd(bool andEnabled, double andValue, double intensity) {
-    std::lock_guard<std::mutex> lock(decodeMutex);
-    cpuAndEnabled = andEnabled;
-    refreshAsyncCacheAllowedLocked();
-    this->cpuAndValue = andValue;
-    this->cpuAndIntensity = intensity;
-}
-
-void VideoDecoder::setCpuXnor(bool xnorEnabled, double xnorValue, double intensity) {
-    std::lock_guard<std::mutex> lock(decodeMutex);
-    cpuXnorEnabled = xnorEnabled;
-    refreshAsyncCacheAllowedLocked();
-    this->cpuXnorValue = xnorValue;
-    this->cpuXnorIntensity = intensity;
-}
-
-void VideoDecoder::setCpuNand(bool nandEnabled, double nandValue, double intensity) {
-    std::lock_guard<std::mutex> lock(decodeMutex);
-    cpuNandEnabled = nandEnabled;
-    refreshAsyncCacheAllowedLocked();
-    this->cpuNandValue = nandValue;
-    this->cpuNandIntensity = intensity;
-}
-
 void VideoDecoder::setCaptureBase(bool capture) {
     std::lock_guard<std::mutex> lock(decodeMutex);
+    // the last smear frame may have been decoded without its original pixels
+    if (capture && !captureBase && opticalSmearEnabled && referenceSourceRgb.empty()) clearReferenceLocked();
     captureBase = capture;
 }
 
 void VideoDecoder::setPlaybackQuality(int downscaleFactor) {
-    // Applied by the next decode (under decodeMutex). Changing the scaler
-    // here raced with a decode running on the worker thread, and taking the
-    // mutex made the UI wait for that whole decode (up to ~0.6 s at 4K).
+    // defer scaler changes to the next decode under decodeMutex
     requestedQualityScale.store(std::max(1, downscaleFactor), std::memory_order_release);
 }
 
@@ -158,15 +158,8 @@ void VideoDecoder::applyRequestedQualityLocked() {
     const int requested = requestedQualityScale.load(std::memory_order_acquire);
     if (playbackQualityScale == requested) return;
     playbackQualityScale = requested;
-    if (swsCtx) {
-        sws_freeContext(swsCtx);
-        swsCtx = nullptr;
-        colourAppliedTo = nullptr;
-    }
-    referenceFrameRgb.clear();
-    referenceFrameAlpha.clear();
-    referenceFrameHasAlpha = false;
-    hasReferenceFrame = false;
+    // the converter is rebuilt for the new output size on the next frame
+    clearReferenceLocked();
 }
 
 VideoDecoder::~VideoDecoder() {
@@ -177,52 +170,14 @@ VideoDecoder::~VideoDecoder() {
     av_frame_free(&swFrame);
 }
 
-bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool allowHardwareAcceleration) {
-    close();
-
-    if (!packet) {
-        packet = av_packet_alloc();
-    }
-    if (!datamoshRepeatPacket) {
-        datamoshRepeatPacket = av_packet_alloc();
-    }
-    if (!frame) {
-        frame = av_frame_alloc();
-    }
-    if (!swFrame) {
-        swFrame = av_frame_alloc();
-    }
-
-    if (!packet || !datamoshRepeatPacket || !frame || !swFrame) {
-        qWarning() << "FFmpeg: Failed to allocate decoder working frames/buffers";
-        return false;
-    }
-
+bool VideoDecoder::openStreams(bool probeOnly) {
+    std::unique_lock<std::recursive_mutex> openLock(FFmpegLock::openMutex());
+    // the file may have been replaced while the decoder slept, so nothing about its streams carries over
+    videoStreamIndex = -1;
     hwPixFmt = -1;
-    duration = 0.0;
-    width = 0;
-    height = 0;
-    fps = 0.0;
-    timeBase = 0.0;
-    streamStartTime = 0.0;
-    lastDecodedTime = -999.0;
-    lastPacketTime = -999.0;
-    datamoshBaseKeyframeSeen = false;
-    datamoshRepeatPacketsRemaining = 0;
-    av_packet_unref(datamoshRepeatPacket);
-    hasReferenceFrame = false;
-    referenceFrameRgb.clear();
-    referenceFrameAlpha.clear();
-    referenceFrameHasAlpha = false;
-    audioSamples.clear();
-    {
-        std::lock_guard<std::mutex> lock(audioShareMutex);
-        audioShared.reset();
-    }
-    audioPreloadSkipped = false;
-
-    if (avformat_open_input(&formatCtx, filePath.c_str(), nullptr, nullptr) != 0) {
-        qWarning() << "FFmpeg: Failed to open video file:" << QString::fromStdString(filePath);
+    packetEdits = false;
+    if (avformat_open_input(&formatCtx, openedPath.c_str(), nullptr, nullptr) != 0) {
+        qWarning() << "FFmpeg: Failed to open video file:" << QString::fromStdString(openedPath);
         return false;
     }
 
@@ -242,6 +197,11 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
         qWarning() << "FFmpeg: No video stream found. Treating as audio-only track.";
     } else {
         AVStream* stream = formatCtx->streams[videoStreamIndex];
+        // packet datamosh edits the stream itself: h264 in mp4 or mov, and no b frames to reorder
+        const QString demuxers = formatCtx->iformat && formatCtx->iformat->name
+            ? QString::fromLatin1(formatCtx->iformat->name) : QString();
+        packetEdits = demuxers.split(',', Qt::SkipEmptyParts).contains("mov") &&
+            stream->codecpar->codec_id == AV_CODEC_ID_H264 && stream->codecpar->video_delay <= 0;
         const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
         if (!codec) {
             qWarning() << "FFmpeg: Unsupported video codec";
@@ -258,12 +218,9 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
             return false;
         }
 
-        // Frame threads: measured on a 32-thread CPU, 8 threads decode 720p-4K
-        // H.264/HEVC within ~5% of "all cores" while using ~40% less memory
-        // (each thread keeps its own frame buffers). Z_DECODE_THREADS overrides.
-        const int logicalCores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-        const int threadOverride = qEnvironmentVariableIntValue("Z_DECODE_THREADS");
-        codecCtx->thread_count = threadOverride > 0 ? threadOverride : std::min(logicalCores, 8);
+        // a probe only wants to know the codec opens, so it skips the thread pool
+        codecCtx->thread_count = probeOnly ? 1 : decodeThreads();
+        converterThreads = convertThreadLimit();
         codecCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
         codecCtx->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
         codecCtx->err_recognition = 0; 
@@ -321,9 +278,7 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
                 for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
                     if (*p == dec->hwPixFmt) return *p;
                 }
-                // FFmpeg re-invokes this callback without the hardware format
-                // when hwaccel init fails (e.g. d3d11 setup error); fall back
-                // to a software format instead of failing every frame.
+                // FFmpeg can retry without a hardware format after hardware initialization fails
                 for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
                     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*p);
                     if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *p;
@@ -334,19 +289,14 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
             return true;
         };
 
-        // Hardware decoding here always copies frames back to system memory
-        // and converts NV12 on the CPU. Measured, that is 2-5x slower than
-        // threaded software decoding and uses about twice the memory, so it is
-        // only worth it where the CPU is the bottleneck: few cores and 1440p+
-        // footage. Z_DECODE_HW=1 forces it on, Z_DECODE_HW=0 off.
         const QByteArray hwOverride = qgetenv("Z_DECODE_HW");
         const bool largeFrames = static_cast<int64_t>(stream->codecpar->width) * stream->codecpar->height >=
             static_cast<int64_t>(2560) * 1440;
         const bool hardwareHelps = hwOverride.isEmpty()
-            ? (logicalCores < 8 && largeFrames)
+            ? (logicalCores() < 8 && largeFrames)
             : hwOverride != "0";
         bool hwEnabled = false;
-        if (allowHardwareAcceleration && hardwareHelps) {
+        if (hardwareAllowed && hardwareHelps && !probeOnly) {
             hwEnabled = tryEnableHwAccel(av_hwdevice_find_type_by_name("d3d11va"));
             if (!hwEnabled && codecSupportsHwAccel(codec->id)) {
                 hwEnabled = tryEnableHwAccel(av_hwdevice_find_type_by_name("cuda"));
@@ -364,6 +314,8 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
 
         width = codecCtx->width;
         height = codecCtx->height;
+        const auto* format = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(stream->codecpar->format));
+        alphaPossible = !format || (format->flags & (AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_HWACCEL));
         if (width < 2 || height < 2 || width > kMaxDecodedDimension || height > kMaxDecodedDimension ||
             static_cast<size_t>(width) > kMaxDecodedPixels / static_cast<size_t>(height)) {
             qWarning() << "FFmpeg: Video dimensions are unsupported or unsafe:" << width << "x" << height;
@@ -379,6 +331,9 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
         }
 
         fps = av_q2d(stream->avg_frame_rate);
+        const double rate = av_q2d(stream->r_frame_rate);
+        variableRate = rate > 0 && std::isfinite(rate) && fps > 0 && std::isfinite(fps) &&
+                       std::abs(fps - rate) > 0.001 * rate;
         if (fps <= 0.0 || !std::isfinite(fps)) {
             fps = av_q2d(stream->r_frame_rate);
         }
@@ -389,49 +344,149 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
 
     duration = formatCtx->duration / (double)AV_TIME_BASE;
 
+    int audioIndex = -1;
     for (unsigned int i = 0; i < formatCtx->nb_streams; i++) {
         if (formatCtx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            audioStreamIndex = i;
+            audioIndex = static_cast<int>(i);
             break;
         }
     }
+    audioStreamIndex = audioIndex;
 
-    if (audioStreamIndex != -1) {
-        AVStream* astream = formatCtx->streams[audioStreamIndex];
-        const AVCodec* acodec = avcodec_find_decoder(astream->codecpar->codec_id);
-        if (acodec) {
-            audioCodecCtx = avcodec_alloc_context3(acodec);
-            if (avcodec_parameters_to_context(audioCodecCtx, astream->codecpar) >= 0) {
-                if (avcodec_open2(audioCodecCtx, acodec, nullptr) >= 0) {
-                    AVChannelLayout out_layout;
-                    av_channel_layout_default(&out_layout, 2); 
+    return true;
+}
 
-                    AVChannelLayout in_layout = astream->codecpar->ch_layout;
-                    if (in_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
-                        av_channel_layout_default(&in_layout, in_layout.nb_channels > 0 ? in_layout.nb_channels : 2);
-                    }
+void VideoDecoder::releaseStreamsLocked() {
+    haveInterval = false;
+    if (following) av_frame_unref(following);
+    if (frame) av_frame_unref(frame);
+    if (swFrame) av_frame_unref(swFrame);
+    if (packet) av_packet_unref(packet);
+    if (datamoshRepeatPacket) av_packet_unref(datamoshRepeatPacket);
+    datamoshRepeatPacketsRemaining = 0;
+    datamoshBaseKeyframeSeen = false;
+    sws_freeContext(swsCtx);
+    swsCtx = nullptr;
+    colourAppliedTo = nullptr;
+    converter = {};
+    rgbaScratch = {};
+    if (hwDeviceCtx) av_buffer_unref(&hwDeviceCtx);
+    if (codecCtx) avcodec_free_context(&codecCtx);
+    if (formatCtx) avformat_close_input(&formatCtx);
+    // the next frame starts with a seek, like any other jump
+    lastDecodedTime = -999.0;
+    lastPacketTime = -999.0;
+    clearReferenceLocked();
+    awake.store(false, std::memory_order_release);
+}
 
-                    swrCtx = nullptr;
-                    int err = swr_alloc_set_opts2(
-                        &swrCtx,
-                        &out_layout, AV_SAMPLE_FMT_FLT, 44100,
-                        &in_layout, static_cast<AVSampleFormat>(astream->codecpar->format), astream->codecpar->sample_rate,
-                        0, nullptr
-                    );
-                    if (err < 0 || !swrCtx) {
-                        qWarning() << "FFmpeg: Failed to allocate SwrContext:" << err;
-                        swrCtx = nullptr;
-                    } else {
-                        if (swr_init(swrCtx) < 0) {
-                            qWarning() << "FFmpeg: Failed to initialize SwrContext";
-                            swr_free(&swrCtx);
-                            swrCtx = nullptr;
-                        }
-                    }
-                }
-            }
-        }
+void VideoDecoder::sleep(int minimumIdleMs) {
+    std::lock_guard<std::mutex> lock(decodeMutex);
+    if (asleep || openedPath.empty() || !formatCtx) return;
+    // it may have been picked up again while the caller was waiting for the lock
+    if (minimumIdleMs > 0 && steadyMs() - lastUsed.load(std::memory_order_relaxed) < minimumIdleMs) return;
+    releaseStreamsLocked();
+    asleep = true;
+}
+
+void VideoDecoder::markUsed() {
+    lastUsed.store(steadyMs(), std::memory_order_relaxed);
+}
+
+void VideoDecoder::warm() {
+    std::lock_guard<std::mutex> lock(decodeMutex);
+    if (!asleep || openedPath.empty()) return;
+    lastUsed.store(steadyMs(), std::memory_order_relaxed);
+    wakeLocked();
+}
+
+bool VideoDecoder::wakeLocked() {
+    // one attempt. a source that has gone missing fails every decode after this without touching the disk again
+    asleep = false;
+    const int videoStream = videoStreamIndex;
+    if (!openStreams(false)) {
+        releaseStreamsLocked();
+        // still a video source, just one with nothing behind it. -1 would make it look
+        // like an audio only file, and those decode to black instead of failing
+        videoStreamIndex = videoStream;
+        return false;
     }
+    awake.store(true, std::memory_order_release);
+    return true;
+}
+
+bool VideoDecoder::probeFile(const std::string& filePath, bool allowHardwareAcceleration) {
+    close();
+    if (!allocateWorkingBuffers()) return false;
+    openedPath = filePath;
+    hardwareAllowed = allowHardwareAcceleration;
+    if (!openStreams(true)) {
+        close();
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(decodeMutex);
+    releaseStreamsLocked();
+    asleep = true;
+    return true;
+}
+
+std::shared_ptr<VideoDecoder> VideoDecoder::cloneAsleep(bool allowHardwareAcceleration) const {
+    if (openedPath.empty()) return nullptr;
+    auto clone = std::make_shared<VideoDecoder>();
+    clone->openedPath = openedPath;
+    clone->hardwareAllowed = allowHardwareAcceleration;
+    clone->videoStreamIndex = videoStreamIndex;
+    clone->audioStreamIndex = audioStreamIndex;
+    clone->duration = duration;
+    clone->width = width;
+    clone->height = height;
+    clone->alphaPossible.store(alphaPossible.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    clone->fps = fps;
+    clone->variableRate = variableRate;
+    clone->packetEdits = packetEdits;
+    clone->timeBase = timeBase;
+    clone->streamStartTime = streamStartTime;
+    clone->requestedQualityScale.store(requestedQualityScale.load(std::memory_order_acquire), std::memory_order_release);
+    clone->converterThreads = converterThreads;
+    clone->asleep = true;
+    return clone;
+}
+
+bool VideoDecoder::allocateWorkingBuffers() {
+    if (!packet) packet = av_packet_alloc();
+    if (!datamoshRepeatPacket) datamoshRepeatPacket = av_packet_alloc();
+    if (!frame) frame = av_frame_alloc();
+    if (!swFrame) swFrame = av_frame_alloc();
+    if (packet && datamoshRepeatPacket && frame && swFrame) return true;
+    qWarning() << "FFmpeg: Failed to allocate decoder working frames/buffers";
+    return false;
+}
+
+bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool allowHardwareAcceleration) {
+    close();
+    if (!allocateWorkingBuffers()) return false;
+
+    hwPixFmt = -1;
+    duration = 0.0;
+    width = 0;
+    height = 0;
+    fps = 0.0;
+    timeBase = 0.0;
+    streamStartTime = 0.0;
+    lastDecodedTime = -999.0;
+    lastPacketTime = -999.0;
+    datamoshBaseKeyframeSeen = false;
+    datamoshRepeatPacketsRemaining = 0;
+    av_packet_unref(datamoshRepeatPacket);
+    clearReferenceLocked();
+
+    openedPath = filePath;
+    hardwareAllowed = allowHardwareAcceleration;
+    if (!openStreams(false)) {
+        openedPath.clear();
+        return false;
+    }
+    awake.store(true, std::memory_order_release);
 
     if (preloadAudio && audioStreamIndex != -1) {
         const double maximumPreloadSeconds = static_cast<double>(kMaxPreloadedAudioSamples) / (44100.0 * 2.0);
@@ -447,7 +502,16 @@ bool VideoDecoder::openFile(const std::string& filePath, bool preloadAudio, bool
     return true;
 }
 
+std::unique_ptr<VideoDecoder> VideoDecoder::openPreviewShadow() const {
+    if (openedPath.empty()) return {};
+    auto shadow = std::make_unique<VideoDecoder>();
+    if (!shadow->openFile(openedPath, false)) return {};
+    shadow->setPlaybackQuality(requestedQualityScale.load(std::memory_order_acquire));
+    return shadow;
+}
+
 void VideoDecoder::preDecodeAudio(const std::string& filePath) {
+    std::unique_lock<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     AVFormatContext* aFormatCtx = nullptr;
     if (avformat_open_input(&aFormatCtx, filePath.c_str(), nullptr, nullptr) != 0) return;
 
@@ -490,6 +554,7 @@ void VideoDecoder::preDecodeAudio(const std::string& filePath) {
     if (avcodec_open2(guard.aCodecCtx, aCodec, nullptr) < 0) {
         return;
     }
+    openLock.unlock();
 
     guard.audioPacket = av_packet_alloc();
     guard.audioFrame = av_frame_alloc();
@@ -547,10 +612,16 @@ void VideoDecoder::preDecodeAudio(const std::string& filePath) {
         av_seek_frame(formatCtx, -1, 0, AVSEEK_FLAG_BACKWARD);
     }
     if (codecCtx) avcodec_flush_buffers(codecCtx);
-    if (audioCodecCtx) avcodec_flush_buffers(audioCodecCtx);
 }
 
 void VideoDecoder::close() {
+    openedPath.clear();
+    asleep = false;
+    awake.store(false, std::memory_order_release);
+    indexedScan = false;
+    variableRate = false;
+    haveInterval = false;
+    av_frame_free(&following);
     if (frame) {
         av_frame_free(&frame);
         frame = nullptr;
@@ -567,12 +638,12 @@ void VideoDecoder::close() {
         av_packet_free(&datamoshRepeatPacket);
         datamoshRepeatPacket = nullptr;
     }
-    if (audioCodecCtx) {
-        avcodec_free_context(&audioCodecCtx);
-        audioCodecCtx = nullptr;
-    }
     audioStreamIndex = -1;
-    audioSamples.clear();
+    {
+        std::lock_guard<std::mutex> lock(audioShareMutex);
+        audioShared.reset();
+        audioSamples.clear();
+    }
     audioPreloadSkipped = false;
 
     if (swsCtx) {
@@ -580,13 +651,12 @@ void VideoDecoder::close() {
         swsCtx = nullptr;
         colourAppliedTo = nullptr;
     }
+    converter = {};
+    av_frame_free(&convertTarget);
+    rgbaScratch = {};
     if (hwDeviceCtx) {
         av_buffer_unref(&hwDeviceCtx);
         hwDeviceCtx = nullptr;
-    }
-    if (swrCtx) {
-        swr_free(&swrCtx);
-        swrCtx = nullptr;
     }
     if (codecCtx) {
         avcodec_free_context(&codecCtx);
@@ -608,11 +678,7 @@ void VideoDecoder::close() {
     lastPacketTime = -999.0;
     datamoshBaseKeyframeSeen = false;
     datamoshRepeatPacketsRemaining = 0;
-    hasReferenceFrame = false;
-    referenceFrameRgb.clear();
-    referenceFrameAlpha.clear();
-    referenceFrameHasAlpha = false;
-    formatLogged = false;
+    clearReferenceLocked();
     colourLogged = false;
     colourAppliedTo = nullptr;
 }
@@ -644,10 +710,58 @@ std::shared_ptr<const std::vector<float>> VideoDecoder::sharedAudioSamples() {
     return audioShared;
 }
 
+bool VideoDecoder::indexFrames(double start, double end, std::vector<double>& times,
+                               const std::function<bool()>& cancelled) {
+    std::lock_guard<std::mutex> lock(decodeMutex);
+    times.clear();
+    if (asleep && !wakeLocked()) return false;
+    if (!codecCtx || !sequentialScan || videoStreamIndex < 0 || !seekTo(start)) return false;
+    lastDecodedTime = -999.0;
+    clearReferenceLocked();
+    indexedScan = true;
+    bool finished = false;
+    while (!finished) {
+        if (cancelled && cancelled()) return false;
+        const int read = av_read_frame(formatCtx, packet);
+        if (read < 0 && read != AVERROR_EOF) return false;
+        if (read >= 0 && packet->stream_index != videoStreamIndex) {
+            av_packet_unref(packet);
+            continue;
+        }
+        const int sent = avcodec_send_packet(codecCtx, read < 0 ? nullptr : packet);
+        av_packet_unref(packet);
+        if (sent < 0) return false;
+        for (;;) {
+            const int got = avcodec_receive_frame(codecCtx, frame);
+            if (got == AVERROR_EOF || got == AVERROR(EAGAIN)) break;
+            if (got < 0) return false;
+            const auto pts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
+            if (pts == AV_NOPTS_VALUE) return false;
+            const double t = pts * timeBase - streamStartTime;
+            if (t >= end - 1e-8) { finished = true; break; }
+            if (t < start - 1e-8) continue;
+            // never collapse duplicate/ambiguous presentation timestamps
+            if (!times.empty() && t <= times.back()) return false;
+            times.push_back(t);
+        }
+        if (read < 0) break;
+    }
+    return !times.empty();
+}
+
+double VideoDecoder::frameBefore(double exclusiveEnd) const {
+    // a reverse sample ends at this boundary, unlike a forward sample which
+    // starts there. nominal-rate lookups must also clear the cache's pts slack
+    if (!(exclusiveEnd > 0.0)) return 0.0;
+    if (variableRate || !(fps > 0.0)) return std::max(0.0, exclusiveEnd - 1e-8);
+    const double frames = std::ceil(exclusiveEnd * fps - 1e-8);
+    return std::max(0.0, (frames - 1.0) / fps);
+}
+
 bool VideoDecoder::canDecodeWithoutSeek(double timestamp) const {
     std::lock_guard<std::mutex> lock(decodeMutex);
-    // Mirrors the needSeek test in decodeFrameAt (the reference-frame
-    // shortcut for CPU effects aside).
+    // mirrors the needSeek test in decodeFrameAt (the reference-frame
+    // shortcut for cpu effects aside)
     const double frameDur = (fps > 0.0) ? (1.0 / fps) : 0.033333;
     return lastDecodedTime >= 0.0 && timestamp >= lastDecodedTime + frameDur - 0.0005 &&
         timestamp < lastDecodedTime + 0.5;
@@ -658,47 +772,52 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
     std::lock_guard<std::mutex> decodeLock(decodeMutex);
     applyRequestedQualityLocked();
     endOfStream = false;
+    outFrame.presentationEnd = -1.0;
 
     if (videoStreamIndex == -1) {
         outFrame.timestamp = timestamp;
         outFrame.width = 1280 / playbackQualityScale;
         outFrame.height = 720 / playbackQualityScale;
         outFrame.rgbData.assign(outFrame.width * outFrame.height * 3, 0);
+        outFrame.baseRgb.clear();
+        outFrame.alphaData.clear();
+        outFrame.hasAlpha = false;
         return true;
     }
 
+    lastUsed.store(steadyMs(), std::memory_order_relaxed);
+    if (asleep && !wakeLocked()) return false;
     if (!formatCtx || !codecCtx) return false;
 
-    timestamp = std::clamp(timestamp, 0.0, duration);
+    if (variableRate && !indexedScan && !sequentialScan && !datamoshEnabled && canUseAsyncFrameCache()) {
+        return decodeInterval(std::max(0.0, timestamp), outFrame, cancelled);
+    }
+    if (haveInterval) {
+        haveInterval = false;
+        av_frame_unref(following);
+        lastDecodedTime = -999.0;
+    }
+
+    // vfr headers may underreport the final presentation time. do not clamp
+    // a position verified by decoded pts to an earlier nominal duration
+    if (!indexedScan) timestamp = std::clamp(timestamp, 0.0, duration);
 
     const double frameDur = (fps > 0.0) ? (1.0 / fps) : 0.033333;
 
     if (lastDecodedTime >= 0.0 && !referenceFrameRgb.empty()) {
         if (timestamp >= (lastDecodedTime - 0.0005) && timestamp < (lastDecodedTime + frameDur - 0.0005)) {
-            outFrame.timestamp = lastDecodedTime;
-            outFrame.width = width / playbackQualityScale;
-            outFrame.height = height / playbackQualityScale;
-            outFrame.rgbData = referenceFrameRgb;
-            outFrame.alphaData = referenceFrameAlpha;
-            outFrame.hasAlpha = referenceFrameHasAlpha;
+            copyReferenceLocked(outFrame);
             return true;
         }
     }
 
-    // Reading forward only yields frames after the last one returned. A
-    // request for that same frame again (re-render, quality change, a result
-    // the caller discarded) therefore needs a seek; reading on would return
-    // the *next* frame - an off-by-one that showed and cached the wrong frame.
+    // repeating a frame needs a seek: a forward read would return its successor
     bool needSeek = (lastDecodedTime < 0.0) ||
-        (timestamp < lastDecodedTime + frameDur - 0.0005) ||
+        (indexedScan ? timestamp <= lastDecodedTime : timestamp < lastDecodedTime + frameDur - 0.0005) ||
         (timestamp >= lastDecodedTime + (sequentialScan ? 1.25 : 0.5));
 
     if (needSeek) {
-        // A normal seek begins at the closest keyframe. For an I-frame mosh
-        // that keyframe must be *dropped* against an earlier decoded GOP, not
-        // used as a clean bootstrap, otherwise the visual break is delayed
-        // until the following GOP. Two seconds safely crosses our one-second
-        // proxy GOP at common 24/30/60 fps rates.
+        // start in the preceding gop so dropping the target keyframe leaves a valid reference
         const double seekTimestamp = datamoshEnabled && iFrameDropProb >= 0.5
             ? std::max(0.0, timestamp - 2.0)
             : timestamp;
@@ -707,23 +826,14 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
         }
         lastDecodedTime = -999.0;
         lastPacketTime = -999.0;
-        hasReferenceFrame = false;
-        referenceFrameRgb.clear();
-        referenceFrameAlpha.clear();
-        referenceFrameHasAlpha = false;
+        clearReferenceLocked();
     }
 
     int maxPackets = 20000;
     while (maxPackets-- > 0) {
         if (cancelled && cancelled()) {
-            // Frames skipped so far advanced lastDecodedTime past the frame
-            // held as reference, so the reference no longer matches the
-            // decoder position; drop it (as a seek does) so it can't be
-            // returned for the wrong time.
-            referenceFrameRgb.clear();
-            referenceFrameAlpha.clear();
-            referenceFrameHasAlpha = false;
-            hasReferenceFrame = false;
+            // skipped frames leave the saved reference behind the decoder position
+            clearReferenceLocked();
             return false;
         }
         bool isRepeatedDatamoshPacket = false;
@@ -754,9 +864,7 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
             bool dropPacket = false;
             if (datamoshEnabled && !isRepeatedDatamoshPacket) {
                 if (isKeyframe) {
-                    // Always keep the first keyframe after a seek. It is the
-                    // decoder's reference canvas; subsequent I-frame removal
-                    // is what makes later P-frame motion leak across GOPs.
+                    // keep the first keyframe after seeking to seed prediction
                     if (datamoshBaseKeyframeSeen) {
                         dropPacket = iFrameDropProb >= 0.5;
                     } else {
@@ -786,7 +894,7 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
         }
 
         while (avcodec_receive_frame(codecCtx, frame) >= 0) {
-            // Read PTS from the coded frame before HW transfer — sw frames can lose timestamps.
+            // read pts from the coded frame before hw transfer — sw frames can lose timestamps
             int64_t pts = frame->best_effort_timestamp;
             if (pts == AV_NOPTS_VALUE) {
                 pts = frame->pts;
@@ -816,158 +924,246 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
                 framePts = lastDecodedTime + frameDur;
                 hasValidPts = true;
             } else {
-                // After a seek with no timing info, keep decoding until we get a usable timestamp.
+                // after a seek with no timing info, keep decoding until we get a usable timestamp
                 continue;
             }
 
-            // Skip frames that end at or before the requested time (still before the cut/target).
-            if (framePts + frameDur <= timestamp + 0.0001 && framePts < timestamp - 0.0005) {
+            // skip frames that end at or before the requested time (still before the cut/target)
+            if (indexedScan ? framePts < timestamp - 1e-8 :
+                (framePts + frameDur <= timestamp + 0.0001 && framePts < timestamp - 0.0005)) {
                 lastDecodedTime = framePts;
                 continue;
             }
 
-            int outWidth = std::max(2, ((width / playbackQualityScale) / 2) * 2);
-            int outHeight = std::max(2, ((height / playbackQualityScale) / 2) * 2);
-            if (static_cast<size_t>(outWidth) > kMaxDecodedPixels / static_cast<size_t>(outHeight)) {
-                qWarning() << "FFmpeg: Scaled frame is too large to decode safely.";
-                return false;
-            }
-
-            // Ask FFmpeg's descriptor instead of maintaining a partial list of
-            // formats. This covers new packed, planar, and high-bit-depth YUVA
-            // formats (including the formats commonly produced by ProRes).
-            const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(
-                static_cast<AVPixelFormat>(activeFrame->format));
-            const bool sourceHasAlpha = descriptor && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA);
-
-            if (!formatLogged) {
-                formatLogged = true;
-                const char* formatName = av_get_pix_fmt_name((AVPixelFormat)activeFrame->format);
-                qDebug() << "[VideoDecoder] Format:" << activeFrame->format
-                         << "(" << (formatName ? formatName : "unknown") << ")"
-                         << "dimensions:" << outWidth << "x" << outHeight
-                         << "hasAlpha:" << sourceHasAlpha;
-            }
-
-            const AVPixelFormat targetFmt = sourceHasAlpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
-            swsCtx = sws_getCachedContext(
-                swsCtx,
-                width, height, (AVPixelFormat)activeFrame->format,
-                outWidth, outHeight, targetFmt,
-                SWS_BILINEAR, nullptr, nullptr, nullptr
-            );
-            if (!swsCtx) {
-                qDebug() << "VideoEngine Trace: swsCtx is NULL! Crash imminent.";
-                return false;
-            }
-            applyColourInterpretation(activeFrame);
-            outFrame.timestamp = framePts;
-            outFrame.width = outWidth;
-            outFrame.height = outHeight;
-            outFrame.hasAlpha = sourceHasAlpha;
-            outFrame.alphaData.clear();
-
-            if (sourceHasAlpha) {
-                const size_t rgbaSize = static_cast<size_t>(outWidth) * static_cast<size_t>(outHeight) * 4;
-                std::vector<uint8_t> rgbaData(rgbaSize);
-                uint8_t* dest[4] = { rgbaData.data(), nullptr, nullptr, nullptr };
-                int linesize[4] = { outWidth * 4, 0, 0, 0 };
-                dest[0] += linesize[0] * (outFrame.height - 1);
-                linesize[0] = -linesize[0];
-                sws_scale(swsCtx, activeFrame->data, activeFrame->linesize, 0, height, dest, linesize);
-
-                const size_t rgbSize = static_cast<size_t>(outWidth) * static_cast<size_t>(outHeight) * 3;
-                const size_t totalPixels = static_cast<size_t>(outWidth) * static_cast<size_t>(outHeight);
-                if (outFrame.rgbData.size() != rgbSize) {
-                    outFrame.rgbData.resize(rgbSize);
-                }
-                outFrame.alphaData.resize(totalPixels);
-                for (size_t i = 0; i < totalPixels; ++i) {
-                    outFrame.rgbData[i * 3 + 0] = rgbaData[i * 4 + 0];
-                    outFrame.rgbData[i * 3 + 1] = rgbaData[i * 4 + 1];
-                    outFrame.rgbData[i * 3 + 2] = rgbaData[i * 4 + 2];
-                    outFrame.alphaData[i] = rgbaData[i * 4 + 3];
-                }
-            } else {
-                const size_t rgbSize = static_cast<size_t>(outWidth) * static_cast<size_t>(outHeight) * 3;
-                if (outFrame.rgbData.size() != rgbSize) {
-                    outFrame.rgbData.resize(rgbSize);
-                }
-                uint8_t* dest[4] = { outFrame.rgbData.data(), nullptr, nullptr, nullptr };
-                int linesize[4] = { outWidth * 3, 0, 0, 0 };
-                dest[0] += linesize[0] * (outFrame.height - 1);
-                linesize[0] = -linesize[0];
-                sws_scale(swsCtx, activeFrame->data, activeFrame->linesize, 0, height, dest, linesize);
-                outFrame.alphaData.clear();
-                outFrame.hasAlpha = false;
-            }
-
-            if (captureBase && (opticalSmearEnabled || cpuXorEnabled || cpuOrEnabled ||
-                    cpuAndEnabled || cpuXnorEnabled || cpuNandEnabled)) {
-                outFrame.baseRgb = outFrame.rgbData;
-            } else {
-                outFrame.baseRgb.clear();
-            }
-            if (opticalSmearEnabled && !referenceFrameRgb.empty()) {
-                CpuEffects::blendWithPreviousFrame(outFrame.rgbData, referenceFrameRgb, mergeStrength, smearStrength, bleedStrength, lumaStrength);
-            }
-            if (cpuXorEnabled && !referenceFrameRgb.empty()) {
-                CpuEffects::cpuXorWithPreviousFrame(outFrame.rgbData, referenceFrameRgb, cpuXorValue, cpuXorIntensity);
-            }
-            if (cpuOrEnabled && !referenceFrameRgb.empty()) {
-                CpuEffects::cpuOrWithPreviousFrame(outFrame.rgbData, referenceFrameRgb, cpuOrValue, cpuOrIntensity);
-            }
-            if (cpuAndEnabled && !referenceFrameRgb.empty()) {
-                CpuEffects::cpuAndWithPreviousFrame(outFrame.rgbData, referenceFrameRgb, cpuAndValue, cpuAndIntensity);
-            }
-            if (cpuXnorEnabled && !referenceFrameRgb.empty()) {
-                CpuEffects::cpuXnorWithPreviousFrame(outFrame.rgbData, referenceFrameRgb, cpuXnorValue, cpuXnorIntensity);
-            }
-            if (cpuNandEnabled && !referenceFrameRgb.empty()) {
-                CpuEffects::cpuNandWithPreviousFrame(outFrame.rgbData, referenceFrameRgb, cpuNandValue, cpuNandIntensity);
-            }
-
-            // Keeping a second RGB copy costs ~24 MB per 4K frame. It is only
-            // needed by temporal/CPU effects; ordinary playback relies on the
-            // engine cache instead.
-            const bool needsReferenceFrame = opticalSmearEnabled ||
-                cpuXorEnabled || cpuOrEnabled || cpuAndEnabled || cpuXnorEnabled || cpuNandEnabled;
-            if (needsReferenceFrame) {
-                referenceFrameRgb = outFrame.rgbData;
-                referenceFrameAlpha = outFrame.alphaData;
-                referenceFrameHasAlpha = outFrame.hasAlpha;
-                hasReferenceFrame = true;
-            } else {
-                referenceFrameRgb.clear();
-                referenceFrameAlpha.clear();
-                referenceFrameHasAlpha = false;
-                hasReferenceFrame = false;
-            }
-            lastDecodedTime = framePts;
-            return true;
+            return convertFrame(activeFrame, framePts, outFrame);
         }
 
         if (readRet < 0) {
-            // No frame at or after the request before the end of the stream.
-            // Containers often declare a duration a frame or two past the last
-            // displayable frame (e.g. a final packet flagged discard).
+            // container duration can extend past the last displayable frame
             endOfStream = true;
             break;
         }
     }
 
-    if (hasReferenceFrame && !referenceFrameRgb.empty() && lastDecodedTime >= timestamp - frameDur) {
-        outFrame.timestamp = lastDecodedTime;
-        outFrame.width = width / playbackQualityScale;
-        outFrame.height = height / playbackQualityScale;
-        outFrame.rgbData = referenceFrameRgb;
-        outFrame.baseRgb.clear();
-        outFrame.alphaData = referenceFrameAlpha;
-        outFrame.hasAlpha = referenceFrameHasAlpha;
+    if (!referenceFrameRgb.empty() && lastDecodedTime >= timestamp - frameDur) {
+        copyReferenceLocked(outFrame);
         return true;
     }
 
     return false;
+}
+
+bool VideoDecoder::decodeInterval(double time, DecodedVideoFrame& out, const std::function<bool()>& cancelled) {
+    constexpr double epsilon = 1e-9;
+    if (!following) following = av_frame_alloc();
+    if (!following || (cancelled && cancelled())) return false;
+    const auto ptsOf = [&](const AVFrame* picture) {
+        const auto pts = picture->best_effort_timestamp != AV_NOPTS_VALUE ? picture->best_effort_timestamp : picture->pts;
+        return pts == AV_NOPTS_VALUE ? std::numeric_limits<double>::quiet_NaN() : pts * timeBase - streamStartTime;
+    };
+    auto receive = [&](AVFrame* dest) -> int {
+        for (int packets = 0; packets < 20000; ++packets) {
+            if (cancelled && cancelled()) return AVERROR_EXIT;
+            const int result = avcodec_receive_frame(codecCtx, dest);
+            if (result != AVERROR(EAGAIN)) return result;
+            const int read = av_read_frame(formatCtx, packet);
+            if (read == AVERROR_EOF) {
+                const int sent = avcodec_send_packet(codecCtx, nullptr);
+                if (sent < 0 && sent != AVERROR_EOF) return sent;
+            } else if (read < 0) {
+                return read;
+            } else {
+                const int sent = packet->stream_index == videoStreamIndex ? avcodec_send_packet(codecCtx, packet) : 0;
+                av_packet_unref(packet);
+                if (sent < 0) return sent;
+            }
+        }
+        return AVERROR_INVALIDDATA;
+    };
+
+    const bool seek = !haveInterval || time < lastDecodedTime - epsilon || time >= intervalEnd + 0.5;
+    if (seek || time >= intervalEnd - epsilon) {
+        haveInterval = false;
+        if (seek) {
+            av_frame_unref(following);
+            if (!seekTo(time) || receive(frame) != 0) return false;
+        } else if (following->buf[0]) {
+            av_frame_unref(frame);
+            av_frame_move_ref(frame, following);
+        } else {
+            endOfStream = true;
+            return false;
+        }
+        // compare in presentation order. packet durations can follow dts rather than pts with B frames
+        for (;;) {
+            const double start = ptsOf(frame);
+            if (!std::isfinite(start) || start > time + epsilon) return false;
+            const int result = receive(following);
+            if (result == AVERROR_EOF) {
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+                const double tail = frame->duration * timeBase;
+#else
+                const double tail = frame->pkt_duration * timeBase;
+#endif
+                intervalEnd = start + (tail > 0 ? tail : 1.0 / fps);
+                if (time >= intervalEnd - epsilon) {
+                    endOfStream = true;
+                    return false;
+                }
+            } else if (result == 0) {
+                intervalEnd = ptsOf(following);
+                if (!std::isfinite(intervalEnd)) return false;
+                if (time >= intervalEnd - epsilon) {
+                    av_frame_unref(frame);
+                    av_frame_move_ref(frame, following);
+                    continue;
+                }
+            } else {
+                return false;
+            }
+            lastDecodedTime = start;
+            haveInterval = true;
+            break;
+        }
+    }
+    if (cancelled && cancelled()) return false;
+    AVFrame* pixels = frame;
+    if (frame->format == hwPixFmt) {
+        av_frame_unref(swFrame);
+        if (av_hwframe_transfer_data(swFrame, frame, 0) < 0) return false;
+        av_frame_copy_props(swFrame, frame);
+        pixels = swFrame;
+    }
+    out.presentationEnd = intervalEnd;
+    return convertFrame(pixels, lastDecodedTime, out);
+}
+
+bool VideoDecoder::prepareConverter(const AVFrame* source, int outWidth, int outHeight, int format) {
+    // size the converter from the frame itself. streams can change resolution midway
+    // slice threads lose to their own wakeups on small pictures
+    const bool large = static_cast<int64_t>(source->width) * source->height >= 640 * 360;
+    const ConverterSetup wanted{source->width, source->height, source->format, outWidth, outHeight, format,
+                                large ? converterThreads : 1};
+    if (swsCtx && converter == wanted) return true;
+    sws_freeContext(swsCtx);
+    // a new context can land on the old address, so forget what was applied to it
+    colourAppliedTo = nullptr;
+    converter = {};
+    swsCtx = sws_alloc_context();
+    if (!swsCtx) return false;
+    av_opt_set_int(swsCtx, "srcw", wanted.sourceWidth, 0);
+    av_opt_set_int(swsCtx, "srch", wanted.sourceHeight, 0);
+    av_opt_set_int(swsCtx, "src_format", wanted.sourceFormat, 0);
+    av_opt_set_int(swsCtx, "dstw", wanted.width, 0);
+    av_opt_set_int(swsCtx, "dsth", wanted.height, 0);
+    av_opt_set_int(swsCtx, "dst_format", wanted.format, 0);
+    av_opt_set_int(swsCtx, "sws_flags", SWS_BILINEAR, 0);
+    if (wanted.threads > 1) av_opt_set_int(swsCtx, "threads", wanted.threads, 0);
+    if (sws_init_context(swsCtx, nullptr, nullptr) < 0) {
+        sws_freeContext(swsCtx);
+        swsCtx = nullptr;
+        return false;
+    }
+    converter = wanted;
+    return true;
+}
+
+bool VideoDecoder::convertPixels(const AVFrame* source, uint8_t* pixels, int bytesPerPixel) {
+    const int stride = converter.width * bytesPerPixel;
+    // rows are written bottom up, the way opengl reads them
+    uint8_t* lastRow = pixels + static_cast<size_t>(stride) * (converter.height - 1);
+#if Z_SWS_SLICE_THREADS
+    if (converter.threads > 1) {
+        if (!convertTarget) convertTarget = av_frame_alloc();
+        if (!convertTarget) return false;
+        // swscale wants a refcounted target. wrap our buffer instead of letting it allocate one
+        convertTarget->buf[0] = av_buffer_create(pixels, static_cast<size_t>(stride) * converter.height,
+                                                 [](void*, uint8_t*) {}, nullptr, 0);
+        if (!convertTarget->buf[0]) return false;
+        convertTarget->format = converter.format;
+        convertTarget->width = converter.width;
+        convertTarget->height = converter.height;
+        convertTarget->data[0] = lastRow;
+        convertTarget->linesize[0] = -stride;
+        const int result = sws_scale_frame(swsCtx, convertTarget, source);
+        av_frame_unref(convertTarget);
+        return result >= 0;
+    }
+#endif
+    uint8_t* dest[4] = { lastRow, nullptr, nullptr, nullptr };
+    int linesize[4] = { -stride, 0, 0, 0 };
+    return sws_scale(swsCtx, source->data, source->linesize, 0, source->height, dest, linesize) == converter.height;
+}
+
+bool VideoDecoder::convertFrame(AVFrame* activeFrame, double framePts, DecodedVideoFrame& outFrame) {
+    int outWidth = std::max(2, ((width / playbackQualityScale) / 2) * 2);
+    int outHeight = std::max(2, ((height / playbackQualityScale) / 2) * 2);
+    if (static_cast<size_t>(outWidth) > kMaxDecodedPixels / static_cast<size_t>(outHeight)) {
+        qWarning() << "FFmpeg: Scaled frame is too large to decode safely.";
+        return false;
+    }
+
+    const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(
+        static_cast<AVPixelFormat>(activeFrame->format));
+    const bool sourceHasAlpha = descriptor && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA);
+    if (sourceHasAlpha) alphaPossible.store(true, std::memory_order_relaxed);
+
+    const AVPixelFormat targetFmt = sourceHasAlpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+    if (activeFrame->width <= 0 || activeFrame->height <= 0 ||
+        !prepareConverter(activeFrame, outWidth, outHeight, targetFmt)) {
+        qWarning() << "FFmpeg could not create the colour converter.";
+        return false;
+    }
+    applyColourInterpretation(activeFrame);
+    outFrame.timestamp = framePts;
+    outFrame.width = outWidth;
+    outFrame.height = outHeight;
+    outFrame.hasAlpha = sourceHasAlpha;
+    outFrame.alphaData.clear();
+
+    const size_t totalPixels = static_cast<size_t>(outWidth) * static_cast<size_t>(outHeight);
+    // take a spare instead of growing in place. resize would zero and fault in every page first
+    if (outFrame.rgbData.size() != totalPixels * 3) {
+        FramePool::release(std::move(outFrame.rgbData));
+        outFrame.rgbData = FramePool::acquire(totalPixels * 3);
+    }
+    if (sourceHasAlpha) {
+        rgbaScratch.resize(totalPixels * 4);
+        if (!convertPixels(activeFrame, rgbaScratch.data(), 4)) {
+            qWarning() << "FFmpeg did not return a complete picture.";
+            return false;
+        }
+        outFrame.alphaData.resize(totalPixels);
+        const uint8_t* rgba = rgbaScratch.data();
+        uint8_t* rgb = outFrame.rgbData.data();
+        uint8_t* alpha = outFrame.alphaData.data();
+        for (size_t i = 0; i < totalPixels; ++i) {
+            rgb[i * 3 + 0] = rgba[i * 4 + 0];
+            rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            rgb[i * 3 + 2] = rgba[i * 4 + 2];
+            alpha[i] = rgba[i * 4 + 3];
+        }
+    } else if (!convertPixels(activeFrame, outFrame.rgbData.data(), 3)) {
+        qWarning() << "FFmpeg did not return a complete picture.";
+        return false;
+    }
+
+    if (captureBase && opticalSmearEnabled) outFrame.baseRgb = outFrame.rgbData;
+    else outFrame.baseRgb.clear();
+    if (opticalSmearEnabled) {
+        if (!referenceFrameRgb.empty()) {
+            CpuEffects::blendWithPreviousFrame(outFrame.rgbData, referenceFrameRgb, mergeStrength,
+                                               smearStrength, bleedStrength, lumaStrength);
+        }
+        referenceWidth = outWidth;
+        referenceHeight = outHeight;
+        referenceSourceRgb = outFrame.baseRgb;
+        referenceFrameRgb = outFrame.rgbData;
+        referenceFrameAlpha = outFrame.alphaData;
+        referenceFrameHasAlpha = outFrame.hasAlpha;
+    }
+    lastDecodedTime = framePts;
+    return true;
 }
 
 std::string VideoDecoder::colourDescription() const {
@@ -976,7 +1172,7 @@ std::string VideoDecoder::colourDescription() const {
 }
 
 void VideoDecoder::applyColourInterpretation(const AVFrame* source) {
-    // Frame tags win; the codec context fills in what a frame leaves unset.
+    // frame tags win; the codec context fills in what a frame leaves unset
     const AVColorSpace colorspace = source->colorspace != AVCOL_SPC_UNSPECIFIED
         ? source->colorspace : codecCtx->colorspace;
     const AVColorRange range = source->color_range != AVCOL_RANGE_UNSPECIFIED
@@ -998,7 +1194,7 @@ void VideoDecoder::applyColourInterpretation(const AVFrame* source) {
         fullRange == colourAppliedFullRange) {
         return;
     }
-    // Output is full-range RGB; brightness/contrast/saturation neutral.
+    // output is full-range rgb; brightness/contrast/saturation neutral
     const int result = sws_setColorspaceDetails(swsCtx, sws_getCoefficients(colour.swsColorspace), fullRange,
         sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
     if (result < 0) {

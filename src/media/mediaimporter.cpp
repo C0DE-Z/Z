@@ -1,11 +1,14 @@
 #include "mediaimporter.h"
+#include "engine/ffmpeglock.h"
 #include <QStandardPaths>
 #include <QDir>
 #include <QFileInfo>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QElapsedTimer>
+#include <QTemporaryFile>
 #include <QProcess>
-#include <QCoreApplication>
+#include "media/ffmpegprocess.h"
 #include <QDebug>
 #include <QStringList>
 #include <algorithm>
@@ -15,40 +18,16 @@ extern "C" {
 }
 
 namespace {
-QProcessEnvironment ffmpegEnvironment() {
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-#ifdef _WIN32
-    env.insert("PATH", "C:\\msys64\\mingw64\\bin;C:\\msys64\\usr\\bin;" + env.value("PATH"));
-#else
-    env.insert("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:" + env.value("PATH"));
-#endif
-    return env;
-}
-
-QString ffmpegExecutable() {
-    const QString bundledFfmpeg = QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe");
-    if (QFileInfo(bundledFfmpeg).isFile()) {
-        return bundledFfmpeg;
-    }
-#ifdef _WIN32
-    return QStringLiteral("ffmpeg.exe");
-#else
-    return QStringLiteral("ffmpeg");
-#endif
-}
-
 bool probeVideoFile(const QString& path) {
     const QFileInfo info(path);
     if (!info.exists() || info.size() <= 0) {
         return false;
     }
 
-    // Do not depend on the external ffprobe executable. The deployed editor
-    // already links libavformat, while ffprobe is not normally installed on a
-    // user's system. This catches incomplete MOV/MP4 outputs (for example,
-    // those missing a final moov atom) without rejecting valid MP4 sources.
+    // use libavformat because deployments may not include ffprobe
     AVFormatContext* formatContext = nullptr;
     const QByteArray encodedPath = path.toUtf8();
+    std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatContext, encodedPath.constData(), nullptr, nullptr) < 0) {
         qWarning() << "Import: Discarding invalid media:" << path;
         return false;
@@ -74,6 +53,7 @@ bool probeVideoFile(const QString& path) {
 double videoDurationSeconds(const QString& path) {
     AVFormatContext* formatContext = nullptr;
     const QByteArray encodedPath = path.toUtf8();
+    std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatContext, encodedPath.constData(), nullptr, nullptr) < 0) {
         return 0.0;
     }
@@ -89,15 +69,18 @@ double videoDurationSeconds(const QString& path) {
 
 bool waitForTranscode(QProcess& process, double inputDurationSeconds,
                       const MediaImporter::ProgressCallback& progressCallback,
-                      const QString& operation) {
-    if (!process.waitForStarted()) {
-        qWarning() << operation << "Failed to start FFmpeg.";
+                      const std::atomic_bool* cancel, QByteArray& diagnostics) {
+    if (!process.waitForStarted(5000)) {
+        qWarning() << "Datamosh: failed to start FFmpeg" << process.errorString();
         return false;
     }
 
     QByteArray progressBuffer;
     double lastReportedProgress = -1.0;
     auto consumeProgress = [&] {
+        diagnostics.append(process.readAllStandardError());
+        constexpr qsizetype maxLogBytes = 16 * 1024;
+        if (diagnostics.size() > maxLogBytes) diagnostics.remove(0, diagnostics.size() - maxLogBytes);
         progressBuffer.append(process.readAllStandardOutput());
         qsizetype newlineIndex = 0;
         while ((newlineIndex = progressBuffer.indexOf('\n')) >= 0) {
@@ -123,48 +106,40 @@ bool waitForTranscode(QProcess& process, double inputDurationSeconds,
         }
     };
 
-    const qint64 startTime = QDateTime::currentMSecsSinceEpoch();
+    QElapsedTimer elapsed;
+    elapsed.start();
     constexpr qint64 maximumConversionMilliseconds = 30LL * 60LL * 1000LL;
     while (process.state() != QProcess::NotRunning) {
         consumeProgress();
-        if (!process.waitForFinished(100)) {
-            if (QDateTime::currentMSecsSinceEpoch() - startTime > maximumConversionMilliseconds) {
-                process.kill();
-                process.waitForFinished();
-                qWarning() << operation << "Media conversion timed out after 30 minutes.";
-                return false;
-            }
-            continue;
+        const bool expired = elapsed.elapsed() > maximumConversionMilliseconds;
+        if (expired || (cancel && cancel->load())) {
+            process.kill();
+            process.waitForFinished(3000);
+            if (expired) qWarning() << "Datamosh: conversion timed out after 30 minutes.";
+            return false;
         }
+        process.waitForFinished(75);
     }
     consumeProgress();
     return true;
 }
 
-bool promoteCompletedCacheFile(const QString& temporaryPath, const QString& outputPath, const QString& operation) {
-    if (!probeVideoFile(temporaryPath)) {
-        QFile::remove(temporaryPath);
-        return false;
-    }
-
-    QFile::remove(outputPath);
-    if (!QFile::rename(temporaryPath, outputPath)) {
-        qWarning() << operation << "could not finalize cached media:" << outputPath;
-        QFile::remove(temporaryPath);
-        return false;
-    }
-    return true;
+QString cachedName(const QString& path, const QString& suffix) {
+    const QFileInfo info(path);
+    const auto fingerprint = (info.absoluteFilePath() + "|" + QString::number(info.size()) + "|" +
+                              QString::number(info.lastModified().toMSecsSinceEpoch())).toUtf8();
+    const auto hash = QCryptographicHash::hash(fingerprint, QCryptographicHash::Sha1).toHex().left(12);
+    const QString base = info.completeBaseName().isEmpty() ? QStringLiteral("clip") : info.completeBaseName();
+    return MediaImporter::standardizedImportDir() + "/" + base + "_" + QString::fromLatin1(hash) + suffix;
 }
-
-QString temporaryCachePath(const QString& outputPath) {
-    const QFileInfo info(outputPath);
-    return info.dir().filePath(info.completeBaseName() + ".partial." + info.suffix());
-}
-}
+} // namespace
 
 QString MediaImporter::standardizedImportDir() {
-    QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/standardized_imports";
-    QDir().mkpath(dir);
+    const auto overrideDir = qEnvironmentVariable("Z_MEDIA_CACHE_DIR");
+    const auto dir = overrideDir.isEmpty()
+        ? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/standardized_imports"
+        : overrideDir;
+    if (!QDir().mkpath(dir)) qWarning() << "Cannot create the media cache folder:" << dir;
     return dir;
 }
 
@@ -173,32 +148,23 @@ bool MediaImporter::isUsableVideoFile(const QString& path) {
 }
 
 QString MediaImporter::standardizedImportPathForSource(const QString& sourcePath) {
-    QFileInfo info(sourcePath);
-    const QByteArray fingerprint = (info.absoluteFilePath() + "|" + QString::number(info.size()) + "|" + QString::number(info.lastModified().toMSecsSinceEpoch())).toUtf8();
-    const QByteArray hash = QCryptographicHash::hash(fingerprint, QCryptographicHash::Sha1).toHex().left(12);
-    const QString safeBase = info.completeBaseName().isEmpty() ? QStringLiteral("clip") : info.completeBaseName();
-    return standardizedImportDir() + "/" + safeBase + "_" + QString::fromLatin1(hash) + ".mov";
+    return cachedName(sourcePath, ".mov");
 }
 
 QString MediaImporter::datamoshProxyPathForSource(const QString& sourcePath) {
-    QFileInfo info(sourcePath);
-    const QByteArray fingerprint = (info.absoluteFilePath() + "|" + QString::number(info.size()) + "|" + QString::number(info.lastModified().toMSecsSinceEpoch())).toUtf8();
-    const QByteArray hash = QCryptographicHash::hash(fingerprint, QCryptographicHash::Sha1).toHex().left(12);
-    const QString safeBase = info.completeBaseName().isEmpty() ? QStringLiteral("clip") : info.completeBaseName();
-    return standardizedImportDir() + "/" + safeBase + "_" + QString::fromLatin1(hash) + "_datamosh.mp4";
+    return cachedName(sourcePath, "_datamosh.mp4");
 }
 
 bool MediaImporter::isDatamoshDirectSourceEligible(const QString& sourcePath) {
     const QFileInfo sourceInfo(sourcePath);
-    // The extension alone is never enough: inspect the demuxed container and
-    // stream metadata below as well. Keeping the user-facing rule to .mp4
-    // avoids unexpectedly treating QuickTime MOV footage as a packet source.
+    // inspect stream metadata rather than trusting the extension
     if (!sourceInfo.isFile() || sourceInfo.suffix().compare("mp4", Qt::CaseInsensitive) != 0) {
         return false;
     }
 
     AVFormatContext* formatContext = nullptr;
     const QByteArray encodedPath = sourcePath.toUtf8();
+    std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatContext, encodedPath.constData(), nullptr, nullptr) < 0) {
         return false;
     }
@@ -219,9 +185,7 @@ bool MediaImporter::isDatamoshDirectSourceEligible(const QString& sourcePath) {
         for (unsigned int index = 0; index < formatContext->nb_streams; ++index) {
             const AVCodecParameters* parameters = formatContext->streams[index]->codecpar;
             if (!parameters || parameters->codec_type != AVMEDIA_TYPE_VIDEO) continue;
-            // Frame reordering implies B-frames. Z's packet implementation
-            // deliberately targets I/P H.264 GOPs, where stream packet order
-            // stays meaningful when dropping or repeating delta packets.
+            // reordering implies b-frames, which packet datamosh does not support
             eligible = parameters->codec_id == AV_CODEC_ID_H264 && parameters->video_delay <= 0;
             break;
         }
@@ -233,10 +197,6 @@ bool MediaImporter::isDatamoshDirectSourceEligible(const QString& sourcePath) {
 
 QString MediaImporter::transcodeToStandardMov(const QString& sourcePath, ProgressCallback progressCallback) {
     Q_UNUSED(progressCallback);
-    // Re-encoding all footage to 4:2:2 alpha-capable ProRes made opaque MP4
-    // imports exceptionally slow and created huge, unnecessary cache files.
-    // libavformat/libavcodec already decode Z's supported formats directly;
-    // this also keeps the source's native alpha only when it actually has it.
     if (probeVideoFile(sourcePath)) {
         return sourcePath;
     }
@@ -244,55 +204,56 @@ QString MediaImporter::transcodeToStandardMov(const QString& sourcePath, Progres
     return QString();
 }
 
-QString MediaImporter::transcodeToDatamoshProxy(const QString& sourcePath, ProgressCallback progressCallback) {
-    const QString outputPath = datamoshProxyPathForSource(sourcePath);
-    if (probeVideoFile(outputPath)) {
-        return outputPath;
+QString MediaImporter::transcodeToDatamoshProxy(const QString& sourcePath, ProgressCallback progressCallback,
+                                                 const std::atomic_bool* cancel) {
+    const auto cancelled = [cancel] { return cancel && cancel->load(); };
+    if (cancelled()) return {};
+    const auto cacheKey = datamoshProxyPathForSource(sourcePath);
+    QString outputPath = cacheKey;
+    // a damaged entry may still be referenced by an older project. never overwrite it
+    for (int slot = 1; QFileInfo::exists(outputPath); ++slot) {
+        if (cancelled()) return {};
+        if (isDatamoshDirectSourceEligible(outputPath)) return outputPath;
+        if (slot > 8) {
+            qWarning() << "Datamosh: cannot find a free cache name for" << sourcePath;
+            return {};
+        }
+        outputPath = cacheKey.chopped(4) + QString(".recovered-%1.mp4").arg(slot);
     }
-    QFile::remove(outputPath);
-    const QString temporaryPath = temporaryCachePath(outputPath);
-    QFile::remove(temporaryPath);
     const double inputDurationSeconds = videoDurationSeconds(sourcePath);
+    if (cancelled()) return {};
+    QTemporaryFile partial(outputPath + ".partial.XXXXXX.mp4");
+    if (!partial.open()) {
+        qWarning() << "Datamosh: cannot create the temporary proxy:" << partial.errorString();
+        return {};
+    }
+    partial.close();
 
     QProcess proc;
-    proc.setProcessEnvironment(ffmpegEnvironment());
+    proc.setProcessEnvironment(FFmpegProcess::environment());
     proc.setProcessChannelMode(QProcess::SeparateChannels);
 
-    // Supermosh's core requirement is an H.264 stream made exclusively of an
-    // initial/key GOP boundary plus P-frame deltas. Disabling B-frames keeps
-    // packet order equal to presentation order; fixed closed GOPs give the
-    // decoder repeatable I-frame removal points without touching the original.
-    QStringList args;
-    args << "-y"
-         << "-hide_banner" << "-loglevel" << "error"
-            << "-progress" << "pipe:1" << "-nostats"
-         << "-i" << sourcePath
-         << "-map" << "0:v:0"
-         << "-an"
-         << "-c:v" << "libx264"
-         << "-preset" << "veryfast"
-         << "-crf" << "15"
-         << "-g" << "30"
-         << "-keyint_min" << "30"
-         << "-sc_threshold" << "0"
-         << "-bf" << "0"
-         << "-flags:v" << "+cgop"
-         << "-pix_fmt" << "yuv420p"
-            << "-movflags" << "+faststart"
-            << temporaryPath;
-
-    proc.start(ffmpegExecutable(), args);
-    if (!waitForTranscode(proc, inputDurationSeconds, progressCallback, "Datamosh:")) {
-        QFile::remove(temporaryPath);
-        return QString();
+    QStringList args{
+        "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
+        "-i", sourcePath, "-map", "0:v:0", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "15",
+        // packet effects require closed GOPs without b-frame reordering
+        "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-bf", "0", "-flags:v", "+cgop",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", partial.fileName()
+    };
+    proc.start(FFmpegProcess::executable(), args);
+    QByteArray diagnostics;
+    if (!waitForTranscode(proc, inputDurationSeconds, progressCallback, cancel, diagnostics) || cancelled()) return {};
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0 || !isDatamoshDirectSourceEligible(partial.fileName())) {
+        qWarning() << "Datamosh: FFmpeg proxy conversion failed:" << diagnostics;
+        return {};
     }
-
-    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0 ||
-        !promoteCompletedCacheFile(temporaryPath, outputPath, "Datamosh:")) {
-        qWarning() << "Datamosh: FFmpeg proxy conversion failed:" << proc.readAllStandardError();
-        QFile::remove(temporaryPath);
-        return QString();
+    if (cancelled() || cacheKey != datamoshProxyPathForSource(sourcePath)) return {};
+    if (!partial.rename(outputPath)) {
+        // another editor may have published a complete proxy while this one encoded
+        if (isDatamoshDirectSourceEligible(outputPath)) return outputPath;
+        qWarning() << "Datamosh: could not publish the cache file:" << partial.errorString();
+        return {};
     }
-
+    partial.setAutoRemove(false);
     return outputPath;
 }

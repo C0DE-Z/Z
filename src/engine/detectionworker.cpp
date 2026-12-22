@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <utility>
+#ifdef Z_HAS_OPENCV_DNN
+#include <opencv2/imgproc.hpp>
+#endif
 
 DetectionWorker::DetectionWorker()
     : m_thread(&DetectionWorker::workerLoop, this) {
@@ -36,7 +39,7 @@ void DetectionWorker::requestModelLoad(
     m_cv.notify_one();
 }
 
-void DetectionWorker::requestFrameDetection(
+std::shared_ptr<std::atomic_bool> DetectionWorker::requestFrameDetection(
     std::shared_ptr<const DecodedVideoFrame> frame,
     std::string sourceClipId,
     double sourceTime,
@@ -44,7 +47,7 @@ void DetectionWorker::requestFrameDetection(
     bool resetTracking,
     uint64_t generation,
     ResultCallback callback) {
-    if (!frame) return;
+    if (!frame) return {};
 
     Job job;
     job.type = JobType::FrameDetection;
@@ -58,12 +61,13 @@ void DetectionWorker::requestFrameDetection(
     job.resetTracking = resetTracking;
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_stopping) return;
+    if (m_stopping) return {};
     if (m_activeFrameCancellation) m_activeFrameCancellation->store(true);
     if (m_pendingFrame && m_pendingFrame->cancelled) m_pendingFrame->cancelled->store(true);
     m_activeFrameCancellation = job.cancelled;
     m_pendingFrame = std::move(job);
     m_cv.notify_one();
+    return m_activeFrameCancellation;
 }
 
 void DetectionWorker::requestSourceFrameDetection(
@@ -119,6 +123,7 @@ void DetectionWorker::requestClipScan(
     if (m_stopping) return;
     if (m_activeScanCancellation) m_activeScanCancellation->store(true);
     if (m_pendingScan && m_pendingScan->cancelled) m_pendingScan->cancelled->store(true);
+    m_scanPaused = false;
     m_activeScanCancellation = job.cancelled;
     m_pendingScan = std::move(job);
     m_cv.notify_one();
@@ -156,11 +161,19 @@ void DetectionWorker::requestMaskBuild(
     m_cv.notify_one();
 }
 
+void DetectionWorker::pauseScan(bool paused) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_scanPaused = paused;
+    m_cv.notify_all();
+}
+
 void DetectionWorker::cancelScan() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_activeScanCancellation) m_activeScanCancellation->store(true);
     if (m_pendingScan && m_pendingScan->cancelled) m_pendingScan->cancelled->store(true);
     m_pendingScan.reset();
+    m_scanPaused = false;
+    m_cv.notify_all();
 }
 
 void DetectionWorker::stop() {
@@ -229,10 +242,11 @@ void DetectionWorker::applySettings(const DetectionWorkerSettings& settings) {
     m_detector.setYoloConfidence(settings.yoloConfidence);
     m_detector.setYoloNmsThreshold(settings.yoloNmsThreshold);
     m_detector.setPreferOpenCL(settings.preferOpenCL);
-    // Zero is meaningful: restore the current model's automatic compatibility
-    // input size. Omitting it here retained an earlier manual resolution.
+    // zero is meaningful: restore the current model's automatic compatibility
+    // input size. omitting it here retained an earlier manual resolution
     m_detector.setYoloInputSize(settings.yoloInputSize);
     m_detector.setIncludeMotionRegions(settings.includeMotionRegions);
+    m_detector.setTrackingAssist(settings.trackingAssist);
     m_detector.setAllowedClasses(settings.allowedClasses, settings.classFilterEnabled);
 }
 
@@ -244,6 +258,7 @@ void DetectionWorker::processModelLoad(const Job& job) {
     if (isStoppingOrCancelled(job)) return;
 
     std::string error;
+    m_detector.setPreferOpenCL(job.settings.preferOpenCL);
     const bool loaded = m_detector.setYoloModel(job.sourcePath, &error);
     if (loaded) applySettings(job.settings);
     if (isStoppingOrCancelled(job)) return;
@@ -257,7 +272,10 @@ void DetectionWorker::processModelLoad(const Job& job) {
     result.modelPath = job.sourcePath;
     if (loaded) {
         result.classNames = m_detector.classNames();
+        result.modelTask = m_detector.modelTask();
         result.classSource = m_detector.classSource();
+        result.inputSize = m_detector.yoloDefaultInputSize();
+        result.inputFixed = m_detector.yoloInputFixed();
     }
     deliver(job, std::move(result));
 }
@@ -303,7 +321,8 @@ void DetectionWorker::processFrameDetection(const Job& job, bool decodeSourceFra
         m_resetAfterScan = false;
     }
     applySettings(job.settings);
-    auto detections = m_detector.detectFrame(*frame);
+    auto detections = m_detector.detectFrame(*frame, true, job.settings.peopleDetail,
+        [&] { return isStoppingOrCancelled(job); });
     if (isStoppingOrCancelled(job)) return;
 
     DetectionWorkerResult result;
@@ -314,6 +333,7 @@ void DetectionWorker::processFrameDetection(const Job& job, bool decodeSourceFra
     result.width = frame->width;
     result.height = frame->height;
     result.status = m_detector.status();
+    result.success = !m_detector.yoloReady() || Detector::inferenceSucceeded(result.status);
     result.detections = std::move(detections);
     deliver(job, std::move(result));
 }
@@ -334,8 +354,142 @@ void DetectionWorker::processMaskBuild(const Job& job) {
     deliver(job, std::move(result));
 }
 
+#ifdef Z_HAS_OPENCV_DNN
+namespace {
+// check the seed patch and reverse match to limit drift
+struct PatchTracker {
+    cv::Mat seed, previous;
+    cv::Point center, velocity;
+    int radius = 0;
+    float quality = 1;
+
+    bool update(const cv::Mat& rgb, double x, double y) {
+        const cv::Rect bounds(0, 0, rgb.cols, rgb.rows);
+        const auto square = [](cv::Point p, int r) {
+            return cv::Rect(p.x-r, p.y-r, r*2+1, r*2+1);
+        };
+        cv::Mat gray;
+        cv::cvtColor(rgb, gray, cv::COLOR_RGB2GRAY);
+        if (seed.empty()) {
+            center = {cvRound(x * rgb.cols), cvRound(y * rgb.rows)};
+            radius = std::clamp(rgb.rows / 36, 16, 40);
+            const auto roi = square(center, radius);
+            if ((roi & bounds) != roi) return false;
+            seed = gray(roi).clone();
+            cv::Scalar mean, deviation;
+            cv::meanStdDev(seed, mean, deviation);
+            if (deviation[0] < 7) return false;
+        } else {
+            const auto search = square(center, radius * 5) & bounds;
+            const auto match = [&](const cv::Mat& image, const cv::Mat& patch, cv::Point predicted, double& score) {
+                cv::Mat scores;
+                cv::matchTemplate(image(search), patch, scores, cv::TM_CCOEFF_NORMED);
+                // disambiguate repeated textures in favour of small motion,
+                // but evaluate confidence using the original correlation
+                cv::Point location;
+                double best = -2.0;
+                score = -1.0;
+                for (int row = 0; row < scores.rows; ++row) {
+                    const float* values = scores.ptr<float>(row);
+                    for (int col = 0; col < scores.cols; ++col) {
+                        const double dx = col + search.x + radius - predicted.x;
+                        const double dy = row + search.y + radius - predicted.y;
+                        const double rank = values[col] - 0.02 * (dx*dx + dy*dy) / (radius*radius);
+                        if (rank > best) {
+                            best = rank;
+                            score = values[col];
+                            location = cv::Point(col, row);
+                        }
+                    }
+                }
+                return location + search.tl() + cv::Point(radius, radius);
+            };
+            double score, reverseScore;
+            const auto next = match(gray, previous(square(center, radius)), center + velocity, score);
+            const auto candidate = gray(square(next, radius));
+            const auto back = match(previous, candidate, center, reverseScore);
+            cv::Mat similarity;
+            cv::matchTemplate(candidate, seed, similarity, cv::TM_CCOEFF_NORMED);
+            quality = float(std::min(score, reverseScore));
+            if (quality < 0.72f || cv::norm(back-center) > 2.5 || similarity.at<float>(0,0) < 0.48f) return false;
+            velocity = next - center;
+            center = next;
+        }
+        previous = std::move(gray);
+        return true;
+    }
+};
+} // namespace
+#endif
+
+void DetectionWorker::bridgeShortGaps(std::deque<DetectionWorkerResult>& recent) {
+    if (recent.size() < 3) return;
+    const auto& current = recent.back();
+    for (const auto& right : current.detections) {
+        if (right.trackId <= 0 || right.recovered || right.interpolated) continue;
+        const bool person = SubjectTracker::isPerson(right.label);
+        const int limit = person ? SubjectTracker::personBridgeSamples : SubjectTracker::maxGapSamples;
+        const double maxTime = person ? SubjectTracker::personBridgeSeconds : SubjectTracker::maxGapSeconds;
+        for (int offset = 1; offset <= limit + 1 && offset < int(recent.size()); ++offset) {
+            const size_t first = recent.size() - 1 - offset;
+            const auto& previous = recent[first];
+            const double duration = current.sourceTime - previous.sourceTime;
+            if (duration <= 0 || duration > maxTime || previous.width != current.width ||
+                previous.height != current.height || previous.sourceClipId != current.sourceClipId) break;
+            const auto match = std::find_if(previous.detections.begin(), previous.detections.end(),
+                [&](const DetectionBox& b) { return b.trackId == right.trackId; });
+            if (match == previous.detections.end()) continue;
+            const auto& left = *match;
+            if (left.label != right.label) break;
+            if (left.recovered || left.interpolated) continue;
+            if (offset == 1) break;
+            const bool extended = duration > SubjectTracker::maxGapSeconds || offset > SubjectTracker::maxGapSamples + 1;
+            if (extended && std::min(left.confidence, right.confidence) < 0.45f) break;
+            const float travel = std::hypot(right.x - left.x + 0.5f * (right.w - left.w),
+                                            right.y - left.y + 0.5f * (right.h - left.h));
+            if (travel > std::max(0.06f, 0.8f * std::hypot(left.w, left.h)) ||
+                std::min(left.w, right.w) < 0.5f * std::max(left.w, right.w) ||
+                std::min(left.h, right.h) < 0.5f * std::max(left.h, right.h)) break;
+
+            // no forward extrapolation: both sides must have the same id and class.
+            // the two polygons need not have the same number of vertices
+            for (size_t j = first + 1; j < recent.size() - 1; ++j) {
+                auto& missing = recent[j];
+                const float t = float((missing.sourceTime - previous.sourceTime) / duration);
+                if (t <= 0 || t >= 1) continue;
+                DetectionBox estimate = left;
+                estimate.interpolated = true;
+                estimate.confidence = 0;
+                estimate.x = std::lerp(left.x, right.x, t);
+                estimate.y = std::lerp(left.y, right.y, t);
+                estimate.w = std::lerp(left.w, right.w, t);
+                estimate.h = std::lerp(left.h, right.h, t);
+                const bool occupied = std::any_of(missing.detections.begin(), missing.detections.end(),
+                    [&](const DetectionBox& existing) {
+                        if (existing.trackId == right.trackId) return true;
+                        if (!person || existing.label != right.label) return false;
+                        const float dx = std::min(existing.x + existing.w, estimate.x + estimate.w) - std::max(existing.x, estimate.x);
+                        const float dy = std::min(existing.y + existing.h, estimate.y + estimate.h) - std::max(existing.y, estimate.y);
+                        return dx > 0 && dy > 0 && dx * dy > 0.65f * std::min(estimate.w * estimate.h, existing.w * existing.h);
+                    });
+                if (occupied) continue;
+                const auto& shape = right.outlineIsSemantic && (!left.outlineIsSemantic || t > 0.5f) ? right : left;
+                estimate.outline = shape.outline;
+                estimate.outlineIsSemantic = shape.outlineIsSemantic;
+                estimate.estimatedOutline = shape.outlineIsSemantic;
+                for (auto& p : estimate.outline) {
+                    p.x = std::clamp(estimate.x + (p.x - shape.x) * estimate.w / std::max(1e-6f, shape.w), 0.0f, 1.0f);
+                    p.y = std::clamp(estimate.y + (p.y - shape.y) * estimate.h / std::max(1e-6f, shape.h), 0.0f, 1.0f);
+                }
+                missing.detections.push_back(std::move(estimate));
+            }
+            break;
+        }
+    }
+}
+
 void DetectionWorker::processClipScan(const Job& job) {
-    // The scan owns tracking until completion. Reset before the next live frame.
+    // the scan owns tracking until completion. reset before the next live frame
     m_resetAfterScan = true;
     DetectionWorkerResult result;
     result.generation = job.generation;
@@ -357,9 +511,33 @@ void DetectionWorker::processClipScan(const Job& job) {
     m_detector.reset();
     applySettings(job.settings);
     const double first = job.sourceTime;
-    const double end = first + job.sourceDuration;
-    const double interval = job.sampleInterval;
-    const double count = std::ceil(job.sourceDuration / interval - 1e-8);
+    const bool point = job.settings.followPoint;
+    const double interval = point ? 1.0 / std::max(1.0, decoder.getFps()) : job.sampleInterval;
+#ifdef Z_HAS_OPENCV_DNN
+    PatchTracker tracker;
+    cv::Mat lastThumb;
+#else
+    if (point) {
+        finish(false, "Feature tracking requires OpenCV.");
+        return;
+    }
+#endif
+    const bool indexed = point || job.settings.everySourceFrame;
+    const bool reverse = point && job.settings.backwards;
+    std::vector<double> sourcePts;
+    if (indexed) {
+        result.type = DetectionWorkerResultType::ScanStarted;
+        result.status = "Indexing decoded frame timestamps…";
+        deliver(job, DetectionWorkerResult(result));
+        const double start = reverse ? first - job.sourceDuration : first;
+        const double end = reverse ? first + 1e-7 : first + job.sourceDuration;
+        if (!decoder.indexFrames(start, end, sourcePts, cancelled)) {
+            if (!cancelled()) finish(false, "No usable frames or missing/non-monotonic source timestamps. Previous results kept.");
+            return;
+        }
+        if (reverse) std::reverse(sourcePts.begin(), sourcePts.end());
+    }
+    const double count = indexed ? double(sourcePts.size()) : std::ceil(job.sourceDuration / interval - 1e-8);
     if (!std::isfinite(count) || count < 1 || count > 2147483647 || first >= decoder.getDuration()) {
         finish(false, "Invalid scan range. Check the clip trim and sampling interval.");
         return;
@@ -370,24 +548,84 @@ void DetectionWorker::processClipScan(const Job& job) {
     deliver(job, DetectionWorkerResult(result));
     DecodedVideoFrame frame;
     double previousPts = -1.0;
+    std::vector<DecodedVideoFrame> backwards;
+    const auto readAt = [&](double t, DecodedVideoFrame& output) {
+        return decoder.decodeFrameAt(t, output, cancelled) && !output.rgbData.empty() &&
+            (!indexed || std::abs(output.timestamp - t) <= 1e-7);
+    };
     std::vector<DetectionBox> boxes;
+    const bool repair = !point && job.settings.trackingAssist && m_detector.yoloReady() &&
+        (indexed || 2 * interval <= SubjectTracker::personBridgeSeconds);
+    std::deque<DetectionWorkerResult> recent;
+    const auto flushOne = [&] {
+        deliver(job, std::move(recent.front()));
+        recent.pop_front();
+    };
     for (int i = 0; i < result.sampleCount; ++i) {
         if (cancelled()) return;
         servicePendingMask();
-        const double time = first + i * interval; // exclusive clip out-point
-        if (time >= end) break;
-        if (!decoder.decodeFrameAt(time, frame, cancelled) || frame.rgbData.empty()) {
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this, &job] { return !m_scanPaused || m_stopping || job.cancelled->load(); });
+        }
+        if (cancelled()) return;
+        const double time = indexed ? sourcePts[i] : first + i * interval;
+        bool ok = true;
+        if (reverse) {
+            if (backwards.empty()) {
+                // batch reverse reads under a 96 MiB pixel budget. one keyframe
+                // seek per chunk rather than one for every point observation
+                const auto bytes = size_t(decoder.getWidth()) * decoder.getHeight() * 4;
+                const auto limit = std::clamp<size_t>((96u << 20) / std::max<size_t>(1, bytes), 1, 96);
+                const int stop = std::min(result.sampleCount, i + int(limit));
+                for (int k = stop - 1; k >= i; --k) {
+                    if (!readAt(sourcePts[k], backwards.emplace_back())) { ok = false; break; }
+                }
+            }
+            if (ok) {
+                frame = std::move(backwards.back());
+                backwards.pop_back();
+            }
+        } else ok = readAt(time, frame);
+        if (!ok) {
             if (cancelled()) return;
             finish(false, "Could not decode sample " + std::to_string(i + 1) + " at " + std::to_string(time) + " s.");
             return;
         }
-        // At short intervals several requests may hit the exact same PTS.
-        // Reuse that result without advancing the tracker on a duplicate frame.
-        if (i == 0 || frame.timestamp != previousPts) {
-            boxes = m_detector.detectFrame(frame);
+        // at short intervals several requests may hit the exact same pts.
+        // reuse that result without advancing the tracker on a duplicate frame
+#ifdef Z_HAS_OPENCV_DNN
+        try {
+            cv::Mat rgb(frame.height, frame.width, CV_8UC3, frame.rgbData.data());
+            cv::Mat thumb;
+            cv::resize(rgb, thumb, {32, 18}, 0, 0, cv::INTER_AREA);
+            const bool cut = !lastThumb.empty() && cv::norm(thumb, lastThumb, cv::NORM_L1) / (32 * 18 * 3) > 75;
+            lastThumb = std::move(thumb);
+            if (point) {
+                if (cut || !tracker.update(rgb, job.settings.seedX, job.settings.seedY)) {
+                    finish(i > 1, cut ? "Stopped at a possible cut." : "Feature lost. Reposition the center on a textured detail.");
+                    return;
+                }
+                DetectionBox feature;
+                feature.x = float(tracker.center.x) / frame.width;
+                feature.y = float(tracker.center.y) / frame.height;
+                feature.confidence = tracker.quality;
+                boxes = {feature};
+            } else if (cut) {
+                while (!recent.empty() && !cancelled()) flushOne();
+                m_detector.reset(true); // never recycle IDs across detected shot boundaries
+            }
+        } catch (const cv::Exception& error) {
+            finish(false, std::string("Feature analysis failed: ") + error.what());
+            return;
+        }
+#endif
+        if (!point && (i == 0 || frame.timestamp != previousPts)) {
+            boxes = m_detector.detectFrame(frame, true, job.settings.peopleDetail, cancelled);
+            if (cancelled()) return;
             previousPts = frame.timestamp;
             const std::string status = m_detector.status();
-            if (m_detector.yoloReady() && !status.starts_with("YOLO CPU") && !status.starts_with("YOLO OpenCL")) {
+            if (m_detector.yoloReady() && !Detector::inferenceSucceeded(status)) {
                 finish(false, status);
                 return;
             }
@@ -401,9 +639,22 @@ void DetectionWorker::processClipScan(const Job& job) {
         result.type = DetectionWorkerResultType::ScanSample;
         DetectionWorkerResult sample = result;
         sample.detections = boxes;
-        sample.status = m_detector.status();
-        deliver(job, std::move(sample));
+        sample.status = point ? "Point match " + std::to_string(int(boxes.front().confidence * 100)) + "%" : m_detector.status();
+        if (repair) {
+            auto progress = result;
+            progress.type = DetectionWorkerResultType::ScanProgress;
+            progress.status = sample.status;
+            deliver(job, std::move(progress));
+            sample.bufferedSample = true;
+            recent.push_back(std::move(sample));
+            bridgeShortGaps(recent);
+            while (!recent.empty() && !cancelled() && (recent.size() > SubjectTracker::personBridgeSamples + 1 ||
+                   time - recent.front().sourceTime >= SubjectTracker::personBridgeSeconds)) flushOne();
+        } else {
+            deliver(job, std::move(sample));
+        }
     }
+    while (!recent.empty() && !cancelled()) flushOne();
     if (!cancelled()) finish(true, "Scan complete.");
 }
 

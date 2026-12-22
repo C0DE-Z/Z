@@ -3,35 +3,24 @@
 
 #include <QString>
 #include <QStringList>
-#include <vector>
+#include <functional>
 #include "engine/colourspace.h"
 
-// Encoder selection and FFmpeg arguments for export. Shared by the exporter
-// and the export benchmark so both run exactly the same command line.
+// new entries go at the end. the export dialog stores these as numbers
 enum class ExportEncoder {
-    Auto,  // NVIDIA NVENC when it works on this machine, otherwise x264
+    Auto,  // nvidia nvenc when it works on this machine, otherwise x264
     Nvenc,
-    X264
+    X264,
+    QuickSync,    // intel
+    Amf,          // AMD
+    VideoToolbox  // apple
 };
 
 enum class ExportPixelInput {
-    Rgba,    // straight RGBA from the renderer (alpha / overlay exports)
-    Yuv420   // I420 converted on the GPU (opaque exports)
+    Rgba,    // straight rgba from the renderer (alpha / overlay exports)
+    Yuv420   // i420 converted on the gpu (opaque exports)
 };
 
-
-struct AudioSegment {
-    QString file;
-    double sourceStart = 0.0;
-    double duration = 0.0;
-    double timelineOffset = 0.0;
-    double gain = 1.0;
-    // Fades of the clip this segment comes from (see AudioTimelineSegment).
-    double fadeIn = 0.0;
-    double fadeOut = 0.0;
-    double clipOffset = 0.0;
-    double clipDuration = 0.0;
-};
 
 struct EncoderSpec {
     int width = 0;
@@ -39,30 +28,37 @@ struct EncoderSpec {
     double fps = 30.0;
     int crf = 18;
     bool preserveAlpha = false;
-    bool useNvenc = false;
+    // the encoder that really runs, so never auto
+    ExportEncoder encoder = ExportEncoder::X264;
     ExportPixelInput input = ExportPixelInput::Rgba;
     QString outputPath;
-    // Matrix of the YUV Z writes (GPU conversion) or asks FFmpeg to use for
-    // RGBA input; the output is tagged with it (BT.709 for HD, BT.601 SD).
+    // matrix of the yuv Z writes (gpu conversion) or asks FFmpeg to use for
+    // rgba input; the output is tagged with it (bt.709 for hd, bt.601 sd)
     YuvMatrix matrix = YuvMatrix::Bt709;
     QString audioSource;   // empty: no audio (single-source form, used by the benchmark)
     double audioStart = 0.0;
     double duration = 0.0;
-    // Timeline soundtrack (takes precedence over audioSource when not empty).
-    std::vector<AudioSegment> audioSegments;
+    // interleaved stereo float32 at soundtrackRate. takes precedence over audioSource
+    QString soundtrackPath;
+    int soundtrackRate = 48000;
+    // ffmetadata file with [chapter] sections (sequence markers), or empty
+    QString chaptersPath;
 };
 
 namespace ExportEncoding {
 
-QString ffmpegExecutable();
-// Runs a one-frame NVENC test encode once per process and caches the result.
-bool nvencAvailable(const QString& ffmpegPath);
-// NVENC CQ giving matched quality to x264 CRF. Measured at CRF 18 on 720p
-// game footage: NVENC p5 CQ 19 had SSIM 0.9871 / PSNR 45.4 dB vs x264
-// medium CRF 18 at 0.9867 / 44.6 dB (+15% file size). Other levels keep the
-// same +1 offset.
+// the cq offset is empirical, not a guaranteed crf equivalent
 int nvencCqForCrf(int crf);
-bool resolveNvenc(ExportEncoder choice, bool preserveAlpha, const QString& ffmpegPath);
+// codec and rate control for one encoder, shared by the real export and the probe
+QStringList videoArguments(ExportEncoder encoder, int crf);
+// short name for progress text and logs
+QString label(ExportEncoder encoder);
+// the encoder a choice ends up on here. a gpu encoder only counts once a
+// tiny encode with the real arguments has worked, anything else gets x264
+ExportEncoder resolve(ExportEncoder choice, bool preserveAlpha, const QString& ffmpegPath,
+                      const std::function<bool()>& cancelled = {});
+bool resolveNvenc(ExportEncoder choice, bool preserveAlpha, const QString& ffmpegPath,
+                  const std::function<bool()>& cancelled = {});
 QStringList buildArguments(const EncoderSpec& spec);
 qint64 bytesPerFrame(const EncoderSpec& spec);
 

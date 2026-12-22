@@ -6,7 +6,7 @@
     "dev": "vite",
     "test": "node --test js/releases.test.js",
     "build": "vite build --outDir _site",
-    "postbuild": "node -e \"const fs = require('node:fs'); for (const path of ['CNAME', '.nojekyll', 'docs']) fs.cpSync(path, '_site/' + path, { recursive: true }); fs.copyFileSync('node_modules/@fontsource-variable/jetbrains-mono/LICENSE', '_site/JetBrains-Mono-LICENSE.txt')\"",
+    "postbuild": "node -e \"const fs = require('node:fs'); for (const path of ['CNAME', '.nojekyll']) fs.cpSync(path, '_site/' + path, { recursive: true }); fs.copyFileSync('node_modules/@fontsource-variable/jetbrains-mono/LICENSE', '_site/JetBrains-Mono-LICENSE.txt')\"",
     "preview": "vite preview --outDir _site"
   },
   "dependencies": {

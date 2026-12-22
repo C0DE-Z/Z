@@ -45,7 +45,7 @@ def patch_image(width, height, path):
         cx = (index % cols) * cell_w
         cy = (index // cols) * cell_h
         draw.rectangle([cx, cy, cx + cell_w - 1, cy + cell_h - 1], fill=rgb)
-        # Centre of the patch, normalised, for sampling after decode.
+        # centre of the patch, normalised, for sampling after decode
         layout.append({"name": name, "rgb": rgb,
                        "u": (cx + cell_w / 2) / width, "v": (cy + cell_h / 2) / height})
     image.save(path)
@@ -57,7 +57,7 @@ def main():
     out = Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
 
-    # Editing media cut from the real footage (stream copy: identical frames).
+    # editing media cut from the real footage (stream copy: identical frames)
     run(["-ss", 120, "-i", source, "-t", 30, "-c", "copy", out / "clip720_30s.mp4"])
     run(["-ss", 300, "-i", source, "-t", 15,
          "-vf", "scale=3840:2160:flags=bicubic:out_color_matrix=bt709:out_range=tv",
@@ -69,12 +69,12 @@ def main():
          "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
          "-c:a", "aac", out / "clip1080p60_10s.mp4"])
 
-    # Colour reference clips.
+    # colour reference clips
     hd_layout = patch_image(1280, 720, out / "patches_1280x720.png")
     sd_layout = patch_image(720, 480, out / "patches_720x480.png")
     lossless264 = ["-c:v", "libx264", "-qp", 0, "-preset", "veryfast", "-frames:v", 30, "-r", 30]
     variants = [
-        # name, png, matrix, range, tag (None = leave unspecified)
+        # name, png, matrix, range, tag (none = leave unspecified)
         ("hd_bt709_tv", "patches_1280x720.png", "bt709", "tv", "bt709"),
         ("hd_bt601_tv", "patches_1280x720.png", "bt601", "tv", "smpte170m"),
         ("hd_bt709_pc", "patches_1280x720.png", "bt709", "pc", "bt709"),
@@ -91,14 +91,14 @@ def main():
         if tag:
             args += ["-colorspace", tag, "-color_primaries", tag, "-color_trc", tag, "-color_range", rng]
         else:
-            # Write "unspecified" (2) into the H.264 VUI; FFmpeg would
-            # otherwise copy the scaler's matrix into the stream.
+            # write "unspecified" (2) into the h.264 vui; FFmpeg would
+            # otherwise copy the scaler's matrix into the stream
             args += ["-bsf:v", "h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2"]
         args.append(out / f"{name}.mp4")
         run(args)
         manifest["clips"].append({"file": f"{name}.mp4", "matrix": matrix, "range": rng, "tagged": bool(tag),
                                   "layout": "patches_sd" if png.startswith("patches_720") else "patches_hd"})
-    # 10-bit HEVC, BT.709 limited, tagged.
+    # 10-bit hevc, bt.709 limited, tagged
     run(["-loop", 1, "-i", out / "patches_1280x720.png",
          "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p10le",
          "-c:v", "libx265", "-x265-params", "lossless=1:log-level=error", "-frames:v", 30, "-r", 30,

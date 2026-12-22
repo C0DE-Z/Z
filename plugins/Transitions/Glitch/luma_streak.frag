@@ -27,7 +27,7 @@ void main() {
         vec3 c = texture(videoTexture, clamp(uv, 0.0, 1.0)).rgb;
         float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
         float w = step(threshold, l);
-        // Bright pixels leave a fading trail behind them.
+        // bright pixels leave a fading trail behind them
         float fade = 1.0 - float(i) / float(samples + 1);
         streak = max(streak, c * w * fade);
     }

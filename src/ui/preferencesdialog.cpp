@@ -1,4 +1,6 @@
 #include "preferencesdialog.h"
+#include "ui/editorcontrols.h"
+#include "ui/dialoglayout.h"
 #include "core/shortcutmanager.h"
 #include "engine/audioengine.h"
 #include <QVBoxLayout>
@@ -11,6 +13,7 @@
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QKeySequenceEdit>
+#include <QKeyEvent>
 #include <QColorDialog>
 #include <QFileDialog>
 #include <QGridLayout>
@@ -39,16 +42,18 @@ const ColorField kColorFields[] = {
 
 PreferencesDialog::PreferencesDialog(QWidget* parent) : QDialog(parent) {
     setWindowTitle("Preferences");
-    resize(640, 520);
     setModal(true);
-    originalThemeName = ThemeManager::instance().current().name;
-    editingTheme = ThemeManager::instance().current();
+    originalTheme = ThemeManager::instance().current();
+    editingTheme = originalTheme;
 
     QVBoxLayout* mainLayout = new QVBoxLayout(this);
     mainLayout->setContentsMargins(12, 12, 12, 12);
     mainLayout->setSpacing(10);
 
     tabWidget = new QTabWidget(this);
+    tabWidget->setObjectName("preferencePages");
+    tabWidget->setUsesScrollButtons(true);
+    tabWidget->setAccessibleName("Preference categories");
 
     QWidget* generalTab = new QWidget(tabWidget);
     QFormLayout* generalLayout = new QFormLayout(generalTab);
@@ -56,20 +61,21 @@ PreferencesDialog::PreferencesDialog(QWidget* parent) : QDialog(parent) {
     generalLayout->setSpacing(10);
 
     QLabel* projectSafetyHint = new QLabel(
-        "Z asks before closing or replacing a project with unsaved changes. Use Save or Save As to keep a project on disk. "
-        "Autosave keeps a separate recovery copy (your project file is only written when you save); if Z closes "
-        "unexpectedly, it offers to recover that copy on the next start.",
+        "Save keeps your project on disk. Autosave keeps a separate recovery copy for unexpected shutdowns.",
         generalTab);
     projectSafetyHint->setWordWrap(true);
     generalLayout->addRow(projectSafetyHint);
 
-    autosaveSpin = new QSpinBox(generalTab);
+    autosaveSpin = new FocusWheel<QSpinBox>(generalTab);
     autosaveSpin->setRange(0, 60);
     autosaveSpin->setSuffix(" min");
     autosaveSpin->setSpecialValueText("Off");
     autosaveSpin->setToolTip("How often unsaved changes are copied to the recovery folder. 0 turns autosave off.");
     generalLayout->addRow("Autosave every:", autosaveSpin);
-    tabWidget->addTab(generalTab, "General");
+    reducedMotion = new QCheckBox("Reduce motion in panels, menus and effects", generalTab);
+    reducedMotion->setObjectName("reduceDockMotion");
+    generalLayout->addRow(reducedMotion);
+    tabWidget->addTab(DialogLayout::scrollPage(generalTab, "generalPage"), "General");
     buildAppearanceTab();
 
     QWidget* playbackTab = new QWidget(tabWidget);
@@ -77,16 +83,20 @@ PreferencesDialog::PreferencesDialog(QWidget* parent) : QDialog(parent) {
     playbackLayout->setContentsMargins(12, 12, 12, 12);
     playbackLayout->setSpacing(10);
 
-    playbackQualityCombo = new QComboBox(playbackTab);
+    playbackQualityCombo = new FocusWheel<QComboBox>(playbackTab);
     playbackQualityCombo->addItem("100% (Full Quality)", 1);
     playbackQualityCombo->addItem("50% (Half Quality - Fast)", 2);
     playbackQualityCombo->addItem("25% (Quarter Quality - Fastest)", 4);
+    playbackQualityCombo->addItem("Adaptive", 0);
     playbackLayout->addRow("Default Playback Quality:", playbackQualityCombo);
 
-    fpsOverlayCheck = new QCheckBox("Show HUD overlay by default", playbackTab);
+    fpsOverlayCheck = new QCheckBox("Show frame rate and render time by default", playbackTab);
     playbackLayout->addRow("", fpsOverlayCheck);
 
-    audioDeviceCombo = new QComboBox(playbackTab);
+    audioDeviceCombo = new FocusWheel<QComboBox>(playbackTab);
+    audioDeviceCombo->setObjectName("audioDeviceChoice");
+    audioDeviceCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    audioDeviceCombo->setMinimumContentsLength(16);
     audioDeviceCombo->addItem("System default", QString());
     for (const auto& device : AudioEngine::instance().outputDevices()) {
         const QString name = QString::fromStdString(device.name);
@@ -98,83 +108,109 @@ PreferencesDialog::PreferencesDialog(QWidget* parent) : QDialog(parent) {
     playbackLayout->addRow("Audio Output:", audioDeviceCombo);
     audioStatusLabel = new QLabel(playbackTab);
     audioStatusLabel->setWordWrap(true);
-    audioStatusLabel->setStyleSheet("color: #918B92; font-size: 10px;");
+    audioStatusLabel->setProperty("zRole", "hint");
     playbackLayout->addRow("", audioStatusLabel);
     refreshAudioStatus();
 
-    tabWidget->addTab(playbackTab, "Playback & Audio");
+    tabWidget->addTab(DialogLayout::scrollPage(playbackTab, "playbackPage"), "Playback");
 
     QWidget* timelineTab = new QWidget(tabWidget);
     QFormLayout* timelineLayout = new QFormLayout(timelineTab);
     timelineLayout->setContentsMargins(12, 12, 12, 12);
     timelineLayout->setSpacing(10);
 
-    snapDistanceSpin = new QSpinBox(timelineTab);
+    snapDistanceSpin = new FocusWheel<QSpinBox>(timelineTab);
     snapDistanceSpin->setRange(5, 50);
     snapDistanceSpin->setSuffix(" px");
-    timelineLayout->addRow("Snapping Magnetism:", snapDistanceSpin);
+    timelineLayout->addRow("Snap distance:", snapDistanceSpin);
 
-    timecodeFormatCombo = new QComboBox(timelineTab);
+    timecodeFormatCombo = new FocusWheel<QComboBox>(timelineTab);
     timecodeFormatCombo->addItem("Standard Timecode (MM:SS:FF)");
     timecodeFormatCombo->addItem("Milliseconds (MM:SS.mmm)");
     timecodeFormatCombo->addItem("Total Seconds");
     timelineLayout->addRow("Timecode Display Format:", timecodeFormatCombo);
 
-    tabWidget->addTab(timelineTab, "Timeline & Snapping");
+    tabWidget->addTab(DialogLayout::scrollPage(timelineTab, "timelinePage"), "Timeline");
 
     QWidget* exportTab = new QWidget(tabWidget);
     QFormLayout* exportLayout = new QFormLayout(exportTab);
     exportLayout->setContentsMargins(12, 12, 12, 12);
     exportLayout->setSpacing(10);
 
-    exportResCombo = new QComboBox(exportTab);
+    exportResCombo = new FocusWheel<QComboBox>(exportTab);
     exportResCombo->addItem("Match Project Source");
     exportResCombo->addItem("1080p Full HD (1920x1080)");
     exportResCombo->addItem("4K UHD (3840x2160)");
     exportResCombo->addItem("720p HD (1280x720)");
     exportLayout->addRow("Default Export Resolution:", exportResCombo);
 
-    exportQualityCombo = new QComboBox(exportTab);
+    exportQualityCombo = new FocusWheel<QComboBox>(exportTab);
     exportQualityCombo->addItem("High Quality (CRF 18 - Archival)", 18);
     exportQualityCombo->addItem("Balanced (CRF 22 - Recommended)", 22);
     exportQualityCombo->addItem("Fast Web (CRF 26 - Smallest)", 26);
     exportLayout->addRow("Default Video Quality:", exportQualityCombo);
 
-    tabWidget->addTab(exportTab, "Export");
+    tabWidget->addTab(DialogLayout::scrollPage(exportTab, "exportPage"), "Export");
 
     QWidget* shortcutsTab = new QWidget(tabWidget);
     QVBoxLayout* shortcutsLayout = new QVBoxLayout(shortcutsTab);
     shortcutsLayout->setContentsMargins(8, 8, 8, 8);
     shortcutsLayout->setSpacing(6);
 
-    QLabel* shortcutsHint = new QLabel("Click on any key sequence to record a custom shortcut binding.", shortcutsTab);
-    shortcutsHint->setStyleSheet("color: #9090a0; font-size: 11px;");
-    shortcutsLayout->addWidget(shortcutsHint);
+    auto* searchRow = new QHBoxLayout();
+    shortcutFilter = new QLineEdit(shortcutsTab);
+    shortcutFilter->setObjectName("shortcutFilter");
+    shortcutFilter->setPlaceholderText("Search actions, categories or keys…");
+    shortcutFilter->setAccessibleName("Find a keyboard shortcut");
+    enableClearButton(shortcutFilter, "Clear shortcut search");
+    shortcutFilter->installEventFilter(this);
+    searchRow->addWidget(shortcutFilter, 1);
+    shortcutMatches = new QLabel(shortcutsTab);
+    searchRow->addWidget(shortcutMatches);
+    shortcutsLayout->addLayout(searchRow);
+    shortcutWarning = new QLabel(shortcutsTab);
+    shortcutWarning->setObjectName("shortcutConflict");
+    shortcutWarning->setWordWrap(true);
+    shortcutWarning->setProperty("zRole", "warning");
+    shortcutWarning->setAccessibleName("Shortcut conflict");
+    shortcutWarning->setTextFormat(Qt::PlainText);
+    shortcutWarning->hide();
+    shortcutsLayout->addWidget(shortcutWarning);
 
     shortcutsTable = new QTableWidget(shortcutsTab);
+    shortcutsTable->setObjectName("shortcutTable");
+    shortcutsTable->setAccessibleName("Actions and shortcuts");
     shortcutsTable->setColumnCount(3);
     shortcutsTable->setHorizontalHeaderLabels({"Action", "Category", "Shortcut"});
     shortcutsTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     shortcutsTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     shortcutsTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     shortcutsTable->verticalHeader()->setVisible(false);
+    shortcutsTable->verticalHeader()->setDefaultSectionSize(std::max(34, fontMetrics().height() + 18));
     shortcutsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    shortcutsTable->setStyleSheet("QTableWidget { background: #08080A; border: 1px solid #303036; gridline-color: #303036; } QTableWidget::item { padding: 4px; } QTableWidget::item:selected { background: #3D1226; color: #FFB8D2; } QHeaderView::section { background: #19191F; color: #FF72AA; border: 1px solid #303036; font-weight: bold; padding: 4px; }");
     shortcutsLayout->addWidget(shortcutsTable, 1);
-
-    QPushButton* resetShortcutsBtn = new QPushButton("Reset All Shortcuts to Defaults", shortcutsTab);
-    connect(resetShortcutsBtn, &QPushButton::clicked, this, [this]() {
-        ShortcutManager::instance().resetToDefaults();
-        populateShortcutsTable();
-    });
-    shortcutsLayout->addWidget(resetShortcutsBtn, 0, Qt::AlignRight);
-
+    auto* bottom = new QHBoxLayout();
+    auto* hint = new QLabel("Enter to edit the first match. Backspace to clear a binding.", shortcutsTab);
+    hint->setWordWrap(true);
+    bottom->addWidget(hint, 1);
+    auto* reset = new QPushButton("Reset shortcuts", shortcutsTab);
+    reset->setObjectName("resetShortcuts");
+    bottom->addWidget(reset);
+    shortcutsLayout->addLayout(bottom);
+    connect(reset, &QPushButton::clicked, this, [this] { populateShortcutsTable(true); });
+    connect(shortcutFilter, &QLineEdit::textChanged, this, &PreferencesDialog::filterShortcuts);
     tabWidget->addTab(shortcutsTab, "Shortcuts");
+    connect(tabWidget, &QTabWidget::currentChanged, this, [this, shortcutsTab] {
+        if (tabWidget->currentWidget() == shortcutsTab) shortcutFilter->setFocus();
+    });
 
     mainLayout->addWidget(tabWidget);
 
     QHBoxLayout* btnLayout = new QHBoxLayout();
     QPushButton* resetBtn = new QPushButton("Restore All Defaults", this);
+    resetBtn->setObjectName("resetPreferences");
+    resetBtn->setToolTip("Preview defaults for all pages. Choose OK to keep them, or Cancel to leave your settings unchanged.");
+    resetBtn->setAutoDefault(false);
     connect(resetBtn, &QPushButton::clicked, this, &PreferencesDialog::resetToDefaults);
     btnLayout->addWidget(resetBtn);
     btnLayout->addStretch();
@@ -186,77 +222,164 @@ PreferencesDialog::PreferencesDialog(QWidget* parent) : QDialog(parent) {
 
     mainLayout->addLayout(btnLayout);
 
+    bbox->button(QDialogButtonBox::Ok)->setProperty("zRole", "primary");
     loadPreferences();
     populateShortcutsTable();
+    DialogLayout::fit(this, QSize(640, 520));
 }
 
-void PreferencesDialog::populateShortcutsTable() {
-    if (!shortcutsTable) return;
+void PreferencesDialog::populateShortcutsTable(bool defaults) {
     const auto& defs = ShortcutManager::instance().getDefinitions();
     shortcutsTable->setRowCount(static_cast<int>(defs.size()));
-
-    for (int row = 0; row < static_cast<int>(defs.size()); ++row) {
+    for (int row = 0; row < shortcutsTable->rowCount(); ++row) {
         const auto& def = defs[row];
-
-        QTableWidgetItem* actionItem = new QTableWidgetItem(def.name);
-        actionItem->setFlags(actionItem->flags() & ~Qt::ItemIsEditable);
-        shortcutsTable->setItem(row, 0, actionItem);
-
-        QTableWidgetItem* catItem = new QTableWidgetItem(def.category);
-        catItem->setFlags(catItem->flags() & ~Qt::ItemIsEditable);
-        shortcutsTable->setItem(row, 1, catItem);
-
-        QKeySequenceEdit* keyEdit = new QKeySequenceEdit(QKeySequence(def.currentKey, QKeySequence::PortableText), shortcutsTable);
-        keyEdit->setClearButtonEnabled(true); // unassigned actions show no key anywhere
-        keyEdit->setMaximumSequenceLength(1);
-        keyEdit->setStyleSheet("QKeySequenceEdit { background: #19191F; color: #FFB8D2; border: 1px solid #4E4E58; border-radius: 3px; padding: 2px 6px; font-weight: bold; } QKeySequenceEdit:focus { border-color: #FF4F91; }");
-        shortcutsTable->setCellWidget(row, 2, keyEdit);
+        auto* editor = qobject_cast<QKeySequenceEdit*>(shortcutsTable->cellWidget(row, 2));
+        if (!editor) {
+            auto* action = new QTableWidgetItem(def.name);
+            action->setFlags(action->flags() & ~Qt::ItemIsEditable);
+            action->setToolTip(def.name);
+            shortcutsTable->setItem(row, 0, action);
+            auto* category = new QTableWidgetItem(def.category);
+            category->setFlags(category->flags() & ~Qt::ItemIsEditable);
+            shortcutsTable->setItem(row, 1, category);
+            editor = new QKeySequenceEdit(shortcutsTable);
+            editor->setObjectName(def.id);
+            editor->setAccessibleName(def.name + " shortcut");
+            editor->setToolTip(def.name + "  ·  Default: " + (def.defaultKey.isEmpty() ? "Unassigned" : def.defaultKey));
+            enableClearButton(editor, "Clear shortcut for " + def.name);
+            editor->installEventFilter(this);
+            shortcutsTable->setCellWidget(row, 2, editor);
+            connect(editor, &QKeySequenceEdit::keySequenceChanged, this, [this] {
+                if (!shortcutWarning->isHidden()) validateShortcuts(false);
+            });
+        }
+        const QKeySequence sequence(defaults ? def.defaultKey : def.currentKey, QKeySequence::PortableText);
+        editor->setMaximumSequenceLength(std::max(1, int(sequence.count())));
+        editor->setKeySequence(sequence);
     }
+    shortcutWarning->hide();
+    filterShortcuts();
 }
 
-bool PreferencesDialog::saveShortcuts() {
-    if (!shortcutsTable) return true;
+void PreferencesDialog::filterShortcuts() {
+    const auto query = shortcutFilter->text().simplified().toLower();
+    const auto words = query.split(' ', Qt::SkipEmptyParts);
     const auto& defs = ShortcutManager::instance().getDefinitions();
-    // One key may trigger only one action; otherwise Qt fires neither.
-    QMap<QString, QString> owners;
-    QStringList conflicts;
-    for (int row = 0; row < static_cast<int>(defs.size()) && row < shortcutsTable->rowCount(); ++row) {
-        QKeySequenceEdit* keyEdit = qobject_cast<QKeySequenceEdit*>(shortcutsTable->cellWidget(row, 2));
-        if (!keyEdit || keyEdit->keySequence().isEmpty()) continue;
-        const QString key = keyEdit->keySequence().toString(QKeySequence::NativeText);
-        if (owners.contains(key)) conflicts << QString("%1: %2 and %3").arg(key, owners.value(key), defs[row].name);
-        else owners.insert(key, defs[row].name);
-    }
-    if (!conflicts.isEmpty()) {
-        tabWidget->setCurrentWidget(shortcutsTable->parentWidget());
-        QMessageBox::warning(this, "Shortcut Conflict",
-            "Each shortcut can only be assigned to one action:\n\n" + conflicts.join("\n") +
-            "\n\nChange or clear one of them (select the field and press Backspace) before saving.");
-        return false;
-    }
-    for (int row = 0; row < static_cast<int>(defs.size()) && row < shortcutsTable->rowCount(); ++row) {
-        QKeySequenceEdit* keyEdit = qobject_cast<QKeySequenceEdit*>(shortcutsTable->cellWidget(row, 2));
-        if (keyEdit) {
-            ShortcutManager::instance().setShortcut(defs[row].id, keyEdit->keySequence());
+    const bool category = std::any_of(defs.begin(), defs.end(), [&](const auto& def) {
+        return def.category.compare(query, Qt::CaseInsensitive) == 0;
+    });
+    auto keyAt = [&](int row) {
+        return static_cast<QKeySequenceEdit*>(shortcutsTable->cellWidget(row, 2))->keySequence();
+    };
+    auto matchesKey = [&](const QKeySequence& key) {
+        return key.toString().compare(query, Qt::CaseInsensitive) == 0 ||
+               key.toString(QKeySequence::NativeText).compare(query, Qt::CaseInsensitive) == 0;
+    };
+    bool exactKey = false;
+    if (!category && !query.isEmpty()) {
+        for (int row = 0; row < shortcutsTable->rowCount() && !exactKey; ++row) {
+            exactKey = matchesKey(keyAt(row));
         }
     }
-    ShortcutManager::instance().saveToSettings();
+    int count = 0;
+    for (int row = 0; row < shortcutsTable->rowCount(); ++row) {
+        const auto& def = defs[row];
+        const auto key = keyAt(row);
+        QString terms = def.name + " " + def.category + " " + key.toString() + " " + key.toString(QKeySequence::NativeText);
+        if (key.isEmpty()) terms += " unassigned unbound";
+        if (def.id == "edit.cut_clip") terms += " cut slice";
+        if (def.id == "tool.razor") terms += " blade cut";
+        if (def.id == "view.snap") terms += " snapping";
+        bool show = false;
+        if (category) show = def.category.compare(query, Qt::CaseInsensitive) == 0;
+        else if (exactKey) show = matchesKey(key);
+        else show = std::all_of(words.begin(), words.end(), [&](const auto& word) {
+            return terms.contains(word, Qt::CaseInsensitive);
+        });
+        shortcutsTable->setRowHidden(row, !show);
+        if (show) ++count;
+    }
+    shortcutMatches->setText(count ? QString("%1 of %2").arg(count).arg(defs.size()) : QStringLiteral("No matches"));
+    shortcutsTable->scrollToTop();
+}
+
+bool PreferencesDialog::eventFilter(QObject* watched, QEvent* event) {
+    if (auto* editor = qobject_cast<QKeySequenceEdit*>(watched); editor && event->type() == QEvent::KeyPress) {
+        const auto* press = static_cast<QKeyEvent*>(event);
+        if (press->key() == Qt::Key_Backspace && press->modifiers() == Qt::NoModifier) {
+            editor->clear();
+            return true;
+        }
+    }
+    if (watched == shortcutFilter && event->type() == QEvent::KeyPress) {
+        const int key = static_cast<QKeyEvent*>(event)->key();
+        if (key == Qt::Key_Escape && !shortcutFilter->text().isEmpty()) {
+            shortcutFilter->clear();
+            return true;
+        }
+        if (key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Down) {
+            event->accept();
+            for (int row = 0; row < shortcutsTable->rowCount(); ++row) {
+                if (shortcutsTable->isRowHidden(row)) continue;
+                shortcutsTable->setCurrentCell(row, 2);
+                shortcutsTable->cellWidget(row, 2)->setFocus(Qt::TabFocusReason);
+                break;
+            }
+            return true;
+        }
+    }
+    return QDialog::eventFilter(watched, event);
+}
+
+bool PreferencesDialog::validateShortcuts(bool focus) {
+    const auto& defs = ShortcutManager::instance().getDefinitions();
+    QMap<QString, int> owners;
+    for (int row = 0; row < shortcutsTable->rowCount(); ++row) {
+        const auto sequence = static_cast<QKeySequenceEdit*>(shortcutsTable->cellWidget(row, 2))->keySequence();
+        if (sequence.isEmpty()) continue;
+        const auto key = sequence.toString(QKeySequence::NativeText);
+        if (owners.contains(key)) {
+            shortcutWarning->setText(QString("%1 is assigned to both %2 and %3. Change or clear one before saving.")
+                                         .arg(key, defs[owners.value(key)].name, defs[row].name));
+            shortcutWarning->show();
+            if (focus) {
+                showTab("Shortcuts");
+                shortcutFilter->setText(sequence.toString());
+                shortcutsTable->setCurrentCell(row, 2);
+                shortcutsTable->cellWidget(row, 2)->setFocus();
+            }
+            return false;
+        }
+        owners.insert(key, row);
+    }
+    shortcutWarning->hide();
     return true;
 }
 
+void PreferencesDialog::saveShortcuts() {
+    auto& manager = ShortcutManager::instance();
+    const auto& defs = manager.getDefinitions();
+    for (int row = 0; row < shortcutsTable->rowCount(); ++row) {
+        auto* editor = static_cast<QKeySequenceEdit*>(shortcutsTable->cellWidget(row, 2));
+        manager.setShortcut(defs[row].id, editor->keySequence());
+    }
+    manager.saveToSettings();
+}
+
 void PreferencesDialog::loadPreferences() {
-    QSettings settings("Z-Creative", "Z");
+    QSettings settings;
+    reducedMotion->setChecked(settings.value("Interface/ReducedMotion", false).toBool());
     int qual = settings.value("Playback/QualityScale", 1).toInt();
     int qualIdx = playbackQualityCombo->findData(qual);
     if (qualIdx >= 0) playbackQualityCombo->setCurrentIndex(qualIdx);
 
-    fpsOverlayCheck->setChecked(settings.value("Playback/ShowFpsOverlay", true).toBool());
+    fpsOverlayCheck->setChecked(settings.value("Playback/ShowFpsOverlay", false).toBool());
     const QString audioDevice = settings.value("Audio/OutputDevice").toString();
     const int audioIndex = audioDeviceCombo->findData(audioDevice);
     if (audioIndex >= 0) {
         audioDeviceCombo->setCurrentIndex(audioIndex);
     } else if (!audioDevice.isEmpty()) {
-        // Remembered device is not connected right now: keep it selectable.
+        // remembered device is not connected right now: keep it selectable
         audioDeviceCombo->addItem(audioDevice + "  · not connected", audioDevice);
         audioDeviceCombo->setCurrentIndex(audioDeviceCombo->count() - 1);
     }
@@ -272,7 +395,16 @@ void PreferencesDialog::loadPreferences() {
 }
 
 void PreferencesDialog::savePreferences() {
-    QSettings settings("Z-Creative", "Z");
+    if (!validateShortcuts()) return;
+    QString error;
+    if (!ThemeManager::instance().applyCustomChanges(pendingThemes, removedThemes, &error)) {
+        QMessageBox::warning(this, "Theme", error);
+        return;
+    }
+    pendingThemes.clear();
+    removedThemes.clear();
+    QSettings settings;
+    settings.setValue("Interface/ReducedMotion", reducedMotion->isChecked());
     settings.setValue("General/AutoSaveMinutes", autosaveSpin->value());
     settings.remove("General/PromptOnExit");
 
@@ -280,16 +412,19 @@ void PreferencesDialog::savePreferences() {
     settings.setValue("Playback/ShowFpsOverlay", fpsOverlayCheck->isChecked());
     settings.remove("Playback/AudioBuffer");
     const QString audioDevice = audioDeviceCombo->currentData().toString();
-    if (audioDevice != settings.value("Audio/OutputDevice").toString() ||
-        QString::fromStdString(AudioEngine::instance().outputDeviceName()).isEmpty()) {
+    if (audioDevice != settings.value("Audio/OutputDevice").toString()) {
         settings.setValue("Audio/OutputDevice", audioDevice);
         if (!AudioEngine::instance().setOutputDevice(audioDevice.toStdString())) {
             const auto status = AudioEngine::instance().status();
-            QMessageBox::warning(this, "Audio Output",
-                QString("Could not open \"%1\". %2")
-                    .arg(audioDevice.isEmpty() ? QStringLiteral("the default device") : audioDevice,
-                         status.streamOpen ? QString("Using \"%1\" instead.").arg(QString::fromStdString(status.deviceName))
-                                           : QString::fromStdString(status.error)));
+            QMessageBox box(QMessageBox::Warning, "Audio Output", "The selected audio device could not be opened.",
+                            QMessageBox::Ok, this);
+            box.setTextFormat(Qt::PlainText);
+            box.setInformativeText(status.streamOpen
+                ? QString("Using %1 for now. Reconnect the device or choose another output in Playback.")
+                      .arg(QString::fromStdString(status.deviceName))
+                : "Check the connection or choose another output in Playback.");
+            if (!status.error.empty()) box.setDetailedText(QString::fromStdString(status.error));
+            box.exec();
         }
     }
 
@@ -299,24 +434,13 @@ void PreferencesDialog::savePreferences() {
     settings.setValue("Export/Resolution", exportResCombo->currentText());
     settings.setValue("Export/Crf", exportQualityCombo->currentData().toInt());
 
-    if (!saveShortcuts()) return;
-
-    if (!editingTheme.builtIn) {
-        QString error;
-        if (!ThemeManager::instance().saveCustomTheme(editingTheme, &error)) {
-            QMessageBox::warning(this, "Theme", error);
-            return;
-        }
-    }
+    saveShortcuts();
     ThemeManager::instance().setCurrent(editingTheme.name, true);
     accept();
 }
 
 void PreferencesDialog::reject() {
-    // Colour edits are previewed live, so cancelling must put the saved theme back.
-    if (!ThemeManager::instance().setCurrent(originalThemeName, false)) {
-        ThemeManager::instance().setCurrent("Z Pink", false);
-    }
+    ThemeManager::instance().preview(originalTheme);
     QDialog::reject();
 }
 
@@ -337,22 +461,28 @@ void PreferencesDialog::buildAppearanceTab() {
 
     QHBoxLayout* themeRow = new QHBoxLayout();
     themeRow->addWidget(new QLabel("Theme:", tab));
-    themeCombo = new QComboBox(tab);
+    themeCombo = new FocusWheel<QComboBox>(tab);
+    themeCombo->setObjectName("themeChoice");
+    themeCombo->setAccessibleName("Color theme");
+    themeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    themeCombo->setMinimumContentsLength(12);
     themeRow->addWidget(themeCombo, 1);
     layout->addLayout(themeRow);
 
     QHBoxLayout* actionRow = new QHBoxLayout();
     duplicateThemeBtn = new QPushButton("Duplicate", tab);
+    duplicateThemeBtn->setObjectName("duplicateTheme");
     deleteThemeBtn = new QPushButton("Delete", tab);
-    QPushButton* importThemeBtn = new QPushButton("Import...", tab);
-    exportThemeBtn = new QPushButton("Export...", tab);
+    deleteThemeBtn->setObjectName("deleteTheme");
+    QPushButton* importThemeBtn = new QPushButton("Import…", tab);
+    exportThemeBtn = new QPushButton("Export…", tab);
     for (QPushButton* button : {duplicateThemeBtn, deleteThemeBtn, importThemeBtn, exportThemeBtn}) actionRow->addWidget(button);
     actionRow->addStretch();
     layout->addLayout(actionRow);
 
-    QLabel* hint = new QLabel("Built-in themes are read-only. Duplicate one to make your own, or import a theme file.", tab);
+    QLabel* hint = new QLabel("Duplicate a built-in theme to edit it. Changes, imports and deletions are saved when you click OK.", tab);
     hint->setWordWrap(true);
-    hint->setStyleSheet("color: #918B92; font-size: 10px;");
+    hint->setProperty("zRole", "hint");
     layout->addWidget(hint);
 
     QGridLayout* grid = new QGridLayout();
@@ -363,6 +493,9 @@ void PreferencesDialog::buildAppearanceTab() {
         const QString key = field.key;
         QPushButton* swatch = new QPushButton(tab);
         swatch->setMinimumWidth(110);
+        swatch->setProperty("zRole", "swatch");
+        swatch->setObjectName("theme_" + key);
+        swatch->setAccessibleName(field.label);
         connect(swatch, &QPushButton::clicked, this, [this, key] { pickColor(key); });
         colorSwatches.insert(key, swatch);
         const int row = index / 2;
@@ -374,14 +507,17 @@ void PreferencesDialog::buildAppearanceTab() {
     layout->addLayout(grid);
 
     QFormLayout* metrics = new QFormLayout();
-    radiusSpin = new QSpinBox(tab);
+    radiusSpin = new FocusWheel<QSpinBox>(tab);
     radiusSpin->setRange(0, 12);
     radiusSpin->setSuffix(" px");
     metrics->addRow("Corner radius:", radiusSpin);
-    fontSizeSpin = new QSpinBox(tab);
+    fontSizeSpin = new FocusWheel<QSpinBox>(tab);
     fontSizeSpin->setRange(9, 16);
     fontSizeSpin->setSuffix(" px");
     metrics->addRow("Interface text size:", fontSizeSpin);
+    radiusSpin->setObjectName("themeRadius");
+    fontSizeSpin->setObjectName("themeTextSize");
+    for (auto* spin : {radiusSpin, fontSizeSpin}) spin->setProperty("zRole", "themeMetric");
     layout->addLayout(metrics);
     layout->addStretch();
 
@@ -400,33 +536,31 @@ void PreferencesDialog::buildAppearanceTab() {
     });
     connect(duplicateThemeBtn, &QPushButton::clicked, this, [this] {
         Theme copy = editingTheme;
-        copy.name = ThemeManager::instance().uniqueName(editingTheme.name + " Copy");
+        copy.name = ThemeManager::instance().uniqueName(editingTheme.name + " Copy", pendingThemes.keys());
         copy.builtIn = false;
         copy.fixedPalette.reset();
-        QString error;
-        if (!ThemeManager::instance().saveCustomTheme(copy, &error)) {
-            QMessageBox::warning(this, "Theme", error);
-            return;
-        }
+        pendingThemes.insert(copy.name, copy);
         refreshThemeCombo(copy.name);
     });
     connect(deleteThemeBtn, &QPushButton::clicked, this, [this] {
         const QString name = editingTheme.name;
         if (QMessageBox::question(this, "Delete Theme", QString("Delete the theme \"%1\"?").arg(name)) != QMessageBox::Yes) return;
-        if (originalThemeName == name) originalThemeName = "Z Pink";
-        ThemeManager::instance().deleteCustomTheme(name);
-        refreshThemeCombo(ThemeManager::instance().current().name);
+        pendingThemes.remove(name);
+        if (ThemeManager::instance().find(name)) removedThemes.insert(name);
+        refreshThemeCombo("Z Pink");
     });
     connect(importThemeBtn, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, "Import Theme", QDir::homePath(), "Z themes (*.json)");
         if (path.isEmpty()) return;
-        Theme imported;
         QString error;
-        if (!ThemeManager::instance().importTheme(path, &imported, &error)) {
+        auto imported = ThemeManager::readTheme(path, &error);
+        if (!imported) {
             QMessageBox::warning(this, "Import Theme", error);
             return;
         }
-        refreshThemeCombo(imported.name);
+        imported->name = ThemeManager::instance().uniqueName(imported->name, pendingThemes.keys());
+        pendingThemes.insert(imported->name, *imported);
+        refreshThemeCombo(imported->name);
     });
     connect(exportThemeBtn, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getSaveFileName(this, "Export Theme", QDir::homePath() + "/" + editingTheme.name + ".json", "Z themes (*.json)");
@@ -435,22 +569,31 @@ void PreferencesDialog::buildAppearanceTab() {
         if (!ThemeManager::instance().exportTheme(editingTheme, path, &error)) QMessageBox::warning(this, "Export Theme", error);
     });
 
-    tabWidget->addTab(tab, "Appearance");
+    tabWidget->addTab(DialogLayout::scrollPage(tab, "appearancePage"), "Appearance");
     refreshThemeCombo(editingTheme.name);
 }
 
 void PreferencesDialog::refreshThemeCombo(const QString& select) {
     syncingAppearance = true;
     themeCombo->clear();
-    themeCombo->addItems(ThemeManager::instance().themeNames());
+    auto names = ThemeManager::instance().themeNames();
+    for (const auto& name : removedThemes) names.removeAll(name);
+    for (const auto& name : pendingThemes.keys()) {
+        if (!names.contains(name)) names.append(name);
+    }
+    themeCombo->addItems(names);
     themeCombo->setCurrentText(select);
     syncingAppearance = false;
     selectTheme(themeCombo->currentText());
 }
 
 void PreferencesDialog::selectTheme(const QString& name) {
-    if (!ThemeManager::instance().setCurrent(name, false)) return;
-    editingTheme = ThemeManager::instance().current();
+    auto& manager = ThemeManager::instance();
+    const auto draft = pendingThemes.constFind(name);
+    const auto* theme = draft == pendingThemes.cend() ? manager.find(name) : &draft.value();
+    if (!theme) return;
+    editingTheme = *theme;
+    manager.preview(editingTheme);
     syncAppearanceControls();
 }
 
@@ -460,16 +603,25 @@ void PreferencesDialog::syncAppearanceControls() {
     for (const ColorField& field : kColorFields) {
         QPushButton* swatch = colorSwatches.value(field.key);
         const QColor color = editingTheme.*(field.member);
-        QPixmap pixmap(28, 14);
-        pixmap.fill(color);
-        swatch->setIcon(QIcon(pixmap));
-        swatch->setText(color.name().toUpper());
+        QPixmap chip(QSize(28, 14) * devicePixelRatioF());
+        chip.setDevicePixelRatio(devicePixelRatioF());
+        chip.fill(color);
+        QIcon icon(chip);
+        icon.addPixmap(chip, QIcon::Disabled);
+        swatch->setIconSize(QSize(28, 14));
+        swatch->setIcon(icon);
+        const auto hex = color.name().toUpper();
+        swatch->setText(hex);
+        swatch->setAccessibleDescription(hex);
+        swatch->setToolTip(editable ? QString("Change %1 color").arg(field.label) : "Duplicate the theme to change this color.");
         swatch->setEnabled(editable);
     }
     radiusSpin->setValue(editingTheme.cornerRadius);
     fontSizeSpin->setValue(editingTheme.fontSize);
-    radiusSpin->setEnabled(editable);
-    fontSizeSpin->setEnabled(editable);
+    for (auto* spin : {radiusSpin, fontSizeSpin}) {
+        spin->setButtonSymbols(editable ? QAbstractSpinBox::UpDownArrows : QAbstractSpinBox::NoButtons);
+        spin->setEnabled(editable);
+    }
     deleteThemeBtn->setEnabled(editable);
     syncingAppearance = false;
 }
@@ -477,7 +629,7 @@ void PreferencesDialog::syncAppearanceControls() {
 void PreferencesDialog::pickColor(const QString& key) {
     for (const ColorField& field : kColorFields) {
         if (key != field.key) continue;
-        const QColor chosen = QColorDialog::getColor(editingTheme.*(field.member), this, QString("Choose %1 colour").arg(field.label));
+        const QColor chosen = QColorDialog::getColor(editingTheme.*(field.member), this, QString("Choose %1 color").arg(field.label));
         if (!chosen.isValid()) return;
         editingTheme.*(field.member) = chosen;
         previewEditingTheme();
@@ -487,51 +639,57 @@ void PreferencesDialog::pickColor(const QString& key) {
 }
 
 void PreferencesDialog::previewEditingTheme() {
-    ThemeManager::instance().preview(editingTheme);
+    auto& manager = ThemeManager::instance();
+    const auto* saved = manager.find(editingTheme.name);
+    if (saved && *saved == editingTheme) pendingThemes.remove(editingTheme.name);
+    else if (!editingTheme.builtIn) pendingThemes.insert(editingTheme.name, editingTheme);
+    manager.preview(editingTheme);
 }
 
 void PreferencesDialog::resetToDefaults() {
+    reducedMotion->setChecked(false);
+    audioDeviceCombo->setCurrentIndex(0);
     playbackQualityCombo->setCurrentIndex(0);
-    fpsOverlayCheck->setChecked(true);
+    fpsOverlayCheck->setChecked(false);
     autosaveSpin->setValue(2);
     snapDistanceSpin->setValue(15);
     timecodeFormatCombo->setCurrentIndex(0);
     exportResCombo->setCurrentIndex(0);
     exportQualityCombo->setCurrentIndex(1);
     refreshThemeCombo("Z Pink");
-    ShortcutManager::instance().resetToDefaults();
-    populateShortcutsTable();
+    populateShortcutsTable(true);
 }
 
 int PreferencesDialog::getDefaultPlaybackQuality() {
-    return QSettings("Z-Creative", "Z").value("Playback/QualityScale", 1).toInt();
+    return QSettings().value("Playback/QualityScale", 1).toInt();
 }
 
 bool PreferencesDialog::getDefaultFpsOverlay() {
-    return QSettings("Z-Creative", "Z").value("Playback/ShowFpsOverlay", true).toBool();
+    return QSettings().value("Playback/ShowFpsOverlay", false).toBool();
 }
 
 int PreferencesDialog::getSnappingDistancePx() {
-    return QSettings("Z-Creative", "Z").value("Timeline/SnapDistancePx", 15).toInt();
+    return QSettings().value("Timeline/SnapDistancePx", 15).toInt();
 }
 
 int PreferencesDialog::getTimecodeFormat() {
-    return QSettings("Z-Creative", "Z").value("Timeline/TimecodeFormat", 0).toInt();
+    return QSettings().value("Timeline/TimecodeFormat", 0).toInt();
 }
 
 QString PreferencesDialog::getDefaultExportResolution() {
-    return QSettings("Z-Creative", "Z").value("Export/Resolution", "Match Project Source").toString();
+    return QSettings().value("Export/Resolution", "Match Project Source").toString();
 }
 
 int PreferencesDialog::getAutosaveMinutes() {
-    return std::clamp(QSettings("Z-Creative", "Z").value("General/AutoSaveMinutes", 2).toInt(), 0, 60);
+    return std::clamp(QSettings().value("General/AutoSaveMinutes", 2).toInt(), 0, 60);
 }
 
 void PreferencesDialog::refreshAudioStatus() {
     if (!audioStatusLabel) return;
     const auto status = AudioEngine::instance().status();
     if (!status.streamOpen) {
-        audioStatusLabel->setText("No audio output: " + QString::fromStdString(status.error.empty() ? "device unavailable" : status.error));
+        audioStatusLabel->setText("No audio output. Connect speakers or headphones and select an available device.");
+        audioStatusLabel->setToolTip(QString::fromStdString(status.error));
         return;
     }
     audioStatusLabel->setText(QString("Playing through %1 (%2), %3 Hz, %4 ch, %5 ms output latency.")
@@ -540,9 +698,9 @@ void PreferencesDialog::refreshAudioStatus() {
 }
 
 QString PreferencesDialog::getAudioOutputDevice() {
-    return QSettings("Z-Creative", "Z").value("Audio/OutputDevice").toString();
+    return QSettings().value("Audio/OutputDevice").toString();
 }
 
 int PreferencesDialog::getDefaultExportCrf() {
-    return QSettings("Z-Creative", "Z").value("Export/Crf", 22).toInt();
+    return QSettings().value("Export/Crf", 22).toInt();
 }

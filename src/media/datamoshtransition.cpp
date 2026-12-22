@@ -1,5 +1,6 @@
 #include "media/datamoshtransition.h"
-#include "media/exportencoder.h"
+#include "engine/ffmpeglock.h"
+#include "media/ffmpegprocess.h"
 #include "media/mediaimporter.h"
 
 #include <QCryptographicHash>
@@ -26,16 +27,6 @@ namespace DatamoshTransition {
 namespace {
 constexpr int kRendererVersion = 1;
 
-QProcessEnvironment ffmpegEnvironment() {
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-#ifdef _WIN32
-    env.insert("PATH", "C:\\msys64\\mingw64\\bin;C:\\msys64\\usr\\bin;" + env.value("PATH"));
-#else
-    env.insert("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:" + env.value("PATH"));
-#endif
-    return env;
-}
-
 QString fileFingerprint(const QString& path) {
     const QFileInfo info(path);
     return info.absoluteFilePath() + "|" + QString::number(info.size()) + "|" +
@@ -50,7 +41,6 @@ bool cancelled(const std::atomic_bool* cancel) {
     return cancel && cancel->load(std::memory_order_relaxed);
 }
 
-// Keeps libav objects tidy on every exit path.
 struct Decoder {
     AVFormatContext* format = nullptr;
     AVCodecContext* codec = nullptr;
@@ -114,7 +104,7 @@ Plan plan(const Request& request) {
     p.recoveryKeyframe = moshFrames < p.framesB ? p.keyframeB + moshFrames : -1;
     if (request.style == Style::Bloom) {
         p.bloomFrames = std::clamp(static_cast<int>(std::lround(std::clamp(request.bloomLength, 0.0, 1.0) * p.framesB)), 1, moshFrames);
-        // The bloom must leave at least one regular P-frame before recovery.
+        // the bloom must leave at least one regular p-frame before recovery
         p.bloomFrames = std::min(p.bloomFrames, std::max(1, moshFrames - 1));
     } else {
         p.holdFrames = std::clamp(request.holdOutgoing, 0, std::max(0, moshFrames - 1));
@@ -129,13 +119,18 @@ QString cacheDir() {
 }
 
 QString cacheKey(const Request& r) {
-    const QString identity = QString("v%1|%2|%3|%4|%5|%6|%7|%8|%9|%10x%11|%12|%13|%14")
+    QString identity = QString("v%1|%2|%3|%4|%5|%6|%7|%8|%9|%10x%11|%12|%13|%14")
         .arg(kRendererVersion)
         .arg(r.style == Style::Bloom ? "bloom" : "melt")
         .arg(fileFingerprint(r.leftPath)).arg(number(r.leftSourceStart)).arg(number(r.leftDuration))
         .arg(fileFingerprint(r.rightPath)).arg(number(r.rightSourceStart)).arg(number(r.rightDuration))
         .arg(number(r.fps)).arg(r.width).arg(r.height)
         .arg(number(r.moshLength)).arg(number(r.bloomLength)).arg(r.holdOutgoing);
+    // preserve cache keys for forward clips at normal speed
+    if (std::abs(r.leftSpeed - 1.0) > 1e-9 || r.leftReverse || std::abs(r.rightSpeed - 1.0) > 1e-9 || r.rightReverse) {
+        identity += QString("|speed %1 %2 %3 %4").arg(number(r.leftSpeed)).arg(r.leftReverse)
+                        .arg(number(r.rightSpeed)).arg(r.rightReverse);
+    }
     return QString::fromLatin1(QCryptographicHash::hash(identity.toUtf8(), QCryptographicHash::Sha1).toHex().left(16));
 }
 
@@ -162,35 +157,41 @@ Result render(const Request& request, const ProgressCallback& progress, const st
     const int height = std::max(16, request.height & ~1);
     const Plan p = plan(request);
     const double fps = std::max(1.0, request.fps);
-    const QString ffmpeg = ExportEncoding::ffmpegExecutable();
+    const QString ffmpeg = FFmpegProcess::executable();
     const QString bridgePath = cacheDir() + "/datamosh_" + cacheKey(request) + ".bridge.mp4";
     const QString partialPath = cacheDir() + "/datamosh_" + cacheKey(request) + ".partial.mp4";
     QFile::remove(bridgePath);
     QFile::remove(partialPath);
 
-    // --- 1. Bridge encode: A tail + B head, keyframes only where we want them.
     report(0.02, "Encoding bridge stream");
     const QString fit = QString("fps=%1,scale=%2:%3:force_original_aspect_ratio=decrease:flags=bicubic,"
                                 "pad=%2:%3:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p")
                             .arg(number(fps)).arg(width).arg(height);
-    // tpad clones the last picture if a source has no more frames (the
-    // transition reaches past the end of its media): never a black gap.
+    // retime before resampling. pad short sources with the last frame, not black
+    const double leftSpeed = std::clamp(request.leftSpeed, 0.05, 20.0);
+    const double rightSpeed = std::clamp(request.rightSpeed, 0.05, 20.0);
+    const auto retime = [](double duration, double speed, bool reverse) {
+        const QString span = number(duration * speed);
+        QString chain = reverse ? QString("trim=duration=%1,setpts=PTS-STARTPTS,reverse,").arg(span)
+                                : QString("setpts=PTS-STARTPTS,");
+        if (std::abs(speed - 1.0) > 1e-9) chain += QString("setpts=PTS/%1,").arg(number(speed));
+        return chain;
+    };
     const QString filter = QString(
-        "[0:v]tpad=stop_mode=clone:stop_duration=%1,%2,trim=end_frame=%3,setpts=N/(%4*TB)[a];"
-        "[1:v]tpad=stop_mode=clone:stop_duration=%5,%2,trim=end_frame=%6,setpts=N/(%4*TB)[b];"
+        "[0:v]%7tpad=stop_mode=clone:stop_duration=%1,%2,trim=end_frame=%3,setpts=N/(%4*TB)[a];"
+        "[1:v]%8tpad=stop_mode=clone:stop_duration=%5,%2,trim=end_frame=%6,setpts=N/(%4*TB)[b];"
         "[a][b]concat=n=2:v=1:a=0[v]")
         .arg(number(request.leftDuration + 1.0)).arg(fit).arg(p.framesA).arg(number(fps))
-        .arg(number(request.rightDuration + 1.0)).arg(p.framesB);
-    // A's last picture is also a keyframe (frame_num 0): B's first P-frame
-    // has frame_num 1, so once B's keyframe is removed the decoder sees an
-    // unbroken frame_num sequence and predicts B's motion from A's picture
-    // instead of discarding frames until the numbering lines up again.
+        .arg(number(request.rightDuration + 1.0)).arg(p.framesB)
+        .arg(retime(request.leftDuration, leftSpeed, request.leftReverse))
+        .arg(retime(request.rightDuration, rightSpeed, request.rightReverse));
+    // end A at frame_num 0 so b's first p-frame follows it after the keyframe drop
     QString keyframes = QString("expr:eq(n,%1)+eq(n,%2)").arg(p.keyframeB - 1).arg(p.keyframeB);
     if (p.recoveryKeyframe > 0) keyframes += QString("+eq(n,%1)").arg(p.recoveryKeyframe);
     QStringList bridgeArgs;
     bridgeArgs << "-y" << "-hide_banner" << "-loglevel" << "error" << "-nostdin"
-               << "-ss" << number(std::max(0.0, request.leftSourceStart)) << "-t" << number(request.leftDuration + 0.5) << "-i" << request.leftPath
-               << "-ss" << number(std::max(0.0, request.rightSourceStart)) << "-t" << number(request.rightDuration + 0.5) << "-i" << request.rightPath
+               << "-ss" << number(std::max(0.0, request.leftSourceStart)) << "-t" << number(request.leftDuration * leftSpeed + 0.5) << "-i" << request.leftPath
+               << "-ss" << number(std::max(0.0, request.rightSourceStart)) << "-t" << number(request.rightDuration * rightSpeed + 0.5) << "-i" << request.rightPath
                << "-filter_complex" << filter << "-map" << "[v]" << "-an"
                << "-c:v" << "libx264" << "-preset" << "veryfast" << "-crf" << "14"
                << "-bf" << "0" << "-refs" << "1" << "-g" << "100000" << "-keyint_min" << "100000"
@@ -199,7 +200,7 @@ Result render(const Request& request, const ProgressCallback& progress, const st
                << "-r" << number(fps) << bridgePath;
     {
         QProcess bridge;
-        bridge.setProcessEnvironment(ffmpegEnvironment());
+        bridge.setProcessEnvironment(FFmpegProcess::environment());
         bridge.start(ffmpeg, bridgeArgs);
         if (!runProcess(bridge, cancel, &result.error, "Bridge encode")) {
             result.cancelled = cancelled(cancel);
@@ -208,10 +209,10 @@ Result render(const Request& request, const ProgressCallback& progress, const st
         }
     }
 
-    // --- 2. Packet surgery + software decode.
     report(0.35, "Moshing packets");
     Decoder decoder;
     const QByteArray bridgeUtf8 = bridgePath.toUtf8();
+    std::unique_lock<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&decoder.format, bridgeUtf8.constData(), nullptr, nullptr) < 0 ||
         avformat_find_stream_info(decoder.format, nullptr) < 0) {
         result.error = "The bridge stream could not be read.";
@@ -227,8 +228,7 @@ Result render(const Request& request, const ProgressCallback& progress, const st
     }
     decoder.codec = avcodec_alloc_context3(codec);
     avcodec_parameters_to_context(decoder.codec, decoder.format->streams[decoder.stream]->codecpar);
-    // One thread and low delay: one picture out per packet in, in order.
-    // Corrupt pictures are the point, so they are output, not concealed away.
+    // output one picture per packet, without concealing prediction errors
     decoder.codec->thread_count = 1;
     decoder.codec->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT | AV_CODEC_FLAG_LOW_DELAY;
     decoder.codec->flags2 |= AV_CODEC_FLAG2_SHOW_ALL;
@@ -238,10 +238,10 @@ Result render(const Request& request, const ProgressCallback& progress, const st
         QFile::remove(bridgePath);
         return result;
     }
+    openLock.unlock();
     decoder.packet = av_packet_alloc();
     decoder.frame = av_frame_alloc();
 
-    // Read all packets (a few seconds of video): surgery needs random access.
     std::vector<AVPacket*> packets;
     struct PacketGuard {
         std::vector<AVPacket*>& list;
@@ -263,18 +263,15 @@ Result render(const Request& request, const ProgressCallback& progress, const st
         return result;
     }
 
-    // The packet fed to the decoder for each output slot (nullptr: drop it,
-    // the slot repeats the previous picture).
+    // a null slot repeats the previous picture
     const int total = std::min(p.totalFrames(), static_cast<int>(packets.size()));
     std::vector<AVPacket*> schedule(static_cast<size_t>(total), nullptr);
     for (int slot = 0; slot < total; ++slot) schedule[static_cast<size_t>(slot)] = packets[static_cast<size_t>(slot)];
-    schedule[static_cast<size_t>(p.keyframeB)] = nullptr;           // the datamosh: B's keyframe is gone
+    schedule[static_cast<size_t>(p.keyframeB)] = nullptr;           // the datamosh: b's keyframe is gone
     result.droppedPackets = 1;
     const int moshEnd = p.recoveryKeyframe >= 0 ? p.recoveryKeyframe : total;
     if (request.style == Style::Melt && p.holdFrames > 0) {
-        // Hold: A's last picture (itself a keyframe) is decoded again for a
-        // few slots, then B's P-frames follow, delayed by the hold. Packets
-        // stay in a valid frame_num order, so every slot decodes.
+        // repeat the last keyframe of A so the delayed p-frames keep valid numbering
         AVPacket* outgoingKey = packets[static_cast<size_t>(p.keyframeB - 1)];
         for (int slot = p.keyframeB + 1; slot < moshEnd; ++slot) {
             const int k = slot - p.keyframeB;
@@ -282,9 +279,8 @@ Result render(const Request& request, const ProgressCallback& progress, const st
                 ? outgoingKey : packets[static_cast<size_t>(p.keyframeB + k - p.holdFrames)];
             if (k <= p.holdFrames) ++result.repeatedPackets;
         }
-        result.droppedPackets += p.holdFrames; // B's last P-frames before recovery
+        result.droppedPackets += p.holdFrames; // b's last p-frames before recovery
     } else if (request.style == Style::Bloom && p.keyframeB + 1 < total) {
-        // Bloom: B's first P-frame is applied again and again.
         AVPacket* bloom = packets[static_cast<size_t>(p.keyframeB + 1)];
         for (int k = 1; k <= p.bloomFrames && p.keyframeB + k < moshEnd; ++k) {
             schedule[static_cast<size_t>(p.keyframeB + k)] = bloom;
@@ -292,9 +288,8 @@ Result render(const Request& request, const ProgressCallback& progress, const st
         }
     }
 
-    // --- 3. Encode the decoded pictures to the cache file.
     QProcess encoder;
-    encoder.setProcessEnvironment(ffmpegEnvironment());
+    encoder.setProcessEnvironment(FFmpegProcess::environment());
     encoder.setProcessChannelMode(QProcess::SeparateChannels);
     bool encoderStarted = false;
     QString encodeError;
@@ -326,7 +321,6 @@ Result render(const Request& request, const ProgressCallback& progress, const st
         return true;
     };
     const auto copyFrame = [&](const AVFrame* frame) {
-        // The bridge is yuv420p at width x height; copy the planes tightly.
         if (frame->width != width || frame->height != height || frame->format != AV_PIX_FMT_YUV420P) return false;
         uint8_t* dst = picture.data();
         for (int plane = 0; plane < 3; ++plane) {
@@ -366,7 +360,6 @@ Result render(const Request& request, const ProgressCallback& progress, const st
                          pkt ? ((pkt->flags & AV_PKT_FLAG_KEY) ? "key" : "P") : "dropped", pkt ? pkt->size : 0, gotPicture ? 1 : 0);
         }
         if (!gotPicture) {
-            // Dropped packet (or the decoder produced nothing): hold the last picture.
             if (lastPicture.empty()) continue;
             picture = lastPicture;
         }

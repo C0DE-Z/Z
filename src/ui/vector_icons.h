@@ -1,9 +1,8 @@
 #ifndef Z_UI_VECTOR_ICONS_H
 #define Z_UI_VECTOR_ICONS_H
 
+#include <QCursor>
 #include <QIcon>
-#include <QColor>
-#include <QSize>
 
 namespace VectorIcon {
 
@@ -24,15 +23,36 @@ enum class Type {
     Keyframe,
     KeyframePrev,
     KeyframeNext,
+    Stopwatch,
+    Transform,
+    Reset,
+    MoveUp,
+    MoveDown,
     Settings,
     Import,
     Plus,
     Minus,
     Cut,
-    Trash
+    Trash,
+    SelectTool,
+    RazorTool,
+    Snap,
+    LinkedSelection,
+    Camera,
+    RippleTool,
+    RollingTool,
+    SlipTool,
+    SlideTool,
+    RateStretchTool,
+    TrackSelectForwardTool,
+    TrackSelectBackwardTool,
+    HandTool,
+    ZoomTool
 };
 
-QIcon create(Type type, const QColor& color = QColor(220, 220, 235), const QSize& size = QSize(24, 24));
+enum class Tone { Normal, OnAccent };
+QIcon create(Type type, Tone tone = Tone::Normal);
+QCursor razorCursor(qreal scale);
 
 } // namespace VectorIcon
 

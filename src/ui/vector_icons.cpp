@@ -1,9 +1,53 @@
 #include "vector_icons.h"
+#include "ui/thememanager.h"
+#include <QIconEngine>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
 
 namespace VectorIcon {
+
+static void chevron(QPainter& painter, qreal tip, qreal y, qreal reach) {
+    painter.drawPolyline(QPolygonF{{tip - reach, y - reach}, {tip, y}, {tip - reach, y + reach}});
+}
+
+static const QPainterPath& bladeShape() {
+    static const auto path = [] {
+        QPainterPath blade;
+        blade.addRoundedRect(QRectF(-10, -6, 20, 12), 1.4, 1.4);
+        QPainterPath slot;
+        slot.addRoundedRect(QRectF(-6, -1, 12, 2), 1, 1);
+        QPainterPath hole;
+        hole.addEllipse(QPointF(), 2.25, 2.25);
+        blade.addPath(slot.united(hole));
+        return QTransform().translate(12, 12).rotate(-40).map(blade);
+    }();
+    return path;
+}
+
+QCursor razorCursor(qreal scale) {
+    static QCursor cached;
+    static qreal renderedAt = 0;
+    if (qFuzzyCompare(scale, renderedAt)) return cached;
+    QPixmap pixels(QSize(28, 24) * scale);
+    pixels.setDevicePixelRatio(scale);
+    pixels.fill(Qt::transparent);
+    QPainter p(&pixels);
+    p.setRenderHint(QPainter::Antialiasing);
+    // a two-tone hairline stays visible over both bright and dark footage
+    p.setPen(QPen(Qt::black, 3, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(2, 2, 2, 22);
+    p.setPen(QPen(Qt::white, 1));
+    p.drawLine(2, 2, 2, 22);
+    p.translate(5, 2);
+    p.scale(0.83, 0.83);
+    p.strokePath(bladeShape(), QPen(Qt::black, 3));
+    p.fillPath(bladeShape(), Qt::white);
+    p.end();
+    cached = QCursor(pixels, 2, 12);
+    renderedAt = scale;
+    return cached;
+}
 
 static void renderVectorShape(QPainter& p, Type type, const QRectF& r, const QColor& color) {
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -177,6 +221,36 @@ static void renderVectorShape(QPainter& p, Type type, const QRectF& r, const QCo
         p.drawLine(QPointF(cx + w * 0.14, cy), QPointF(cx - w * 0.14, cy + h * 0.26));
         break;
     }
+    case Type::Stopwatch: {
+        p.drawEllipse(QPointF(cx, cy + 1.5), 7, 7);
+        p.drawLine(QPointF(cx, 3), QPointF(cx, 6));
+        p.drawLine(QPointF(cx - 2, 3), QPointF(cx + 2, 3));
+        p.drawLine(QPointF(cx + 5, 8.5), QPointF(cx + 7, 6.5));
+        p.drawLine(QPointF(cx, cy + 1.5), QPointF(cx + 2, cy - 2.5));
+        break;
+    }
+    case Type::Transform: {
+        p.drawRect(QRectF(5, 5, 14, 14));
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        for (int x : {3, 17}) {
+            for (int y : {3, 17}) p.drawRect(QRectF(x, y, 4, 4));
+        }
+        break;
+    }
+    case Type::Reset: {
+        p.drawArc(QRectF(5, 5, 14, 14), 155 * 16, -295 * 16);
+        p.drawLine(QPointF(5.5, 9), QPointF(5.5, 4));
+        p.drawLine(QPointF(5.5, 9), QPointF(10.5, 9));
+        break;
+    }
+    case Type::MoveUp:
+    case Type::MoveDown: {
+        const int direction = type == Type::MoveDown ? 1 : -1;
+        p.drawLine(QPointF(cx - 6, cy - 3 * direction), QPointF(cx, cy + 3 * direction));
+        p.drawLine(QPointF(cx, cy + 3 * direction), QPointF(cx + 6, cy - 3 * direction));
+        break;
+    }
     case Type::Settings: {
         pen.setWidthF(1.75);
         p.setPen(pen);
@@ -206,12 +280,10 @@ static void renderVectorShape(QPainter& p, Type type, const QRectF& r, const QCo
         break;
     }
     case Type::Cut: {
-        pen.setWidthF(1.75);
-        p.setPen(pen);
-        p.drawLine(QPointF(cx - w * 0.24, cy - h * 0.24), QPointF(cx + w * 0.24, cy + h * 0.24));
-        p.drawLine(QPointF(cx + w * 0.24, cy - h * 0.24), QPointF(cx - w * 0.24, cy + h * 0.24));
-        p.drawEllipse(QPointF(cx - w * 0.24, cy + h * 0.24), w * 0.08, h * 0.08);
-        p.drawEllipse(QPointF(cx + w * 0.24, cy + h * 0.24), w * 0.08, h * 0.08);
+        p.drawEllipse(QPointF(6, 18), 3, 3);
+        p.drawEllipse(QPointF(18, 18), 3, 3);
+        p.drawLine(QPointF(8.2, 15.8), QPointF(20.5, 3));
+        p.drawLine(QPointF(3.5, 3), QPointF(15.8, 15.8));
         break;
     }
     case Type::Trash: {
@@ -227,44 +299,188 @@ static void renderVectorShape(QPainter& p, Type type, const QRectF& r, const QCo
         p.drawPath(body);
         break;
     }
+    case Type::SelectTool: {
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawPolygon(QPolygonF{{4, 2}, {20.5, 13}, {13.75, 14}, {18, 20.5}, {14.5, 22.5},
+                                {10.25, 15.5}, {5, 20.5}});
+        break;
+    }
+    case Type::RazorTool:
+        p.fillPath(bladeShape(), color);
+        break;
+    case Type::RippleTool: {
+        p.drawPolyline(QPolygonF{{3, 4}, {8, 4}, {8, 20}, {3, 20}});
+        p.drawLine(11, 12, 21, 12);
+        chevron(p, 21, 12, 4);
+        break;
+    }
+    case Type::RollingTool: {
+        p.drawLine(12, 3, 12, 21);
+        p.drawLine(9, 3, 15, 3);
+        p.drawLine(9, 21, 15, 21);
+        chevron(p, 2.5, 12, -4);
+        chevron(p, 21.5, 12, 4);
+        break;
+    }
+    case Type::SlipTool: {
+        p.drawRoundedRect(QRectF(2, 5, 20, 14), 2, 2);
+        p.drawLine(6, 12, 18, 12);
+        chevron(p, 6, 12, -2.5);
+        chevron(p, 18, 12, 2.5);
+        break;
+    }
+    case Type::SlideTool: {
+        p.fillRect(QRectF(8.25, 5, 7.5, 14), color);
+        chevron(p, 2, 12, -3.25);
+        chevron(p, 22, 12, 3.25);
+        break;
+    }
+    case Type::RateStretchTool: {
+        p.drawEllipse(QPointF(8.5, 12), 6.5, 6.5);
+        p.drawPolyline(QPolygonF{{8.5, 8.5}, {8.5, 12}, {11, 13.5}});
+        chevron(p, 22, 12, 4);
+        break;
+    }
+    case Type::TrackSelectForwardTool:
+    case Type::TrackSelectBackwardTool: {
+        if (type == Type::TrackSelectBackwardTool) {
+            p.translate(24, 0);
+            p.scale(-1, 1);
+        }
+        p.drawLine(3, 3, 3, 21);
+        for (int y : {7, 17}) {
+            p.drawLine(7, y, 21, y);
+            chevron(p, 21, y, 3);
+        }
+        break;
+    }
+    case Type::HandTool: {
+        QPainterPath hand;
+        hand.moveTo(7, 12);
+        hand.lineTo(7, 5);
+        hand.cubicTo(7, 2.7, 10.5, 2.7, 10.5, 5);
+        hand.lineTo(10.5, 10);
+        hand.lineTo(10.5, 3.5);
+        hand.cubicTo(10.5, 1.2, 14, 1.2, 14, 3.5);
+        hand.lineTo(14, 10);
+        hand.lineTo(14, 5);
+        hand.cubicTo(14, 2.7, 17.5, 2.7, 17.5, 5);
+        hand.lineTo(17.5, 11);
+        hand.lineTo(17.5, 8);
+        hand.cubicTo(17.5, 5.8, 21, 5.8, 21, 8);
+        hand.lineTo(21, 14);
+        hand.cubicTo(21, 23, 11.5, 24.5, 7, 19);
+        hand.lineTo(2.5, 13);
+        hand.cubicTo(0.8, 10.8, 3.5, 9, 5, 10.5);
+        hand.closeSubpath();
+        p.drawPath(hand);
+        break;
+    }
+    case Type::ZoomTool: {
+        p.drawEllipse(QPointF(10, 10), 7, 7);
+        p.drawLine(15, 15, 21, 21);
+        p.drawLine(7, 10, 13, 10);
+        p.drawLine(10, 7, 10, 13);
+        break;
+    }
+    case Type::Snap: {
+        p.setPen(QPen(color, 3.5, Qt::SolidLine, Qt::FlatCap));
+        QPainterPath magnet;
+        magnet.moveTo(5, 9);
+        magnet.lineTo(5, 13);
+        magnet.cubicTo(5, 22.5, 19, 22.5, 19, 13);
+        magnet.lineTo(19, 9);
+        p.drawPath(magnet);
+        p.drawLine(5, 3, 5, 7);
+        p.drawLine(19, 3, 19, 7);
+        break;
+    }
+    case Type::LinkedSelection: {
+        p.translate(12, 12);
+        p.rotate(-38);
+        p.setPen(QPen(color, 2.2, Qt::SolidLine, Qt::RoundCap));
+        for (int side : {-1, 1}) {
+            QPainterPath link;
+            link.moveTo(side * 1.5, -4.5);
+            link.lineTo(side * 6, -4.5);
+            link.cubicTo(side * 12, -4.5, side * 12, 4.5, side * 6, 4.5);
+            link.lineTo(side * 1.5, 4.5);
+            p.drawPath(link);
+        }
+        p.drawLine(-5, 0, 5, 0);
+        break;
+    }
+    case Type::Camera: {
+        QPainterPath camera;
+        camera.moveTo(4, 7);
+        camera.lineTo(7, 7);
+        camera.lineTo(9, 4);
+        camera.lineTo(15, 4);
+        camera.lineTo(17, 7);
+        camera.lineTo(20, 7);
+        camera.quadTo(22, 7, 22, 9);
+        camera.lineTo(22, 18);
+        camera.quadTo(22, 20, 20, 20);
+        camera.lineTo(4, 20);
+        camera.quadTo(2, 20, 2, 18);
+        camera.lineTo(2, 9);
+        camera.quadTo(2, 7, 4, 7);
+        p.drawPath(camera);
+        p.drawEllipse(QPointF(12, 13), 3.5, 3.5);
+        break;
+    }
     }
 }
 
-QIcon create(Type type, const QColor& color, const QSize& size) {
-    QIcon icon;
-    
-    // Normal State Pixmap (HiDPI 2x supersampled)
-    QPixmap normalPix(size * 2);
-    normalPix.fill(Qt::transparent);
-    {
-        QPainter p(&normalPix);
-        renderVectorShape(p, type, QRectF(0, 0, size.width() * 2, size.height() * 2), color);
-    }
-    normalPix.setDevicePixelRatio(2.0);
-    icon.addPixmap(normalPix, QIcon::Normal, QIcon::Off);
+// resolve colour on paint, not construction: theme previews and changes
+// must also update icons that are already attached to actions
+class IconEngine final : public QIconEngine {
+public:
+    IconEngine(Type shape, Tone tone) : shape(shape), tone(tone) {}
+    QIconEngine* clone() const override { return new IconEngine(shape, tone); }
 
-    // Active / Hover State Pixmap
-    QPixmap activePix(size * 2);
-    activePix.fill(Qt::transparent);
-    {
-        QPainter p(&activePix);
-        QColor hoverColor = (color == QColor(220, 220, 235)) ? QColor(245, 158, 248) : color.lighter(130);
-        renderVectorShape(p, type, QRectF(0, 0, size.width() * 2, size.height() * 2), hoverColor);
+    void paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State state) override {
+        const auto& colors = ThemeManager::instance().palette();
+        QColor ink = colors.ink;
+        if (mode == QIcon::Disabled) ink = colors.inkDisabled;
+        else if (tone == Tone::OnAccent || mode == QIcon::Selected) ink = colors.accentInk;
+        else if (state == QIcon::On || mode == QIcon::Active) ink = colors.accentLight;
+        const qreal scale = qMin(rect.width(), rect.height()) / 24.0;
+        painter->save();
+        painter->translate(QRectF(rect).center());
+        painter->scale(scale, scale);
+        painter->translate(-12.0, -12.0);
+        renderVectorShape(*painter, shape, QRectF(0, 0, 24, 24), ink);
+        painter->restore();
     }
-    activePix.setDevicePixelRatio(2.0);
-    icon.addPixmap(activePix, QIcon::Active, QIcon::Off);
 
-    // Disabled State Pixmap
-    QPixmap disabledPix(size * 2);
-    disabledPix.fill(Qt::transparent);
-    {
-        QPainter p(&disabledPix);
-        renderVectorShape(p, type, QRectF(0, 0, size.width() * 2, size.height() * 2), QColor(80, 80, 95));
+    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override {
+        QPixmap result(size);
+        result.fill(Qt::transparent);
+        QPainter painter(&result);
+        paint(&painter, result.rect(), mode, state);
+        return result;
     }
-    disabledPix.setDevicePixelRatio(2.0);
-    icon.addPixmap(disabledPix, QIcon::Disabled, QIcon::Off);
 
-    return icon;
+    QPixmap scaledPixmap(const QSize& size, QIcon::Mode mode, QIcon::State state, qreal scale) override {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        const QSize physicalSize = size * scale;
+#else
+        const QSize physicalSize = size;
+#endif
+        auto result = pixmap(physicalSize, mode, state);
+        result.setDevicePixelRatio(scale);
+        return result;
+    }
+
+private:
+    Type shape;
+    Tone tone;
+};
+
+QIcon create(Type type, Tone tone) {
+    return QIcon(new IconEngine(type, tone));
 }
 
 } // namespace VectorIcon

@@ -3,7 +3,7 @@ export const github = `https://github.com/${repository}`;
 export const releases = `${github}/releases`;
 const api = `https://api.github.com/repos/${repository}/releases`;
 
-// These are the artifacts published by auto_release.yml, in display order.
+// these are the artifacts published by auto_release.yml, in display order
 const packages = [
   ['Setup-Windows-x64.exe', 'Windows', 'x64 installer'],
   ['Windows-x64.zip', 'Windows', 'x64 portable ZIP'],
@@ -28,7 +28,7 @@ function isBeta(release) {
 export function selectChannels(latest, recent) {
   const published = recent.filter(item => item?.tag_name && !item.draft)
     .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at));
-  // GitHub's designated latest release can differ from the last one published.
+  // GitHub's designated latest release can differ from the last one published
   const stable = latest?.tag_name && !latest.draft && !isBeta(latest)
     ? latest : published.find(item => !isBeta(item));
   return { stable, beta: published.find(isBeta) };
@@ -41,8 +41,8 @@ async function request(path, signal) {
 }
 
 export async function loadChannels(signal) {
-  // The workflow retains ten dev builds. Query both endpoints so a burst of
-  // beta releases never displaces the stable download, or vice versa.
+  // the workflow retains ten dev builds. query both endpoints so a burst of
+  // beta releases never displaces the stable download, or vice versa
   const [latest, recent] = await Promise.allSettled([
     request('/latest', signal), request('?per_page=20', signal),
   ]);

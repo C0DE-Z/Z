@@ -1,43 +1,101 @@
 #include "media/exportencoder.h"
 
-#include <QCoreApplication>
-#include <QDir>
-#include <QFileInfo>
+#include "media/ffmpegprocess.h"
+#include <QElapsedTimer>
 #include <QProcess>
 #include <algorithm>
+#include <map>
 #include <mutex>
+#include <utility>
 
 namespace ExportEncoding {
-
-QString ffmpegExecutable() {
-#ifdef _WIN32
-    const QString bundled = QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg.exe");
-    return QFileInfo(bundled).isFile() ? bundled : QStringLiteral("ffmpeg.exe");
-#else
-    return QStringLiteral("ffmpeg");
-#endif
-}
-
-bool nvencAvailable(const QString& ffmpegPath) {
-    static std::once_flag once;
-    static bool available = false;
-    std::call_once(once, [&] {
-        QProcess probe;
-        probe.setProcessChannelMode(QProcess::MergedChannels);
-        probe.start(ffmpegPath, {"-hide_banner", "-loglevel", "error", "-f", "lavfi",
-            "-i", "color=c=black:s=256x144:d=0.1", "-frames:v", "2", "-c:v", "h264_nvenc", "-f", "null", "-"});
-        available = probe.waitForFinished(8000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0;
-    });
-    return available;
-}
 
 int nvencCqForCrf(int crf) {
     return std::clamp(crf + 1, 0, 51);
 }
 
-bool resolveNvenc(ExportEncoder choice, bool preserveAlpha, const QString& ffmpegPath) {
-    if (preserveAlpha || choice == ExportEncoder::X264) return false;
-    return nvencAvailable(ffmpegPath);
+QString label(ExportEncoder encoder) {
+    switch (encoder) {
+        case ExportEncoder::Nvenc: return QStringLiteral("NVENC");
+        case ExportEncoder::QuickSync: return QStringLiteral("Quick Sync");
+        case ExportEncoder::Amf: return QStringLiteral("AMF");
+        case ExportEncoder::VideoToolbox: return QStringLiteral("VideoToolbox");
+        default: return QStringLiteral("x264");
+    }
+}
+
+QStringList videoArguments(ExportEncoder encoder, int crf) {
+    const int quality = std::clamp(crf, 0, 51);
+    switch (encoder) {
+        case ExportEncoder::Nvenc:
+            return {"-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr",
+                    "-cq", QString::number(nvencCqForCrf(crf)), "-b:v", "0", "-pix_fmt", "yuv420p"};
+        case ExportEncoder::QuickSync:
+            // icq is the quick sync mode that behaves like crf. the encoder only takes nv12
+            return {"-c:v", "h264_qsv", "-preset", "medium", "-global_quality", QString::number(std::max(1, quality)),
+                    "-look_ahead", "0", "-pix_fmt", "nv12"};
+        case ExportEncoder::Amf:
+            // constant qp never drops below what crf would give, it just spends more bits
+            return {"-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", QString::number(quality),
+                    "-qp_p", QString::number(quality), "-qp_b", QString::number(std::min(51, quality + 2)),
+                    "-pix_fmt", "yuv420p"};
+        case ExportEncoder::VideoToolbox:
+            // 1 to 100, higher is better. constant quality needs apple silicon, intel macs fail the probe
+            return {"-c:v", "h264_videotoolbox", "-q:v", QString::number(std::clamp(100 - 2 * quality, 1, 100)),
+                    "-pix_fmt", "yuv420p"};
+        default:
+            return {"-c:v", "libx264", "-preset", "medium", "-crf", QString::number(crf),
+                    "-pix_fmt", "yuv420p", "-threads", "0"};
+    }
+}
+
+namespace {
+// runs two frames through the encoder with the same arguments an export would use
+bool probe(ExportEncoder encoder, const QString& ffmpegPath, const std::function<bool()>& cancelled) {
+    static std::mutex cacheMutex;
+    static std::map<std::pair<QString, ExportEncoder>, bool> cache;
+    const auto key = std::make_pair(ffmpegPath, encoder);
+    {
+        std::lock_guard lock(cacheMutex);
+        if (const auto known = cache.find(key); known != cache.end()) return known->second;
+    }
+
+    QProcess process;
+    process.setProcessEnvironment(FFmpegProcess::environment());
+    process.setProcessChannelMode(QProcess::MergedChannels);
+    QElapsedTimer timer;
+    timer.start();
+    QStringList arguments = {"-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                             "-i", "color=c=black:s=256x144:d=0.1", "-frames:v", "2"};
+    arguments << videoArguments(encoder, 23) << "-f" << "null" << "-";
+    process.start(ffmpegPath, arguments);
+    while (process.state() != QProcess::NotRunning) {
+        if ((cancelled && cancelled()) || timer.elapsed() >= 8000) {
+            process.kill();
+            process.waitForFinished(1000);
+            return false;
+        }
+        process.waitForFinished(30);
+    }
+    // cancellation or a transient process failure must not poison the next export
+    if (process.error() == QProcess::FailedToStart || process.exitStatus() != QProcess::NormalExit) return false;
+    std::lock_guard lock(cacheMutex);
+    return cache[key] = process.exitCode() == 0;
+}
+} // namespace
+
+ExportEncoder resolve(ExportEncoder choice, bool preserveAlpha, const QString& ffmpegPath,
+                      const std::function<bool()>& cancelled) {
+    if (preserveAlpha || choice == ExportEncoder::X264) return ExportEncoder::X264;
+    // auto stays on nvenc. the other gpu encoders are only used when asked for by name
+    const ExportEncoder wanted = choice == ExportEncoder::Auto ? ExportEncoder::Nvenc : choice;
+    return probe(wanted, ffmpegPath, cancelled) ? wanted : ExportEncoder::X264;
+}
+
+bool resolveNvenc(ExportEncoder choice, bool preserveAlpha, const QString& ffmpegPath,
+                  const std::function<bool()>& cancelled) {
+    if (choice != ExportEncoder::Auto && choice != ExportEncoder::Nvenc) return false;
+    return resolve(choice, preserveAlpha, ffmpegPath, cancelled) == ExportEncoder::Nvenc;
 }
 
 qint64 bytesPerFrame(const EncoderSpec& spec) {
@@ -59,60 +117,30 @@ QStringList buildArguments(const EncoderSpec& spec) {
           << "-color_trc" << matrixName << "-color_range" << "tv";
     }
     a << "-i" << "pipe:0";
-    if (!spec.audioSegments.empty()) {
-
-        QStringList filters;
-        QString mixInputs;
-        int inputIndex = 1;
-        int segmentIndex = 0;
-        for (const AudioSegment& segment : spec.audioSegments) {
-            if (segment.duration <= 0.0 || segment.file.isEmpty()) continue;
-            const QString label = QString("s%1").arg(segmentIndex++);
-            const QString duration = QString::number(segment.duration, 'f', 6);
-            const qint64 delayMs = std::max<qint64>(0, qRound64(segment.timelineOffset * 1000.0));
-            a << "-ss" << QString::number(segment.sourceStart, 'f', 6) << "-t" << duration << "-i" << segment.file;
-            QString gainExpr = QString::number(segment.gain, 'f', 6);
-            const QString clipT = QString("(t+%1)").arg(QString::number(segment.clipOffset, 'f', 6));
-            if (segment.fadeIn > 1e-6) {
-                gainExpr += QString("*min(1,max(0,%1/%2))").arg(clipT, QString::number(segment.fadeIn, 'f', 6));
-            }
-            if (segment.fadeOut > 1e-6) {
-                gainExpr += QString("*min(1,max(0,(%1-%2)/%3))").arg(QString::number(segment.clipDuration, 'f', 6), clipT,
-                                                                   QString::number(segment.fadeOut, 'f', 6));
-            }
-            const QString gainFilter = (segment.fadeIn > 1e-6 || segment.fadeOut > 1e-6)
-                ? QString("aeval='val(0)*%1|val(1)*%1':c=same").arg(gainExpr)
-                : QString("volume=%1").arg(gainExpr);
-            filters << QString("[%1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                               "atrim=duration=%2,asetpts=PTS-STARTPTS,%3,adelay=%4:all=1[%5]")
-                           .arg(inputIndex++).arg(duration).arg(gainFilter).arg(delayMs).arg(label);
-            mixInputs += "[" + label + "]";
-        }
-        if (segmentIndex > 0) {
-            const QString total = QString::number(std::max(spec.duration, 0.001), 'f', 6);
-            if (segmentIndex == 1) {
-                filters << QString("%1apad,atrim=duration=%2[aout]").arg(mixInputs, total);
-            } else {
-                filters << QString("%1amix=inputs=%2:normalize=0:dropout_transition=0,apad,atrim=duration=%3[aout]")
-                               .arg(mixInputs).arg(segmentIndex).arg(total);
-            }
-            a << "-filter_complex" << filters.join(';')
-              << "-map" << "0:v:0" << "-map" << "[aout]"
-              << "-c:a" << "aac" << "-b:a" << "192k";
-        } else {
-            a << "-map" << "0:v:0";
-        }
+    // inputs first (their options must not mix with output options), then the mapping
+    int nextInput = 1;
+    int audioInput = -1;
+    if (!spec.soundtrackPath.isEmpty()) {
+        a << "-f" << "f32le" << "-ar" << QString::number(spec.soundtrackRate) << "-ac" << "2"
+          << "-i" << spec.soundtrackPath;
+        audioInput = nextInput++;
     } else if (!spec.audioSource.isEmpty()) {
         a << "-ss" << QString::number(spec.audioStart, 'f', 3)
           << "-t" << QString::number(spec.duration, 'f', 3)
-          << "-i" << spec.audioSource
-          << "-map" << "0:v:0"
-          << "-map" << "1:a:0?"
-          << "-c:a" << "aac"
-          << "-b:a" << "192k";
-    } else {
-        a << "-map" << "0:v:0";
+          << "-i" << spec.audioSource;
+        audioInput = nextInput++;
     }
+    int chaptersInput = -1;
+    if (!spec.chaptersPath.isEmpty()) {
+        a << "-f" << "ffmetadata" << "-i" << spec.chaptersPath;
+        chaptersInput = nextInput++;
+    }
+    a << "-map" << "0:v:0";
+    if (audioInput >= 0) {
+        a << "-map" << QString("%1:a:0%2").arg(audioInput).arg(spec.soundtrackPath.isEmpty() ? "?" : "")
+          << "-c:a" << "aac" << "-b:a" << "192k";
+    }
+    if (chaptersInput >= 0) a << "-map_chapters" << QString::number(chaptersInput);
 
     if (spec.input == ExportPixelInput::Rgba) {
         a << "-vf" << QString("scale=out_color_matrix=%1:out_range=tv").arg(bt709 ? "bt709" : "bt601");
@@ -123,18 +151,13 @@ QStringList buildArguments(const EncoderSpec& spec) {
       << "-color_range" << "tv";
     const bool isMov = spec.outputPath.endsWith(".mov", Qt::CaseInsensitive);
     if (isMov && spec.preserveAlpha) {
-        // ProRes 4444 preserves the source alpha plane in a MOV container.
+        // ProRes 4444 preserves the source alpha plane in a mov container
         a << "-c:v" << "prores_ks" << "-profile:v" << "4444" << "-pix_fmt" << "yuva444p10le"
-          << "-alpha_bits" << "16" << "-threads" << "0" << "-movflags" << "+faststart";
-    } else if (spec.useNvenc) {
-        a << "-c:v" << "h264_nvenc" << "-preset" << "p5" << "-tune" << "hq" << "-rc" << "vbr"
-          << "-cq" << QString::number(nvencCqForCrf(spec.crf)) << "-b:v" << "0"
-          << "-pix_fmt" << "yuv420p" << "-movflags" << "+faststart";
+          << "-alpha_bits" << "16" << "-threads" << "0";
     } else {
-        a << "-c:v" << "libx264" << "-preset" << "medium" << "-crf" << QString::number(spec.crf)
-          << "-pix_fmt" << "yuv420p" << "-threads" << "0" << "-movflags" << "+faststart";
+        a << videoArguments(spec.encoder, spec.crf);
     }
-    a << spec.outputPath;
+    a << "-movflags" << "+faststart" << spec.outputPath;
     return a;
 }
 

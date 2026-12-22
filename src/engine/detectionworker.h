@@ -15,20 +15,26 @@
 #include <unordered_set>
 #include <vector>
 
-// All values needed to run detection are copied into a job. The GUI can safely
-// change a slider or class filter while a previous inference is still running.
+// snapshot job settings so ui changes cannot alter an in-flight inference
 struct DetectionWorkerSettings {
     float sensitivity = 0.45f;
     float minArea = 0.012f;
     float yoloConfidence = 0.25f;
     float yoloNmsThreshold = 0.45f;
     bool preferOpenCL = true;
-    // 0 restores the model's automatic compatibility input size.
+    // 0 restores the model's automatic compatibility input size
     int yoloInputSize = 0;
-    // Keep the inexpensive motion/contrast regions alongside semantic YOLO
-    // boxes. This is off by default so a loaded model remains uncluttered.
+    // keep the inexpensive motion/contrast regions alongside semantic yolo
+    // boxes. this is off by default so a loaded model remains uncluttered
     bool includeMotionRegions = false;
+    bool trackingAssist = true;
+    bool peopleDetail = false;
     bool classFilterEnabled = false;
+    // optional feature-track job uses the same worker, cancellation and decode path
+    bool everySourceFrame = false;
+    bool followPoint = false;
+    bool backwards = false;
+    double seedX = 0.5, seedY = 0.5;
     std::unordered_set<std::string> allowedClasses;
 };
 
@@ -37,6 +43,7 @@ enum class DetectionWorkerResultType {
     FrameDetected,
     MaskBuilt,
     ScanStarted,
+    ScanProgress,
     ScanSample,
     ScanFinished
 };
@@ -54,17 +61,20 @@ struct DetectionWorkerResult {
     bool success = true;
     bool cancelled = false;
     bool modelReady = false;
+    bool bufferedSample = false;
     std::string status;
-    // ModelLoaded: the loaded model and its classes (index = class id).
+    // ModelLoaded: the loaded model and its classes (index = class id)
     std::string modelPath;
+    std::string modelTask;
     std::vector<std::string> classNames;
     std::string classSource; // empty when names are numbered placeholders
+    int inputSize = 0;        // the model's automatic input size in pixels
+    bool inputFixed = false;  // exported for one input size only
     std::vector<DetectionBox> detections;
     std::vector<uint8_t> mask;
 };
 
-// A single persistent worker prevents ONNX/OpenCV state from crossing threads
-// and ensures expensive image work never executes from a Qt GUI callback.
+// keep onnx and OpenCV state on one worker
 class DetectionWorker {
 public:
     using ResultCallback = std::function<void(DetectionWorkerResult&&)>;
@@ -81,7 +91,7 @@ public:
         uint64_t generation,
         ResultCallback callback);
 
-    void requestFrameDetection(
+    std::shared_ptr<std::atomic_bool> requestFrameDetection(
         std::shared_ptr<const DecodedVideoFrame> frame,
         std::string sourceClipId,
         double sourceTime,
@@ -90,8 +100,8 @@ public:
         uint64_t generation,
         ResultCallback callback);
 
-    // Use when the preview does not currently own a decoded frame. Decoding
-    // happens in the worker, never from the button-click handler.
+    // use when the preview does not currently own a decoded frame. decoding
+    // happens in the worker, never from the button-click handler
     void requestSourceFrameDetection(
         std::string sourcePath,
         std::string sourceClipId,
@@ -122,6 +132,8 @@ public:
         uint64_t generation,
         ResultCallback callback);
 
+    static void bridgeShortGaps(std::deque<DetectionWorkerResult>& recent);
+    void pauseScan(bool paused);
     void cancelScan();
     void stop();
 
@@ -164,10 +176,9 @@ private:
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     bool m_stopping = false;
+    bool m_scanPaused = false;
 
-    // Latest interactive requests replace stale work. A long scan remains low
-    // priority so model loads and manual/live preview requests are not queued
-    // behind it before the scan starts.
+    // new preview requests supersede stale work and take priority over queued scans
     std::optional<Job> m_pendingModel;
     std::optional<Job> m_pendingFrame;
     std::optional<Job> m_pendingMask;

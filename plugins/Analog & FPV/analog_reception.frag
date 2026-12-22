@@ -55,7 +55,7 @@ void main() {
 
     vec2 uv = TexCoord;
 
-    // 1. Vertical Hold Drift: rolls vertically and catches near frame boundary
+    // vertical hold drift: rolls vertically and catches near frame boundary
     float vbiMask = 0.0;
     if (vHoldDrift > 0.001) {
         float rollSpeed = vHoldDrift * 0.75;
@@ -68,7 +68,7 @@ void main() {
         vbiMask = 1.0 - bar;
     }
 
-    // 2. Horizontal Sync Instability (jitter & flag waving)
+    // horizontal sync instability (jitter & flag waving)
     float scanline = floor(uv.y * res.y);
     float frameTick = floor(time * 30.0);
     if (hSyncJitter > 0.001) {
@@ -86,7 +86,7 @@ void main() {
         if (vbiMask > 0.5 && uv.x > 0.3 && uv.x < 0.7) signal = vec3(0.0);
     }
 
-    // 3. Multipath Ghosting
+    // multipath ghosting
     if (ghostStrength > 0.001) {
         vec2 gUV1 = vec2(clamp(uv.x + ghostOffset, 0.0, 1.0), uv.y);
         vec2 gUV2 = vec2(clamp(uv.x + ghostOffset * 2.15, 0.0, 1.0), uv.y);
@@ -95,14 +95,14 @@ void main() {
         signal = signal + (ghost1 * 0.85 - ghost2 * 0.25) * ghostStrength;
     }
 
-    // 4. AGC Pumping
+    // agc pumping
     if (agcPump > 0.001) {
         float agcOsc = sin(time * 1.8) * 0.4 + sin(time * 0.6 + 1.7) * 0.35 + sin(time * 4.3) * 0.25;
         float agcGain = 1.0 + agcOsc * (agcPump * 0.4);
         signal = signal * agcGain + vec3(max(0.0, agcGain - 1.0) * 0.1 * agcPump);
     }
 
-    // 5. Impulse Noise
+    // impulse noise
     if (impulseNoise > 0.001) {
         float impRand = hash1(vec2(scanline, floor(time * 60.0)));
         if (impRand > (1.0 - impulseNoise * 0.04)) {
@@ -115,7 +115,7 @@ void main() {
         }
     }
 
-    // 6. Snow / Static Noise
+    // snow / static noise
     if (snow > 0.001) {
         vec2 pixelCoord = uv * res;
         vec2 seedFine = pixelCoord + vec2(time * 137.15, time * 269.83);

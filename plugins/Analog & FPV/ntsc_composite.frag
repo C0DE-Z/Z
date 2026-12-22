@@ -62,7 +62,7 @@ void main() {
     vec3 centerYiq = rgb2yiq(centerCol);
     float yCenter = centerYiq.x;
 
-    // 1. Chroma Bandwidth Limiting
+    // chroma bandwidth limiting
     float dx = (1.0 / res.x) * (1.0 + chromaBlur * 6.0);
     float chromaDelay = (1.0 / res.x) * 1.5 * chromaBlur;
     vec2 chromaAccum = vec2(0.0);
@@ -77,7 +77,7 @@ void main() {
     }
     vec2 filteredChroma = chromaAccum / totalW;
 
-    // 2. Edge Ringing
+    // edge ringing
     float ringDx = 1.0 / res.x;
     float yL2 = rgb2yiq(texture(videoTexture, TexCoord - vec2(ringDx * 2.0, 0.0)).rgb).x;
     float yL1 = rgb2yiq(texture(videoTexture, TexCoord - vec2(ringDx, 0.0)).rgb).x;
@@ -85,20 +85,20 @@ void main() {
     float yR2 = rgb2yiq(texture(videoTexture, TexCoord + vec2(ringDx * 2.0, 0.0)).rgb).x;
     float yRinging = yCenter + ((yCenter - yL1) * 0.35 - (yL1 - yL2) * 0.18 + (yCenter - yR1) * 0.35 - (yR1 - yR2) * 0.18) * edgeRinging;
 
-    // 3. Dot Crawl & Cross-Luminance
+    // dot crawl & Cross-Luminance
     vec2 chromaDiff = abs(filteredChroma - centerYiq.yz);
     float chromaEdge = length(chromaDiff) * 3.5 + length(filteredChroma) * 0.35;
     float crawlMod = sin(scPhase) * chromaEdge * dotCrawl * 0.55;
     yRinging += crawlMod;
 
-    // 4. Cross-Color Rainbow Banding
+    // Cross-Color rainbow banding
     float highFreqLuma = (2.0 * yCenter - yL1 - yR1);
     float falseI = highFreqLuma * cos(scPhase) * crossColor * 1.8;
     float falseQ = highFreqLuma * sin(scPhase) * crossColor * 1.8;
     filteredChroma.x += falseI;
     filteredChroma.y += falseQ;
 
-    // 5. Signal Noise Floor
+    // signal noise floor
     if (signalNoise > 0.001) {
         vec2 nSeed = TexCoord * res + vec2(time * 73.1, time * 37.9);
         float nLuma = (hash1(nSeed) - 0.5) * signalNoise * 0.5;

@@ -14,3 +14,4 @@ extern const char* yuvExportShaderSource;
 extern const char* milkdropShaderSource;
 extern const char* xorShaderSource;
 extern const char* exportVertexShaderSource;
+extern const char* layerCompositeShaderSource;

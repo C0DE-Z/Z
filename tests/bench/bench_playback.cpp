@@ -1,6 +1,3 @@
-// Playback performance benchmark (not a test). Times each stage of the
-// decode -> convert -> mask path on a real clip:
-//   bench_playback <video file>
 #include "engine/videodecoder.h"
 #include "engine/maskgenerator.h"
 #include <QGuiApplication>
@@ -111,7 +108,7 @@ void benchMask(int w, int h) {
         const auto start = Clock::now();
         for (int i = 0; i < reps; ++i) {
             mask.posX = 0.4 + i * 0.001; // animated: defeats any cache
-            auto pixels = MaskGenerator::renderMask(w, h, {mask}, 0.0, "", false, "", h / 1080.0);
+            auto pixels = MaskGenerator::renderMask(w, h, {mask}, 0.0, false, h / 1080.0);
         }
         std::printf("  mask %dx%d %-24s %.2f ms\n", w, h, label, msSince(start) / reps);
     };

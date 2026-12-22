@@ -1,113 +1,273 @@
 #include "mediapool.h"
-#include <QHBoxLayout>
-#include <QPushButton>
-#include <QUrl>
+#include "ui/editorcontrols.h"
+#include "ui/thememanager.h"
+
+#include "engine/thumbnailcache.h"
+
+#include <QContextMenuEvent>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFileInfo>
+#include <QHBoxLayout>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMimeData>
+#include <QPainter>
+#include <QPushButton>
+#include <QScrollBar>
+#include <QUrl>
+
+#include <algorithm>
+
+// the list: drags carry only the media id (never the generic item data,
+// which the timeline would read as an effect name)
+class MediaPool::MediaList : public QListWidget {
+public:
+    explicit MediaList(MediaPool* owner) : QListWidget(owner), pool(owner) {
+        setObjectName("mediaList");
+        setAccessibleName("Project media");
+        setMinimumHeight(46);
+        setTextElideMode(Qt::ElideMiddle);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setDragEnabled(true);
+        setDragDropMode(QAbstractItemView::DragOnly);
+        setSelectionMode(QAbstractItemView::SingleSelection);
+        setIconSize(QSize(64, 36));
+        setUniformItemSizes(true);
+        setSpacing(1);
+    }
+
+protected:
+    QStringList mimeTypes() const override { return {QString::fromLatin1(MediaPool::kMediaMime)}; }
+    QMimeData* mimeData(const QList<QListWidgetItem*>& items) const override {
+        if (items.isEmpty()) return nullptr;
+        auto* data = new QMimeData();
+        data->setData(MediaPool::kMediaMime, items.first()->data(Qt::UserRole).toString().toUtf8());
+        return data;
+    }
+    void contextMenuEvent(QContextMenuEvent* event) override {
+        QListWidgetItem* item = itemAt(event->pos());
+        QMenu menu(this);
+        if (item) {
+            const QString id = item->data(Qt::UserRole).toString();
+            menu.addAction("Open in Source Monitor", pool, [this, id] { emit pool->mediaActivated(id); });
+            menu.addSeparator();
+        }
+        menu.addAction("Import…", pool, [this] { emit pool->importRequested(); });
+        menu.addAction("Remove Unused", pool, [this] { emit pool->removeUnusedRequested(); });
+        menu.exec(event->globalPos());
+    }
+
+private:
+    MediaPool* pool;
+};
 
 MediaPool::MediaPool(QWidget* parent) : QWidget(parent) {
-    this->setObjectName("mediaContainer");
-    this->setAttribute(Qt::WA_StyledBackground, true);
+    setObjectName("mediaContainer");
+    setAttribute(Qt::WA_StyledBackground, true);
     setAcceptDrops(true);
 
-    QVBoxLayout* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(8, 8, 8, 8);
-    layout->setSpacing(6);
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(UiMetrics::gap, UiMetrics::gap, UiMetrics::gap, UiMetrics::gap);
+    layout->setSpacing(UiMetrics::gap);
 
-    QHBoxLayout* headerLayout = new QHBoxLayout();
+    auto* headerLayout = new QHBoxLayout();
     headerLayout->setContentsMargins(0, 0, 0, 0);
-
-    QLabel* title = new QLabel("MEDIA POOL", this);
-    title->setStyleSheet("font-weight: bold; color: #FF72AA; letter-spacing: 0.8px; font-size: 10px;");
+    auto* title = new QLabel("PROJECT MEDIA", this);
+    title->setProperty("zRole", "section");
     headerLayout->addWidget(title, 1);
-
-    QPushButton* importBtn = new QPushButton("+ Import", this);
-    importButton = importBtn;
+    importButton = new QPushButton("+ Import", this);
     setImportShortcutHint(QString());
-    importBtn->setStyleSheet("QPushButton { background: #32101F; border: 1px solid #80324F; color: #FFB8D2; padding: 2px 8px; font-size: 10px; font-weight: bold; border-radius: 3px; } QPushButton:hover { background: #5C1E38; border-color: #FF4F91; color: white; }");
-    connect(importBtn, &QPushButton::clicked, this, &MediaPool::importRequested);
-    headerLayout->addWidget(importBtn);
-
+    importButton->setProperty("zRole", "secondary");
+    connect(importButton, &QPushButton::clicked, this, &MediaPool::importRequested);
+    headerLayout->addWidget(importButton);
     layout->addLayout(headerLayout);
 
-    mediaList = new QListWidget(this);
-    mediaList->setToolTip("Imported clips in current project\nDrag and drop video files here from Explorer");
+    search = new QLineEdit(this);
+    search->setObjectName("mediaSearch");
+    search->setPlaceholderText("Search media");
+    search->setAccessibleName("Search project media");
+    enableClearButton(search, "Clear media search");
+    search->installEventFilter(this);
+    connect(search, &QLineEdit::returnPressed, this, [this] {
+        if (!mediaList->isVisible()) return;
+        auto* current = mediaList->currentItem();
+        if (!current || current->isHidden()) {
+            for (int i = 0; i < mediaList->count(); ++i) {
+                if (mediaList->isRowHidden(i)) continue;
+                mediaList->setCurrentRow(i);
+                break;
+            }
+        }
+        const auto id = currentMediaId();
+        if (!id.isEmpty()) emit mediaActivated(id);
+    });
+    connect(search, &QLineEdit::textChanged, this, [this] { applyFilter(); });
+    layout->addWidget(search);
+
+    mediaList = new MediaList(this);
+    mediaList->setToolTip("Media in this project. Double-click to open in the Source Monitor; drag to the timeline "
+                          "(Ctrl inserts). Drop video files here to import them.");
     layout->addWidget(mediaList, 1);
 
-    emptyLabel = new QLabel("No media loaded.\nDrop video files here or click + Import", this);
+    emptyLabel = new QLabel("No media yet.\nDrop video files here or click + Import", this);
+    emptyLabel->setObjectName("mediaEmpty");
     emptyLabel->setAlignment(Qt::AlignCenter);
-    emptyLabel->setStyleSheet("color: #918B92; font-size: 10px; padding: 20px;");
-    layout->addWidget(emptyLabel);
+    emptyLabel->setWordWrap(true);
+    emptyLabel->setProperty("zRole", "hint");
+    layout->addWidget(emptyLabel, 1);
 
-    connect(mediaList, &QListWidget::currentTextChanged, this, &MediaPool::mediaSelected);
-
+    connect(mediaList, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* item) {
+        if (item) emit mediaSelected(item->data(Qt::UserRole).toString());
+    });
+    connect(mediaList, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) {
+        if (item) emit mediaActivated(item->data(Qt::UserRole).toString());
+    });
+    connect(&ThumbnailCache::instance(), &ThumbnailCache::updated, this, &MediaPool::refreshThumbnails);
     updateEmptyState();
+}
+
+bool MediaPool::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == search && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) &&
+        static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape && !search->text().isEmpty()) {
+        event->accept();
+        if (event->type() == QEvent::KeyPress) search->clear();
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void MediaPool::setEntries(const std::vector<Entry>& newEntries) {
+    // refreshed after every timeline edit: nothing to do when nothing changed
+    const auto same = [](const Entry& a, const Entry& b) {
+        return a.id == b.id && a.name == b.name && a.details == b.details && a.tooltip == b.tooltip &&
+               a.filePath == b.filePath && a.used == b.used && a.offline == b.offline && a.thumbnailTime == b.thumbnailTime;
+    };
+    if (newEntries.size() == entries.size() &&
+        std::equal(newEntries.begin(), newEntries.end(), entries.begin(), same) && mediaList->count() == static_cast<int>(entries.size())) {
+        return;
+    }
+    const QString current = currentMediaId();
+    const int scroll = mediaList->verticalScrollBar()->value();
+    entries = newEntries;
+    const bool blocked = mediaList->blockSignals(true);
+    mediaList->clear();
+    for (const Entry& entry : entries) {
+        auto* item = new QListWidgetItem(QString("%1\n%2").arg(entry.name, entry.details), mediaList);
+        item->setData(Qt::UserRole, entry.id);
+        item->setToolTip(entry.tooltip);
+        item->setData(Qt::AccessibleTextRole, entry.name + ", " + entry.details);
+        item->setSizeHint(QSize(0, std::max(46, mediaList->fontMetrics().lineSpacing() * 2 + 10)));
+    }
+    refreshThumbnails(QString());
+    selectMedia(current);
+    mediaList->verticalScrollBar()->setValue(scroll);
+    mediaList->blockSignals(blocked);
+    applyFilter();
+}
+
+void MediaPool::refreshThumbnails(const QString& path) {
+    for (int i = 0; i < mediaList->count() && i < static_cast<int>(entries.size()); ++i) {
+        const Entry& entry = entries[static_cast<size_t>(i)];
+        if (!path.isEmpty() && entry.filePath != path) continue;
+        QListWidgetItem* item = mediaList->item(i);
+        const QImage thumb = entry.offline || entry.filePath.isEmpty() ? QImage()
+                                                      : ThumbnailCache::instance().thumbnail(entry.filePath, entry.thumbnailTime, 36);
+        QPixmap icon(64, 36);
+        icon.fill(QColor(12, 12, 14));
+        if (!thumb.isNull()) {
+            QPainter painter(&icon);
+            const QImage fitted = thumb.scaled(icon.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            painter.drawImage((icon.width() - fitted.width()) / 2, (icon.height() - fitted.height()) / 2, fitted);
+        }
+        item->setIcon(QIcon(icon));
+    }
+}
+
+void MediaPool::applyFilter() {
+    const QString text = search ? search->text().trimmed() : QString();
+    for (int i = 0; i < mediaList->count(); ++i) {
+        QListWidgetItem* item = mediaList->item(i);
+        item->setHidden(!text.isEmpty() && !item->text().contains(text, Qt::CaseInsensitive));
+    }
+    updateEmptyState();
+}
+
+void MediaPool::selectMedia(const QString& id) {
+    const bool blocked = mediaList->blockSignals(true);
+    for (int i = 0; i < mediaList->count(); ++i) {
+        if (mediaList->item(i)->data(Qt::UserRole).toString() == id) {
+            mediaList->setCurrentRow(i);
+            break;
+        }
+    }
+    mediaList->blockSignals(blocked);
+}
+
+QString MediaPool::currentMediaId() const {
+    const QListWidgetItem* item = mediaList ? mediaList->currentItem() : nullptr;
+    return item && !item->isHidden() ? item->data(Qt::UserRole).toString() : QString();
+}
+
+int MediaPool::count() const {
+    return mediaList ? mediaList->count() : 0;
 }
 
 void MediaPool::updateEmptyState() {
-    bool hasItems = (mediaList && mediaList->count() > 0);
-    if (emptyLabel) emptyLabel->setVisible(!hasItems);
-    if (mediaList) mediaList->setVisible(hasItems);
-}
-
-void MediaPool::addMedia(const QString& name) {
-    if (name.isEmpty()) return;
-    for (int i = 0; i < mediaList->count(); ++i) {
-        if (mediaList->item(i)->text() == name) {
-            bool oldState = mediaList->signalsBlocked();
-            mediaList->blockSignals(true);
-            mediaList->setCurrentRow(i);
-            mediaList->blockSignals(oldState);
-            updateEmptyState();
-            return;
-        }
+    const bool populated = mediaList->count() > 0;
+    bool hasVisibleItems = false;
+    for (int i = 0; i < mediaList->count() && !hasVisibleItems; ++i) {
+        hasVisibleItems = !mediaList->isRowHidden(i);
     }
-    mediaList->addItem(name);
-    bool oldState = mediaList->signalsBlocked();
-    mediaList->blockSignals(true);
-    mediaList->setCurrentRow(mediaList->count() - 1);
-    mediaList->blockSignals(oldState);
-    updateEmptyState();
+    emptyLabel->setText(populated ? "No matching media.\nClear the search or try a shorter name."
+                                  : "Drop videos here or choose Import.");
+    emptyLabel->setVisible(!hasVisibleItems);
+    mediaList->setVisible(hasVisibleItems);
 }
 
 void MediaPool::clearMedia() {
+    search->clear();
+    entries.clear();
     mediaList->clear();
     updateEmptyState();
 }
 
 void MediaPool::clearSelection() {
-    mediaList->clearSelection();
+    mediaList->setCurrentRow(-1);
+}
+
+QStringList MediaPool::droppedVideos(const QMimeData* data) {
+    if (!data || !data->hasUrls()) return {};
+    static const QStringList extensions{"mp4", "m4v", "mov", "avi", "mkv", "webm", "flv", "ts"};
+    QStringList paths;
+    for (const QUrl& url : data->urls()) {
+        if (!url.isLocalFile()) return {};
+        const QString path = url.toLocalFile();
+        if (!extensions.contains(QFileInfo(path).suffix().toLower())) return {};
+        paths.append(path);
+    }
+    return paths;
 }
 
 void MediaPool::dragEnterEvent(QDragEnterEvent* event) {
-    if (event->mimeData()->hasUrls()) {
-        event->acceptProposedAction();
-    }
+    if (!droppedVideos(event->mimeData()).isEmpty()) event->acceptProposedAction();
 }
 
 void MediaPool::dragMoveEvent(QDragMoveEvent* event) {
-    if (event->mimeData()->hasUrls()) {
-        event->acceptProposedAction();
-    }
+    if (!droppedVideos(event->mimeData()).isEmpty()) event->acceptProposedAction();
 }
 
 void MediaPool::dropEvent(QDropEvent* event) {
-    if (event->mimeData()->hasUrls()) {
-        const QList<QUrl> urls = event->mimeData()->urls();
-        for (const QUrl& url : urls) {
-            if (url.isLocalFile()) {
-                QString path = url.toLocalFile();
-                QString ext = QFileInfo(path).suffix().toLower();
-                if (ext == "mp4" || ext == "m4v" || ext == "mov" || ext == "avi" || ext == "mkv" || ext == "webm" || ext == "flv" || ext == "ts") {
-                    emit fileDropped(path);
-                    event->acceptProposedAction();
-                    return;
-                }
-            }
-        }
-    }
+    const auto paths = droppedVideos(event->mimeData());
+    if (paths.isEmpty()) return;
+    event->acceptProposedAction();
+    emit filesDropped(paths);
 }
 
 void MediaPool::setImportShortcutHint(const QString& key) {
     if (!importButton) return;
-    importButton->setToolTip(key.isEmpty() ? QStringLiteral("Import video clip") : QString("Import video clip (%1)").arg(key));
+    const auto hint = QStringLiteral("Import one or more videos in order on the timeline");
+    importButton->setToolTip(key.isEmpty() ? hint : QString("%1 (%2)").arg(hint, key));
 }
