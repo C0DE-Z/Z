@@ -1,0 +1,118 @@
+#ifndef AUDIOMIXERPANEL_H
+#define AUDIOMIXERPANEL_H
+
+#include <QWidget>
+
+#include <array>
+#include <vector>
+
+class QDial;
+class QDoubleSpinBox;
+class QHBoxLayout;
+class QLabel;
+class QScrollArea;
+class QSlider;
+class QSpinBox;
+class QTimer;
+class QToolButton;
+class MixerMeter;
+
+// group each gesture as one undo step. the receiver handles mute and solo
+class AudioMixerPanel : public QWidget {
+    Q_OBJECT
+public:
+    explicit AudioMixerPanel(QWidget* parent = nullptr);
+
+    // shows the project's tracks: rebuilds the strips when tracks were added,
+    // removed or reordered, otherwise updates names, colours and values
+    void refresh();
+    // live peaks from the audio engine (linear): per track index, master L/R
+    void setMeterLevels(const std::array<float, 32>& trackPeaks, float masterLeft, float masterRight, bool clipped);
+    // ends a pending wheel / keyboard gesture now (before an undo, in tests)
+    void finishGesture();
+    bool gestureInProgress() const { return gestureActive; }
+    // the last loudness measurement of the sequence (shown under the master)
+    void setLoudnessReadout(const QString& text, const QString& details);
+    QString loudnessReadout() const;
+
+    // the controls of a track's strip (nullptr when the track has no strip)
+    QSlider* volumeFader(int trackIndex) const;
+    QDial* panKnob(int trackIndex) const;
+    QToolButton* muteButton(int trackIndex) const;
+    QToolButton* soloButton(int trackIndex) const;
+    QToolButton* effectsButton(int trackIndex) const; // -1: the master's
+    QSlider* masterFader() const { return masterFaderSlider; }
+    int stripCount() const { return static_cast<int>(strips.size()); }
+
+    // fader positions are tenths of a dB; the bottom is silence (−∞)
+    static constexpr int kMinDbTenths = -600;
+    static constexpr int kMaxDbTenths = 120;
+    static double gainFromTenths(int tenths);
+    static int tenthsFromGain(double gain);
+
+signals:
+    void editStarted(const QString& description);
+    void editChanged();
+    void editFinished();
+    void trackToggleRequested(int trackIndex, const QString& what); // "mute", "solo"
+    void trackSelected(int trackIndex);
+    // "LUFS" under the master: measure the sequence (or in to out)
+    void loudnessRequested();
+    // "FX" on a strip: edit that track's audio effects (-1: the master's)
+    void effectsRequested(int trackIndex);
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
+private:
+    struct Strip {
+        int trackIndex = -1;
+        QWidget* widget = nullptr;
+        QLabel* colorBar = nullptr;
+        QToolButton* name = nullptr;
+        QDial* pan = nullptr;
+        QSpinBox* panValue = nullptr;
+        QToolButton* mute = nullptr;
+        QToolButton* solo = nullptr;
+        QToolButton* effects = nullptr;
+        QSlider* fader = nullptr;
+        QDoubleSpinBox* dbValue = nullptr;
+        MixerMeter* meter = nullptr;
+    };
+    std::vector<Strip> strips;
+    std::vector<int> shownTrackIds; // ids of the tracks shown, in order (rebuild on change)
+
+    QScrollArea* scroll = nullptr;
+    QWidget* stripHost = nullptr;
+    QHBoxLayout* stripLayout = nullptr;
+    QLabel* emptyNote = nullptr;
+    QSlider* masterFaderSlider = nullptr;
+    QDoubleSpinBox* masterDbValue = nullptr;
+    MixerMeter* masterMeter = nullptr;
+    QLabel* loudnessLabel = nullptr;
+    QToolButton* masterEffects = nullptr;
+
+    // pan knobs are dragged relatively (up / right turns right; shift for
+    // fine steps), so a click never makes the pan jump to the pointer
+    QDial* dialDragging = nullptr;
+    QPoint dialDragOrigin;
+    int dialDragStartValue = 0;
+
+    QTimer* gestureTimer = nullptr;
+    bool gestureActive = false;
+    const QObject* gestureControl = nullptr;
+    bool updating = false;
+
+    void rebuild(const std::vector<int>& trackIndices);
+    Strip makeStrip(int trackIndex);
+    QWidget* makeMasterStrip();
+    void updateStrip(Strip& strip);
+    const Strip* stripFor(int trackIndex) const;
+    void beginGesture(const QObject* control, const QString& description);
+    void finishGestureWhenIdle();
+    void applyTrackVolume(int trackIndex, int tenths);
+    void applyTrackPan(int trackIndex, int value);
+    void applyMasterVolume(int tenths);
+};
+
+#endif // AUDIOMIXERPANEL_H

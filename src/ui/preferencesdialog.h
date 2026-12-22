@@ -24,9 +24,9 @@ public:
     static int getTimecodeFormat();
     static QString getDefaultExportResolution();
     static int getDefaultExportCrf();
-    // Minutes between autosave snapshots; 0 turns autosave off.
+    // minutes between autosave snapshots; 0 turns autosave off
     static int getAutosaveMinutes();
-    // Audio output device name; empty = system default.
+    // audio output device name; empty = system default
     static QString getAudioOutputDevice();
 
 public slots:
@@ -39,7 +39,6 @@ private slots:
 private:
     QTabWidget* tabWidget = nullptr;
 
-    // Appearance
     QComboBox* themeCombo = nullptr;
     QMap<QString, QPushButton*> colorSwatches;
     QSpinBox* radiusSpin = nullptr;
@@ -48,7 +47,9 @@ private:
     QPushButton* deleteThemeBtn = nullptr;
     QPushButton* exportThemeBtn = nullptr;
     Theme editingTheme;
-    QString originalThemeName;
+    Theme originalTheme;
+    QMap<QString, Theme> pendingThemes;
+    QSet<QString> removedThemes;
     bool syncingAppearance = false;
 
     void buildAppearanceTab();
@@ -58,28 +59,31 @@ private:
     void pickColor(const QString& key);
     void previewEditingTheme();
 
-    // Playback
     QComboBox* playbackQualityCombo = nullptr;
     QCheckBox* fpsOverlayCheck = nullptr;
     QComboBox* audioDeviceCombo = nullptr;
     class QLabel* audioStatusLabel = nullptr;
     void refreshAudioStatus();
 
-    // Timeline
     QSpinBox* autosaveSpin = nullptr;
+    QCheckBox* reducedMotion = nullptr;
     QSpinBox* snapDistanceSpin = nullptr;
     QComboBox* timecodeFormatCombo = nullptr;
 
-    // Export
     QComboBox* exportResCombo = nullptr;
     QComboBox* exportQualityCombo = nullptr;
 
-    // Shortcuts
     class QTableWidget* shortcutsTable = nullptr;
 
     void loadPreferences();
-    void populateShortcutsTable();
-    bool saveShortcuts();
+    QLineEdit* shortcutFilter = nullptr;
+    QLabel* shortcutMatches = nullptr;
+    QLabel* shortcutWarning = nullptr;
+    void populateShortcutsTable(bool defaults = false);
+    void filterShortcuts();
+    bool validateShortcuts(bool focus = true);
+    void saveShortcuts();
+    bool eventFilter(QObject* watched, QEvent* event) override;
 };
 
 #endif // PREFERENCESDIALOG_H

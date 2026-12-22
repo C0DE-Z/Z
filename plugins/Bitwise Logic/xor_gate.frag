@@ -22,7 +22,13 @@ uniform float chromaShift;
 void main() {
     vec2 uv = TexCoord;
     vec4 color = texture(videoTexture, uv);
-    uvec3 iColor = uvec3(color.rgb * 255.0);
+    vec2 pos = uv + vec2(spatial, 0.0);
+    vec2 offset = vec2(chromaShift, 0.0);
+    vec3 channels = vec3(texture(videoTexture, pos + offset).r,
+                         texture(videoTexture, pos).g,
+                         texture(videoTexture, pos - offset).b);
+    color.rgb = mix(channels, texture(feedbackTexture, pos).rgb, clamp(temporal, 0.0, 1.0));
+    uvec3 iColor = uvec3(round(clamp(color.rgb, 0.0, 1.0) * 255.0));
     uvec3 mask = uvec3(uint(xorR), uint(xorG), uint(xorB));
     iColor = iColor ^ mask;
     FragColor = vec4(vec3(iColor) / 255.0, color.a);

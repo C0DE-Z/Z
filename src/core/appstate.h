@@ -2,10 +2,12 @@
 #define APPSTATE_H
 
 #include <QObject>
-#include <QList>
-#include <QJsonObject>
+#include <deque>
+#include <QStringList>
 #include "project.h"
 
+// undo history: snapshots of the whole project, each with the name of the
+// edit that followed it
 class AppState : public QObject {
     Q_OBJECT
 
@@ -15,12 +17,26 @@ public:
         return inst;
     }
 
-    void pushUndoState();
+    // records the project as it is before an edit. `label` names the edit;
+    // when it is only known afterwards, nameLastStep() sets it
+    void pushUndoState(const QString& label = QString());
+    // names the newest step if it has no name yet
+    void nameLastStep(const QString& label);
+    bool lastStepNamed() const { return !undoNames.isEmpty() && !undoNames.last().isEmpty(); }
     void notifyStateChanged() { emit stateChanged(); }
     bool undo();
     bool redo();
     void clear();
+    // forgets the undo and redo history, keeping the project as it is
+    void clearHistory();
     int undoStackSize() const { return static_cast<int>(undoStack.size()); }
+    int redoStackSize() const { return static_cast<int>(redoStack.size()); }
+    // names of the edits undo would revert, oldest first, and of the edits
+    // redo would re-apply, next one first. unnamed steps are "Edit"
+    QStringList undoStepNames() const;
+    QStringList redoStepNames() const;
+    // true when older steps were dropped (the history keeps the last 50)
+    bool historyTrimmed() const { return trimmed; }
 
     double currentPlayhead() const { return playhead; }
     void setPlayhead(double time) { playhead = time; }
@@ -31,12 +47,19 @@ public:
 signals:
     void stateRestored(); // emitted after undo/redo
     void stateChanged();
+    // the list of steps or their names changed
+    void historyChanged();
+    // pushUndoState recorded a new step (not undo or redo)
+    void stepRecorded();
 
 private:
     AppState() = default;
-    
-    QList<QJsonObject> undoStack;
-    QList<QJsonObject> redoStack;
+
+    std::deque<Project> undoStack;
+    std::deque<Project> redoStack;
+    QStringList undoNames; // parallel to undoStack: the edit after each state
+    QStringList redoNames; // parallel to redoStack
+    bool trimmed = false;
 
     double playhead = 0.0;
     bool playing = false;

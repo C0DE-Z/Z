@@ -1,12 +1,6 @@
 #pragma once
 
-// Crash recovery: per-session lock files and autosave snapshots.
-//
-// Every running editor holds a lock file in the recovery folder. A clean exit
-// removes it together with the session's snapshots. A lock whose process is
-// gone means that session ended unexpectedly (crash, power loss, killed);
-// its snapshots are then offered for recovery on the next start. Snapshots
-// are written atomically (QSaveFile) and never touch the user's project file.
+// recover only abandoned sessions. snapshots never replace the project file
 
 #include <QByteArray>
 #include <QDateTime>
@@ -31,25 +25,25 @@ public:
     QString directory() const { return dir; }
     QString sessionId() const { return session; }
 
-    // Writes this session's lock file. Returns false if the folder is not
-    // writable (recovery is then unavailable; the caller should say so).
+    // writes this session's lock file. returns false if the folder is not
+    // writable (recovery is then unavailable; the caller should say so)
     bool beginSession();
-    // Clean exit: removes the lock and this session's snapshots.
+    // clean exit: removes the lock and this session's snapshots
     void endSession();
 
-    // Snapshots left by sessions whose process is no longer running, newest
-    // first. Sessions that left no snapshot are cleaned up silently.
+    // snapshots left by sessions whose process is no longer running, newest
+    // first. sessions that left no snapshot are cleaned up silently
     std::vector<Snapshot> orphanedSnapshots();
-    // Deletes a snapshot (and its session's lock once it has no snapshots).
+    // deletes a snapshot (and its session's lock once it has no snapshots)
     void discard(const Snapshot& snapshot);
 
-    // Atomically writes this session's snapshot for `originalPath`.
-    // Thread-safe with respect to other calls for this session.
+    // atomically writes this session's snapshot for `originalPath`.
+    // thread-safe with respect to other calls for this session
     bool writeSnapshot(const QByteArray& projectJson, const QString& originalPath, QString* error = nullptr);
-    // Removes this session's snapshot for a project (after a manual save).
+    // removes this session's snapshot for a project (after a manual save)
     void removeSnapshot(const QString& originalPath);
 
-    // Reads a snapshot file: returns the project JSON object.
+    // reads a snapshot file: returns the project json object
     static bool readSnapshot(const QString& file, QJsonObject& project, QString* originalPath = nullptr,
                              QDateTime* savedAt = nullptr, QString* error = nullptr);
 

@@ -1,9 +1,6 @@
 name: Auto-Build & Publish Release (Windows, Linux, macOS)
 
-# main/master and version tags publish normal releases. The dev branch
-# publishes development builds: a pre-release (never marked "latest", so the
-# in-app update check ignores it) built with Z_DEVELOPER_BUILD=ON (console
-# window with live logs) and labelled with the run number and commit.
+# keep dev builds off latest so the stable updater ignores them
 
 on:
   push:
@@ -20,7 +17,7 @@ permissions:
   contents: write
 
 concurrency:
-  # A newer dev commit supersedes a dev build that is still running.
+  # a newer dev commit supersedes a dev build that is still running
   group: auto-release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
 
@@ -52,13 +49,13 @@ jobs:
             if [[ "$LATEST" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
               NEXT="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
             fi
-            # Never go below the version already in CMakeLists.txt.
+            # never go below the version already in CMakeLists.txt
             VERSION=$(printf '%s\n' "$NEXT" "$CMAKE_VERSION" | grep -v '^$' | sort -V | tail -1)
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF}" == "refs/heads/dev" ]]; then
-            # Same X.Y.Z as the next release (the app's update check needs a
-            # plain version); the tag and label identify the dev build.
+            # same x.y.z as the next release (the app's update check needs a
+            # plain version); the tag and label identify the dev build
             LABEL="dev.${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
             echo "channel=dev" >> "$GITHUB_OUTPUT"
             echo "label=$LABEL" >> "$GITHUB_OUTPUT"
@@ -95,7 +92,6 @@ jobs:
       - name: Stamp Version
         shell: bash
         run: sed -i.bak -E 's/^(project\(z VERSION )[0-9]+\.[0-9]+\.[0-9]+/\1${{ needs.version.outputs.version }}/' CMakeLists.txt && rm -f CMakeLists.txt.bak
-      # --- Linux Setup ---
       - name: Install Linux Dependencies
         if: matrix.platform == 'linux'
         run: |
@@ -107,14 +103,12 @@ jobs:
             libswscale-dev libswresample-dev portaudio19-dev \
             libsqlite3-dev libopencv-dev pkg-config zip tar
 
-      # --- macOS Setup ---
       - name: Install macOS Dependencies
         if: matrix.platform == 'macos'
         run: |
           brew update
           brew install qt6 ffmpeg opencv portaudio sqlite3 pkg-config ninja cmake
 
-      # --- Windows Setup ---
       - name: Setup MSYS2 UCRT64 on Windows
         if: matrix.platform == 'windows'
         uses: msys2/setup-msys2@v2
@@ -133,27 +127,25 @@ jobs:
             mingw-w64-ucrt-x86_64-sqlite3
             zip
 
-      # --- Build Process (Linux & macOS) ---
       - name: Build Executable (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
-          cmake --build build --config Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
+          cmake --build build --config Release --target z
 
-      # --- Build Process (Windows) ---
       - name: Build Executable (Windows)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
-          cmake --build build --config Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
+          cmake --build build --config Release --target z
 
       - name: Verify portable CPU instructions
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
-          # Runners may support AVX-512; user CPUs often do not. A binary
-          # using it crashes at startup with an illegal instruction.
+          # runners may support avx-512; user CPUs often do not. a binary
+          # using it crashes at startup with an illegal instruction
           count=$(objdump -d --no-show-raw-insn build/bin/z.exe | grep -cE '%zmm|\{%k[0-7]\}' || true)
           if [[ "$count" -ne 0 ]]; then
             echo "z.exe contains $count AVX-512 instructions; release builds must be portable."
@@ -178,7 +170,6 @@ jobs:
             exit 1
           fi
 
-      # --- Packaging Binaries ---
       - name: Package Windows Binary (bundle all DLLs)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
@@ -219,25 +210,56 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
           .\installer\smoke-test-windows.ps1 $package
 
+      # cmake --install lays out bin/z, share/z/plugins and the license. the
+      # checks below fail the job instead of shipping a package with a hole in it
       - name: Package Linux Binary
         if: matrix.platform == 'linux'
         run: |
-          mkdir -p release_pkg
-          cp build/bin/z release_pkg/ 2>/dev/null || cp build/z release_pkg/
-          cp -r plugins release_pkg/
-          cp -r docs release_pkg/
-          tar -czvf Z-VideoEditor-Linux-x64.tar.gz -C release_pkg .
+          cmake --install build --prefix release_pkg
+          test -x release_pkg/bin/z
+          test -f release_pkg/share/licenses/z/LICENSE
+          expected=$(find plugins -type f -name '*.frag' | wc -l)
+          staged=$(find release_pkg/share/z/plugins -type f -name '*.frag' | wc -l)
+          if [[ "$staged" -ne "$expected" || "$expected" -eq 0 ]]; then
+            echo "Staged $staged of $expected shaders."
+            exit 1
+          fi
+          tar -czf Z-VideoEditor-Linux-x64.tar.gz -C release_pkg .
+
+      - name: Verify extracted Linux package
+        if: matrix.platform == 'linux'
+        run: |
+          package="$RUNNER_TEMP/z-linux-package"
+          mkdir -p "$package"
+          tar -xzf Z-VideoEditor-Linux-x64.tar.gz -C "$package"
+          cd "$RUNNER_TEMP"
+          QT_QPA_PLATFORM=offscreen Z_AUDIO_MUTED=1 "$package/bin/z" --package-smoke-test
 
       - name: Package macOS Binary
         if: matrix.platform == 'macos'
         run: |
-          mkdir -p release_pkg
-          cp -r build/bin/*.app release_pkg/ 2>/dev/null || cp -r build/*.app release_pkg/ 2>/dev/null || cp build/bin/z release_pkg/
-          cp -r plugins release_pkg/
-          cp -r docs release_pkg/
-          cd release_pkg && zip -r ../Z-VideoEditor-macOS.zip .
+          cmake --install build --prefix release_pkg
+          app=release_pkg/z.app
+          test -x "$app/Contents/MacOS/z"
+          test -f "$app/Contents/Resources/LICENSE"
+          expected=$(find plugins -type f -name '*.frag' | wc -l)
+          staged=$(find "$app/Contents/Resources/plugins" -type f -name '*.frag' | wc -l)
+          if [[ "$staged" -ne "$expected" || "$expected" -eq 0 ]]; then
+            echo "Staged $staged of $expected shaders."
+            exit 1
+          fi
+          # -y keeps symlinks inside the bundle as symlinks
+          cd release_pkg && zip -qry ../Z-VideoEditor-macOS.zip .
 
-      # --- Upload Package Artifact ---
+      - name: Verify extracted macOS package
+        if: matrix.platform == 'macos'
+        run: |
+          package="$RUNNER_TEMP/z-macos-package"
+          mkdir -p "$package"
+          unzip -q Z-VideoEditor-macOS.zip -d "$package"
+          cd "$RUNNER_TEMP"
+          QT_QPA_PLATFORM=offscreen Z_AUDIO_MUTED=1 "$package/z.app/Contents/MacOS/z" --package-smoke-test
+
       - name: Upload Package Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -288,7 +310,11 @@ jobs:
             echo "- **Windows (x64)**: \`Z-VideoEditor-Windows-x64.zip\`"
             echo "- **Windows installer (x64)**: \`Z-VideoEditor-Setup-Windows-x64.exe\`"
             echo "- **Linux (x64)**: \`Z-VideoEditor-Linux-x64.tar.gz\`"
-            echo "- **macOS**: \`Z-VideoEditor-macOS.zip\`"
+            echo "- **macOS (Apple Silicon)**: \`Z-VideoEditor-macOS.zip\`"
+            echo
+            echo "The Windows packages are self-contained. The Linux and macOS packages use the system libraries:"
+            echo "- Linux is built on the current Ubuntu LTS and needs its Qt 6, FFmpeg, OpenCV, PortAudio and SQLite runtime packages plus the \`ffmpeg\` command."
+            echo "- macOS is built against Homebrew and needs \`brew install qt ffmpeg opencv portaudio sqlite\`."
           } > release_notes.md
           cat release_notes.md
 
@@ -296,7 +322,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
-          # Tag the commit that was built (not the default branch).
+          # tag the commit that was built (not the default branch)
           target_commitish: ${{ github.sha }}
           name: ${{ needs.version.outputs.channel == 'dev' && format('Z Video Editor Dev Build {0}', needs.version.outputs.tag) || format('Z Video Editor {0}', needs.version.outputs.tag) }}
           body_path: release_notes.md
@@ -311,7 +337,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Old dev builds pile up quickly (one per push); keep the newest ones.
+      # old dev builds pile up quickly (one per push); keep the newest ones
       - name: Keep only the newest dev builds
         if: needs.version.outputs.channel == 'dev'
         env:
@@ -325,13 +351,12 @@ jobs:
             gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
           done
 
-      # Only normal releases bump the version on their branch; dev builds
-      # reuse the next version number and never commit.
+      # only normal releases bump the version on their branch; dev builds
+      # reuse the next version number and never commit
       - name: Commit version bump back to branch
         if: startsWith(github.ref, 'refs/heads/') && needs.version.outputs.channel == 'stable'
         run: |
           sed -i -E 's/^(project\(z VERSION )[0-9]+\.[0-9]+\.[0-9]+/\1${{ needs.version.outputs.version }}/' CMakeLists.txt
-          sed -i -E 's/(#define Z_APP_VERSION ")[0-9]+\.[0-9]+\.[0-9]+/\1${{ needs.version.outputs.version }}/' src/main.cpp
           if git diff --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -24,7 +24,8 @@ import struct
 import subprocess
 import sys
 
-MINGW_BIN = r"C:\msys64\mingw64\bin"
+# same switch as run_tests.bat
+MINGW_BIN = os.path.join(os.environ.get("Z_TEST_PREFIX", r"C:\msys64\mingw64"), "bin")
 
 
 def tool(name):
@@ -55,7 +56,7 @@ class PeFile:
         for i in range(sections):
             name = d[sec:sec + 8].rstrip(b"\0").decode("latin-1")
             if name.startswith("/") and string_table is not None:
-                # Long section names (".debug_info") live in the COFF string table.
+                # long section names (".debug_info") live in the coff string table
                 start = string_table + int(name[1:])
                 name = d[start:d.index(b"\0", start)].decode("latin-1")
             vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", d, sec + 8)
@@ -105,7 +106,7 @@ def demangle(names):
 
 
 def short(name, limit=140):
-    # Drop argument lists for readability.
+    # drop argument lists for readability
     depth = 0
     cut = None
     for i, ch in enumerate(name):
@@ -162,7 +163,7 @@ class Symbolizer:
                 for rva, lines in zip(rva_list, groups):
                     names = [lines[i] for i in range(0, len(lines), 2)]
                     names = [n for n in names if n and n != "??"]
-                    # addr2line -i prints innermost first; keep the chain.
+                    # addr2line -i prints innermost first; keep the chain
                     self.cache[(m, rva)] = [short(n) for n in names] or [f"{base_name}+0x{rva:x}"]
                 continue
             if m not in self.exports:

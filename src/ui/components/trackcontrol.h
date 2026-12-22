@@ -17,9 +17,7 @@ public:
     void populateTracks(const std::vector<TimelineTrack>& tracks);
     void selectTrack(int index);
     int getSelectedTrack() const;
-    // Tooltip hints for the clip buttons, from the active shortcut bindings
-    // (empty = unassigned, no key shown).
-    void setShortcutHints(const QString& cutClipKey, const QString& deleteClipKey);
+    void setShortcutHints(const QString& videoKey, const QString& audioKey);
 
 signals:
     void trackSelected(int index);
@@ -29,19 +27,31 @@ signals:
     void moveUpRequested();
     void moveDownRequested();
     void deleteTrackRequested();
-    void cutClipRequested();
-    void deleteClipRequested();
     void hideToggleRequested();
     void lockToggleRequested();
     void muteToggleRequested();
     void volumeRequested();
     void renameRequested();
     void duplicateRequested();
+    // track colour picked from the list's menu ("" = the default colour)
+    void colorRequested(const QString& hex);
 
 private:
     QListWidget* trackList;
-    QPushButton* cutClipButton = nullptr;
-    QPushButton* deleteClipButton = nullptr;
+    class QToolButton* expandButton = nullptr;
+    QWidget* tools = nullptr;
+    QPushButton* newVideo = nullptr;
+    QPushButton* newAudio = nullptr;
+    QPushButton* lockButton = nullptr;
+    QPushButton* moreButton = nullptr;
+    std::vector<std::string> trackColors; // per row, for the colour menu
+    int videoRows = 0;
+    std::vector<TimelineTrackType> trackTypes;
+    void showListMenu(const QPoint& pos);
+    void updateDisclosure();
+    void updateMoveButtons();
+    QPushButton* upTrackButton = nullptr;
+    QPushButton* downTrackButton = nullptr;
 };
 
 #endif

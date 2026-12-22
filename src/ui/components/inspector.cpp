@@ -1,4 +1,5 @@
 #include "inspector.h"
+#include "ui/editorcontrols.h"
 #include "ui/vector_icons.h"
 #include <QLabel>
 #include <QSlider>
@@ -10,17 +11,64 @@
 #include <QPainter>
 #include <QMouseEvent>
 #include <QColor>
-#include <QInputDialog>
+#include <QDoubleSpinBox>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QSignalBlocker>
 #include <QComboBox>
-#include <QDebug>
-#include <functional>
+#include <QStandardItemModel>
+#include <QRegularExpression>
+#include <QScrollBar>
+#include <QStylePainter>
 #include <algorithm>
+#include <cmath>
 #include "ui/thememanager.h"
 
-// Painting colours follow the active theme (see ThemedColor).
-#define QColor ThemedColor
-
 namespace {
+class ParameterName final : public QPushButton {
+public:
+    explicit ParameterName(const QString& name, QWidget* parent) : QPushButton(name, parent) {
+        setProperty("zRole", "parameter");
+        setAccessibleName("Edit " + name + " in timeline");
+        setToolTip(name + "\nSelect this parameter for timeline keyframe editing");
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        setFlat(true);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        option.text = fontMetrics().elidedText(text(), Qt::ElideRight, width() - 8);
+        option.text.replace('&', "&&");
+        QStylePainter painter(this);
+        painter.drawControl(QStyle::CE_PushButton, option);
+    }
+};
+
+// some plug-ins describe enumerations in their labels. only offer named
+// choices for an exhaustive sequence; keep the numeric control for legacy
+// values, fractional animation and plug-ins with free-form labels
+QStringList namedValues(const ShaderParameter& param, QString& label) {
+    if (param.isBool || param.minVal != 0 || param.maxVal < 1 || param.maxVal > 64 || !label.endsWith(')')) return {};
+    const auto start = label.lastIndexOf(" (0");
+    if (start <= 0) return {};
+    static const QRegularExpression entry(R"((\d+)(?:=|\s+)([^()]+?)(?=\s+\d+(?:=|\s+)|$))");
+    const auto options = label.mid(start + 2, label.size() - start - 3);
+    QStringList names;
+    qsizetype next = 0;
+    auto matches = entry.globalMatch(options);
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        if (match.capturedStart() != next || match.captured(1).toInt() != names.size()) return {};
+        names << match.captured(2).trimmed();
+        next = match.capturedEnd() + 1;
+    }
+    if (next != options.size() + 1 || names.size() != param.maxVal + 1) return {};
+    label.truncate(start);
+    return names;
+}
+
 class CurvePreviewWidget : public QWidget {
 public:
     CurvePreviewWidget(ShaderParameter param,
@@ -63,15 +111,13 @@ protected:
 
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        p.fillRect(rect(), QColor("#111116"));
-        p.setPen(QColor("#303036"));
+        const auto& colors = ThemeManager::instance().palette();
+        p.fillRect(rect(), colors.canvas);
+        p.setPen(colors.line);
         p.drawRect(rect().adjusted(0, 0, -1, -1));
 
         const auto& keyframes = m_param.curve.getKeyframes();
-        if (keyframes.empty()) {
-            p.setPen(QColor("#918B92"));
-            p.drawText(rect().adjusted(8, 4, -8, -4), Qt::AlignLeft | Qt::AlignVCenter, "Static value (Click to add keyframe curve)");
-        } else {
+        if (!keyframes.empty()) {
             double minTime = keyframes.front().time;
             double maxTime = keyframes.back().time;
             double timeSpan = std::max(1.0, maxTime - minTime);
@@ -85,7 +131,7 @@ protected:
                 return QPoint(x, y);
             };
 
-            p.setPen(QPen(QColor("#FF4F91"), 1.5));
+            p.setPen(QPen(colors.accent, 1.5));
             QPoint prev;
             bool havePrev = false;
             for (const auto& kf : keyframes) {
@@ -95,7 +141,7 @@ protected:
                 havePrev = true;
             }
 
-            p.setBrush(QColor("#FF72AA"));
+            p.setBrush(colors.accentLight);
             p.setPen(Qt::NoPen);
             for (const auto& kf : keyframes) {
                 QPoint pt = toPoint(kf.time, kf.value);
@@ -103,7 +149,7 @@ protected:
             }
 
             int x = 8 + static_cast<int>(((m_playheadTime - minTime) / timeSpan) * (width() - 16));
-            p.setPen(QPen(QColor("#FFB8D2"), 1.5, Qt::DashLine));
+            p.setPen(QPen(colors.accentSelected, 1.5, Qt::DashLine));
             p.drawLine(x, 2, x, height() - 2);
         }
     }
@@ -113,94 +159,103 @@ private:
     double m_playheadTime = 0.0;
 };
 
-class ScrubLabel : public QLabel {
+class ParameterEditor final : public FocusWheel<QDoubleSpinBox> {
 public:
-    ScrubLabel(double minVal, double maxVal, double defaultVal, double initialVal, QWidget* parent = nullptr)
-        : QLabel(parent), minVal(minVal), maxVal(maxVal), defaultVal(defaultVal), currentVal(initialVal) {
-        setCursor(Qt::SizeHorCursor);
-        setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        setStyleSheet("color: #FFB8D2; font-family: 'JetBrains Mono', monospace; font-weight: bold; background: #19191F; border: 1px solid #4E4E58; padding: 2px 6px; border-radius: 3px;");
-        setMinimumWidth(65);
-        setToolTip("Click & Drag to scrub value\nDouble-click to type value\nRight-click to reset to default");
-        updateText();
+    ParameterEditor(double minimum, double maximum, double defaultValue, double initial, QWidget* parent)
+        : FocusWheel<QDoubleSpinBox>(parent), resetValue(defaultValue) {
+        setDecimals(5);
+        setRange(minimum, maximum);
+        setButtonSymbols(QAbstractSpinBox::NoButtons);
+        setValue(initial);
+        setMinimumWidth(74);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setFocusPolicy(Qt::StrongFocus);
+        setAlignment(Qt::AlignRight);
+        setKeyboardTracking(false);
+        setSingleStep(std::max(0.00001, (maximum - minimum) * 0.005));
+        setToolTip("Drag to adjust · Shift for precision · Double-click to type · Right-click to reset");
+        lineEdit()->setCursor(Qt::SizeHorCursor);
+        lineEdit()->installEventFilter(this);
     }
 
-    void setValue(double val) {
-        currentVal = std::clamp(val, minVal, maxVal);
-        updateText();
-    }
-    double getValue() const { return currentVal; }
-
-    std::function<void(double)> onValueChanged;
     std::function<void()> onEditingStarted;
 
 protected:
-    void mousePressEvent(QMouseEvent* event) override {
-        if (event->button() == Qt::LeftButton) {
-            isDragging = true;
-            lastX = event->position().x();
-            if (onEditingStarted) onEditingStarted();
-        } else if (event->button() == Qt::RightButton) {
-            if (onEditingStarted) onEditingStarted();
-            currentVal = defaultVal;
-            updateText();
-            if (onValueChanged) onValueChanged(currentVal);
-        }
+    QString textFromValue(double value) const override {
+        if (!prefix().isEmpty() && value == std::round(value)) return locale().toString(value, 'f', 0);
+        QString text = QDoubleSpinBox::textFromValue(value);
+        const auto decimal = text.indexOf(locale().decimalPoint());
+        while (decimal >= 0 && text.size() > decimal + 3 && text.endsWith(locale().zeroDigit())) text.chop(1);
+        return text;
     }
-    void mouseMoveEvent(QMouseEvent* event) override {
-        if (isDragging) {
-            int dx = event->position().x() - lastX;
-            lastX = event->position().x();
-            double range = maxVal - minVal;
-            double step = (range > 0.0 ? range : 1.0) * 0.005; 
-            currentVal += dx * step;
-            currentVal = std::clamp(currentVal, minVal, maxVal);
-            updateText();
-            if (onValueChanged) onValueChanged(currentVal);
+
+    bool eventFilter(QObject* object, QEvent* event) override {
+        if (object != lineEdit()) return QDoubleSpinBox::eventFilter(object, event);
+        switch (event->type()) {
+        case QEvent::MouseButtonPress: {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (mouse->button() == Qt::RightButton) {
+                if (onEditingStarted) onEditingStarted();
+                setValue(resetValue);
+                return true;
+            }
+            if (mouse->button() != Qt::LeftButton) break;
+            setFocus(Qt::MouseFocusReason);
+            startX = mouse->globalPosition().x();
+            startValue = value();
+            dragging = true;
+            adjusted = false;
+            return true;
         }
-    }
-    void mouseReleaseEvent(QMouseEvent* event) override {
-        if (event->button() == Qt::LeftButton) {
-            isDragging = false;
+        case QEvent::MouseMove: {
+            if (!dragging) break;
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            const double dx = mouse->globalPosition().x() - startX;
+            if (std::abs(dx) < 2 && !adjusted) return true;
+            if (!adjusted && onEditingStarted) onEditingStarted();
+            adjusted = true;
+            setValue(startValue + dx * singleStep() * (mouse->modifiers() & Qt::ShiftModifier ? 0.1 : 1.0));
+            return true;
         }
-    }
-    void mouseDoubleClickEvent(QMouseEvent* event) override {
-        Q_UNUSED(event);
-        bool ok = false;
-        double val = QInputDialog::getDouble(
-            this, "Enter Parameter Value", "Value:", 
-            currentVal, minVal, maxVal, 4, &ok
-        );
-        if (ok) {
-            if (onEditingStarted) onEditingStarted();
-            currentVal = std::clamp(val, minVal, maxVal);
-            updateText();
-            if (onValueChanged) onValueChanged(currentVal);
+        case QEvent::MouseButtonRelease:
+            if (!dragging) break;
+            dragging = false;
+            if (!adjusted) selectAll();
+            return true;
+        case QEvent::MouseButtonDblClick:
+            dragging = false;
+            setFocus(Qt::MouseFocusReason);
+            selectAll();
+            return true;
+        case QEvent::ContextMenu:
+            return true;
+        default:
+            break;
         }
+        return QDoubleSpinBox::eventFilter(object, event);
     }
-    void wheelEvent(QWheelEvent* event) override {
+
+    void focusInEvent(QFocusEvent* event) override {
         if (onEditingStarted) onEditingStarted();
-        double range = maxVal - minVal;
-        double step = (range > 0.0 ? range : 1.0) * 0.05;
-        if (event->angleDelta().y() > 0) {
-            currentVal += step;
-        } else {
-            currentVal -= step;
+        QDoubleSpinBox::focusInEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_Escape) {
+            lineEdit()->setText(prefix() + textFromValue(value()));
+            selectAll();
+            event->accept();
+            return;
         }
-        currentVal = std::clamp(currentVal, minVal, maxVal);
-        updateText();
-        if (onValueChanged) onValueChanged(currentVal);
-        event->accept();
+        QDoubleSpinBox::keyPressEvent(event);
     }
 
 private:
-    double minVal, maxVal, defaultVal, currentVal;
-    bool isDragging = false;
-    int lastX = 0;
-
-    void updateText() {
-        setText(QString::number(currentVal, 'f', 3));
-    }
+    double resetValue;
+    bool dragging = false;
+    bool adjusted = false;
+    double startX = 0;
+    double startValue = 0;
 };
 }
 
@@ -209,60 +264,78 @@ Inspector::Inspector(QWidget* parent) : QWidget(parent) {
     mainLayout->setContentsMargins(0, 0, 0, 0);
 
     scrollArea = new QScrollArea(this);
+    scrollArea->setObjectName("inspectorScroll");
     scrollArea->setWidgetResizable(true);
     scrollArea->setFrameShape(QFrame::NoFrame);
     scrollWidget = new QWidget(scrollArea);
     scrollLayout = new QVBoxLayout(scrollWidget);
     scrollLayout->setAlignment(Qt::AlignTop);
-    scrollLayout->setSpacing(8);
-
-    scrollWidget->setLayout(scrollLayout);
+    scrollLayout->setContentsMargins(0, 0, 0, 0);
+    scrollLayout->setSpacing(UiMetrics::gap);
     scrollArea->setWidget(scrollWidget);
     mainLayout->addWidget(scrollArea);
 
     clearInspector();
 }
 
-void Inspector::clearInspector() {
+void Inspector::resetContents() {
     activeEffectId.clear();
+    effectTitle.clear();
     currentParameters.clear();
     timeUpdateCallbacks.clear();
-    QLayoutItem* item;
-    while ((item = scrollLayout->takeAt(0)) != nullptr) {
-        if (item->widget()) {
-            item->widget()->deleteLater();
+    while (auto* item = scrollLayout->takeAt(0)) {
+        if (auto* widget = item->widget()) {
+            widget->hide();
+            widget->deleteLater();
         }
         delete item;
     }
+    scrollArea->verticalScrollBar()->setValue(0);
+}
 
+void Inspector::clearInspector() {
+    if (activeEffectId.isEmpty() && scrollLayout->count()) return;
+    resetContents();
     QWidget* emptyWidget = new QWidget(this);
     QVBoxLayout* emptyLayout = new QVBoxLayout(emptyWidget);
-    emptyLayout->setContentsMargins(20, 60, 20, 20);
+    emptyLayout->setContentsMargins(12, 20, 12, 12);
     emptyLayout->setSpacing(8);
     emptyLayout->setAlignment(Qt::AlignCenter);
 
-    QLabel* noSelLabel = new QLabel("NO EFFECT SELECTED", emptyWidget);
+    QLabel* noSelLabel = new QLabel("No effect selected", emptyWidget);
     noSelLabel->setAlignment(Qt::AlignCenter);
-    noSelLabel->setStyleSheet("font-weight: bold; font-size: 11px; letter-spacing: 1px; color: #C3BEC3;");
+    noSelLabel->setProperty("zRole", "heading");
     emptyLayout->addWidget(noSelLabel);
 
-    QLabel* hintLabel = new QLabel("Select an active effect from the stack or double-click an effect from the Library to inspect and edit parameters.", emptyWidget);
+    QLabel* hintLabel = new QLabel("Select a video clip, then add an effect or choose one you've already applied.", emptyWidget);
     hintLabel->setAlignment(Qt::AlignCenter);
     hintLabel->setWordWrap(true);
-    hintLabel->setStyleSheet("color: #918B92; font-size: 10px; line-height: 14px;");
+    hintLabel->setProperty("zRole", "hint");
     emptyLayout->addWidget(hintLabel);
+    auto* add = new QPushButton("Browse effects", emptyWidget);
+    connect(add, &QPushButton::clicked, this, &Inspector::browseRequested);
+    emptyLayout->addWidget(add);
+    auto* active = new QPushButton("Active effects", emptyWidget);
+    connect(active, &QPushButton::clicked, this, &Inspector::stackRequested);
+    emptyLayout->addWidget(active);
 
     scrollLayout->addWidget(emptyWidget);
 }
 
+int Inspector::keyIndexAt(const AnimationCurve& curve, double time) {
+    const auto& keys = curve.getKeyframes();
+    if (keys.empty() || !std::isfinite(time)) return -1;
+    auto nearest = std::lower_bound(keys.begin(), keys.end(), time,
+        [](const Keyframe& key, double t) { return key.time < t; });
+    if (nearest == keys.end() || (nearest != keys.begin() && time - (nearest - 1)->time < nearest->time - time)) {
+        --nearest;
+    }
+    return std::abs(nearest->time - time) < 0.001 ? static_cast<int>(nearest - keys.begin()) : -1;
+}
+
 void Inspector::setCurrentTime(double currentTime) {
     currentPlayheadTime = currentTime;
-    for (auto& cb : timeUpdateCallbacks) {
-        cb(currentTime);
-    }
-    if (scrollWidget) {
-        scrollWidget->update();
-    }
+    for (auto& update : timeUpdateCallbacks) update(currentTime, false);
 }
 
 void Inspector::updateParameterValue(const QString& paramName, double value) {
@@ -273,107 +346,93 @@ void Inspector::updateParameterValue(const QString& paramName, double value) {
             break;
         }
     }
-    setCurrentTime(currentPlayheadTime);
+    for (auto& update : timeUpdateCallbacks) update(currentPlayheadTime, true);
 }
 
 void Inspector::syncParameters(const std::vector<ShaderParameter>& parameters) {
-    if (parameters.size() != currentParameters.size()) {
-        // Structure changed — caller should reload via loadEffect.
-        currentParameters = parameters;
-    } else {
-        for (size_t i = 0; i < parameters.size(); ++i) {
-            currentParameters[i].currentVal = parameters[i].currentVal;
-            currentParameters[i].curve = parameters[i].curve;
-        }
+    if (!hasEffect()) return;
+    const bool sameLayout = parameters.size() == currentParameters.size() &&
+        std::equal(parameters.begin(), parameters.end(), currentParameters.begin(), [](const auto& a, const auto& b) {
+            return a.name == b.name && a.label == b.label && a.isBool == b.isBool &&
+                   a.minVal == b.minVal && a.maxVal == b.maxVal && a.defaultVal == b.defaultVal;
+        });
+    if (!sameLayout) {
+        const QString key = activeEffectId;
+        const QString title = effectTitle;
+        loadEffect(key, parameters, currentPlayheadTime, title);
+        return;
     }
-    // Force repaint of curve preview widgets by triggering time update
-    if (scrollWidget) scrollWidget->update();
-    setCurrentTime(currentPlayheadTime);
+    currentParameters = parameters;
+    for (auto& update : timeUpdateCallbacks) update(currentPlayheadTime, true);
 }
 
-void Inspector::loadEffect(const QString& effectId, const std::vector<ShaderParameter>& parameters, double currentTime) {
-    activeEffectId.clear();
-    currentParameters.clear();
-    timeUpdateCallbacks.clear();
-    QLayoutItem* item;
-    while ((item = scrollLayout->takeAt(0)) != nullptr) {
-        if (item->widget()) {
-            item->widget()->deleteLater();
-        }
-        delete item;
-    }
-
+void Inspector::loadEffect(const QString& effectId, const std::vector<ShaderParameter>& parameters, double currentTime,
+                           const QString& displayName) {
+    resetContents();
     activeEffectId = effectId;
+    effectTitle = displayName.isEmpty() ? effectId : displayName;
     currentParameters = parameters;
     currentPlayheadTime = currentTime;
 
-    QWidget* headerWidget = new QWidget(this);
-    headerWidget->setStyleSheet("background: #19191F; border: 1px solid #303036; border-radius: 4px; padding: 4px;");
-    QHBoxLayout* headerLayout = new QHBoxLayout(headerWidget);
-    headerLayout->setContentsMargins(6, 4, 6, 4);
+    auto* header = new QFrame(scrollWidget);
+    header->setObjectName("inspectedEffectHeader");
+    auto* headerLayout = new QVBoxLayout(header);
+    headerLayout->setContentsMargins(UiMetrics::gap, UiMetrics::gap, UiMetrics::gap, UiMetrics::inset);
+    headerLayout->setSpacing(UiMetrics::gap);
+    auto* title = new ElidedLabel(effectTitle, header);
+    title->setObjectName("inspectedEffectTitle");
+    title->setProperty("zRole", "heading");
+    headerLayout->addWidget(title);
 
-    QLabel* titleLabel = new QLabel(QString("EFFECT: %1").arg(effectId.toUpper()), this);
-    titleLabel->setStyleSheet("font-weight: bold; color: #FF72AA; font-size: 11px; letter-spacing: 0.5px; border: none; background: transparent;");
-    headerLayout->addWidget(titleLabel, 1);
-
-    QPushButton* removeButton = new QPushButton("Remove", this);
-    removeButton->setStyleSheet(
-        "QPushButton { background: #32101F; border: 1px solid #80324F; color: #FFB8D2; padding: 3px 8px; border-radius: 3px; font-weight: bold; }"
-        "QPushButton:hover { background: #5C1E38; color: white; }"
-    );
-    connect(removeButton, &QPushButton::clicked, this, [this, effectId]() {
-        emit removeEffectRequested(effectId);
-    });
-    headerLayout->addWidget(removeButton);
-
-    scrollLayout->addWidget(headerWidget);
+    auto* actions = new QHBoxLayout;
+    actions->setSpacing(UiMetrics::tight);
+    auto* stackButton = new QPushButton("Active effects", header);
+    stackButton->setProperty("zRole", "compact");
+    stackButton->setToolTip("Show the effect stack and choose masks");
+    connect(stackButton, &QPushButton::clicked, this, &Inspector::stackRequested);
+    actions->addWidget(stackButton, 1);
+    auto* removeButton = new QPushButton("Remove", header);
+    removeButton->setObjectName("removeInspectedEffect");
+    removeButton->setProperty("zRole", "compact");
+    removeButton->setToolTip("Remove " + effectTitle + " from this stack");
+    connect(removeButton, &QPushButton::clicked, this, [this, effectId] { emit removeEffectRequested(effectId); });
+    actions->addWidget(removeButton);
+    headerLayout->addLayout(actions);
+    scrollLayout->addWidget(header);
 
     for (size_t pIdx = 0; pIdx < currentParameters.size(); ++pIdx) {
         const auto& param = currentParameters[pIdx];
-        QWidget* rowWidget = new QWidget(this);
-        QHBoxLayout* rowLayout = new QHBoxLayout(rowWidget);
-        rowLayout->setContentsMargins(0, 2, 0, 2);
-        rowLayout->setSpacing(6);
-
-        QPushButton* labelButton = new QPushButton(QString::fromStdString(param.label), this);
-        labelButton->setFlat(true);
-        labelButton->setStyleSheet("text-align: left; color: #F7F4F6; padding: 2px; font-weight: 600; font-size: 11px;");
-        labelButton->setToolTip("Click to select parameter for Timeline keyframe editing");
-        QString paramName = QString::fromStdString(param.name);
-        connect(labelButton, &QPushButton::clicked, this, [this, effectId, paramName]() {
+        auto* rowWidget = new QWidget(scrollWidget);
+        auto* column = new QVBoxLayout(rowWidget);
+        column->setContentsMargins(0, 0, 0, 0);
+        column->setSpacing(2);
+        auto* rowLayout = new QHBoxLayout;
+        rowLayout->setSpacing(UiMetrics::gap);
+        const auto paramName = QString::fromStdString(param.name);
+        auto display = param.label.empty() ? paramName : QString::fromStdString(param.label);
+        const auto choices = namedValues(param, display);
+        auto* labelButton = new ParameterName(display, rowWidget);
+        connect(labelButton, &QPushButton::clicked, this, [this, effectId, paramName] {
             emit parameterSelected(effectId, paramName);
         });
-        rowLayout->addWidget(labelButton, 2);
+        column->addWidget(labelButton);
+        column->addLayout(rowLayout);
 
         double currentVal = param.curve.evaluate(currentTime);
 
         QWidget* inputWidget = nullptr;
         QLabel* valLabel = nullptr;
+        std::function<void(double)> syncCompanion;
 
         if (param.isBool) {
             QCheckBox* checkBox = new QCheckBox(this);
             checkBox->setChecked(currentVal > 0.5);
-            checkBox->setStyleSheet(
-                "QCheckBox { spacing: 6px; }"
-                "QCheckBox::indicator {"
-                "  width: 16px;"
-                "  height: 16px;"
-                "  border: 1px solid #80324F;"
-                "  border-radius: 3px;"
-                "  background: #08080A;"
-                "}"
-                "QCheckBox::indicator:hover { border-color: #FF4F91; background: #19191F; }"
-                "QCheckBox::indicator:checked {"
-                "  border: 1px solid #FF72AA;"
-                "  background: #FF4F91;"
-                "}"
-            );
             inputWidget = checkBox;
             rowLayout->addWidget(checkBox, 3);
             valLabel = new QLabel(checkBox->isChecked() ? "ON" : "OFF", this);
             valLabel->setMinimumWidth(35);
             valLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            valLabel->setStyleSheet("color: #918B92; font-family: monospace;");
+            valLabel->setProperty("zRole", "meta");
             rowLayout->addWidget(valLabel);
             connect(checkBox, &QCheckBox::toggled, this, [this, effectId, paramName, valLabel, pIdx](bool checked) {
                 emit parameterEditStarted(effectId, paramName);
@@ -385,171 +444,217 @@ void Inspector::loadEffect(const QString& effectId, const std::vector<ShaderPara
                 emit parameterChanged(effectId, paramName, checked ? 1.0 : 0.0);
             });
         } else {
-            ScrubLabel* scrub = new ScrubLabel(param.minVal, param.maxVal, param.defaultVal, currentVal, this);
+            auto* scrub = new ParameterEditor(param.minVal, param.maxVal, param.defaultVal, currentVal, this);
             scrub->onEditingStarted = [this, effectId, paramName] {
                 emit parameterEditStarted(effectId, paramName);
             };
             inputWidget = scrub;
-            rowLayout->addWidget(scrub, 3);
-            scrub->onValueChanged = [this, effectId, paramName, pIdx](double val) {
+            if (!choices.isEmpty()) {
+                auto* choice = new FocusWheel<QComboBox>(rowWidget);
+                choice->setObjectName("choice_" + paramName);
+                choice->setFocusPolicy(Qt::StrongFocus);
+                choice->setAccessibleName(display + " mode");
+                choice->setPlaceholderText("Custom");
+                choice->setToolTip("Choose a mode for " + display + ". Fractional values appear as Custom.");
+                choice->addItems(choices);
+                choice->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+                choice->setMinimumWidth(54);
+                rowLayout->addWidget(choice, 2);
+                scrub->setSingleStep(1);
+                scrub->setPrefix("#");
+                scrub->setToolTip(QString("Mode number (0 to %1). Fractional values are kept for animation.\n")
+                                      .arg(choices.size() - 1) + scrub->toolTip());
+                connect(choice, &QComboBox::activated, this, [scrub](int index) {
+                    if (scrub->onEditingStarted) scrub->onEditingStarted();
+                    scrub->setValue(index);
+                });
+                syncCompanion = [choice](double v) {
+                    const QSignalBlocker block(choice);
+                    choice->setCurrentIndex(std::abs(v - std::round(v)) < 1e-6 ? qRound(v) : -1);
+                };
+            } else if (param.maxVal > param.minVal) {
+                auto* slider = new FocusWheel<QSlider>(Qt::Horizontal, rowWidget);
+                slider->setObjectName("slider_" + paramName);
+                slider->setFocusPolicy(Qt::StrongFocus);
+                slider->setRange(0, 1000);
+                slider->setSingleStep(5);
+                slider->setPageStep(50);
+                slider->setAccessibleName(display);
+                slider->setToolTip(display + " · Enter an exact value in the number field");
+                rowLayout->addWidget(slider, 2);
+                const double min = param.minVal;
+                const double span = param.maxVal - min;
+                connect(slider, &QSlider::sliderPressed, this, [scrub] {
+                    if (scrub->onEditingStarted) scrub->onEditingStarted();
+                });
+                connect(slider, &QSlider::valueChanged, this, [scrub, min, span](int pos) {
+                    scrub->setValue(min + span * pos / 1000.0);
+                });
+                syncCompanion = [slider, min, span](double v) {
+                    const QSignalBlocker block(slider);
+                    slider->setValue(qRound((v - min) * 1000.0 / span));
+                };
+            }
+            rowLayout->addWidget(scrub, 1);
+            if (syncCompanion) {
+                syncCompanion(scrub->value());
+                connect(scrub, &QDoubleSpinBox::valueChanged, this, syncCompanion);
+            }
+            connect(scrub, &QDoubleSpinBox::valueChanged, this, [this, effectId, paramName, pIdx](double val) {
                 if (pIdx < currentParameters.size()) {
                     currentParameters[pIdx].currentVal = val;
                     currentParameters[pIdx].curve.setDefaultValue(val);
                 }
                 emit parameterChanged(effectId, paramName, val);
-            };
+            });
         }
+        inputWidget->setAccessibleName(choices.isEmpty() ? display : display + " mode number");
+        inputWidget->setObjectName("parameter_" + paramName);
 
-        bool hasKfAtPlayhead = false;
-        for (const auto& kf : param.curve.getKeyframes()) {
-            if (std::abs(kf.time - currentPlayheadTime) < 0.001) {
-                hasKfAtPlayhead = true;
-                break;
-            }
-        }
-
-        QPushButton* prevKfButton = new QPushButton(this);
-        prevKfButton->setIcon(VectorIcon::create(VectorIcon::Type::KeyframePrev, QColor(160, 150, 180), QSize(14, 14)));
-        prevKfButton->setIconSize(QSize(14, 14));
-        prevKfButton->setFixedWidth(22);
-        prevKfButton->setToolTip("Jump to previous keyframe");
-        prevKfButton->setStyleSheet("QPushButton { background: #19191F; border: 1px solid #4E4E58; border-radius: 2px; } QPushButton:hover { background: #24242C; border-color: #FF4F91; }");
-        
-        QPushButton* kfButton = new QPushButton(this);
-        QColor kfColor = hasKfAtPlayhead ? QColor(245, 158, 248) : QColor(110, 100, 125);
-        kfButton->setIcon(VectorIcon::create(VectorIcon::Type::Keyframe, kfColor, QSize(14, 14)));
-        kfButton->setIconSize(QSize(14, 14));
-        kfButton->setFixedWidth(24);
-        kfButton->setToolTip(hasKfAtPlayhead ? "Remove keyframe at playhead" : "Add keyframe at playhead");
-        QString kfStyle = hasKfAtPlayhead ? 
-            "QPushButton { background: #3D1226; border: 1px solid #FF4F91; border-radius: 2px; }" : 
-            "QPushButton { background: #19191F; border: 1px solid #4E4E58; border-radius: 2px; } QPushButton:hover { border-color: #FF4F91; }";
-        kfButton->setStyleSheet(kfStyle);
-
-        QPushButton* nextKfButton = new QPushButton(this);
-        nextKfButton->setIcon(VectorIcon::create(VectorIcon::Type::KeyframeNext, QColor(160, 150, 180), QSize(14, 14)));
-        nextKfButton->setIconSize(QSize(14, 14));
-        nextKfButton->setFixedWidth(22);
-        nextKfButton->setToolTip("Jump to next keyframe");
-        nextKfButton->setStyleSheet("QPushButton { background: #19191F; border: 1px solid #4E4E58; border-radius: 2px; } QPushButton:hover { background: #24242C; border-color: #FF4F91; }");
-
-        connect(prevKfButton, &QPushButton::clicked, this, [this, pIdx]() {
-            if (pIdx >= currentParameters.size()) return;
-            double bestTime = -1.0;
-            for (const auto& kf : currentParameters[pIdx].curve.getKeyframes()) {
-                if (kf.time < currentPlayheadTime - 0.001) {
-                    bestTime = kf.time;
-                }
-            }
-            if (bestTime >= 0) emit scrubRequested(bestTime);
-        });
-        connect(nextKfButton, &QPushButton::clicked, this, [this, pIdx]() {
-            if (pIdx >= currentParameters.size()) return;
-            for (const auto& kf : currentParameters[pIdx].curve.getKeyframes()) {
-                if (kf.time > currentPlayheadTime + 0.001) {
-                    emit scrubRequested(kf.time);
-                    break;
-                }
-            }
-        });
-
-        connect(kfButton, &QPushButton::clicked, this, [this, effectId, paramName, inputWidget, pIdx]() {
-            if (pIdx >= currentParameters.size()) return;
-            bool currentHasKf = false;
-            for (const auto& kf : currentParameters[pIdx].curve.getKeyframes()) {
-                if (std::abs(kf.time - currentPlayheadTime) < 0.001) { currentHasKf = true; break; }
-            }
-            if (currentHasKf) {
-                emit keyframeRemoveRequested(effectId, paramName, currentPlayheadTime);
-            } else {
-                double realVal = 0.0;
-                if (currentParameters[pIdx].isBool) {
-                    realVal = static_cast<QCheckBox*>(inputWidget)->isChecked() ? 1.0 : 0.0;
-                } else {
-                    realVal = static_cast<ScrubLabel*>(inputWidget)->getValue();
-                }
-                emit keyframeRequested(effectId, paramName, currentPlayheadTime, realVal);
-            }
-        });
-
-        CurvePreviewWidget* curvePreview = new CurvePreviewWidget(param, currentTime, this);
-        curvePreview->onAddKeyframe = [this, effectId, paramName, inputWidget, pIdx]() {
-            if (pIdx >= currentParameters.size()) return;
-            double realVal = 0.0;
-            if (currentParameters[pIdx].isBool) {
-                realVal = static_cast<QCheckBox*>(inputWidget)->isChecked() ? 1.0 : 0.0;
-            } else {
-                realVal = static_cast<ScrubLabel*>(inputWidget)->getValue();
-            }
-            emit keyframeRequested(effectId, paramName, currentPlayheadTime, realVal);
+        const int keyIndex = keyIndexAt(param.curve, currentPlayheadTime);
+        const bool hasKfAtPlayhead = keyIndex >= 0;
+        auto keyButton = [&](VectorIcon::Type type, const QString& name, const QString& tip) {
+            auto* button = new QPushButton(rowWidget);
+            button->setProperty("zRole", "key");
+            button->setIcon(VectorIcon::create(type));
+            button->setIconSize(QSize(UiMetrics::icon, UiMetrics::icon));
+            button->setFixedWidth(UiMetrics::smallButton);
+            button->setToolTip(tip);
+            button->setAccessibleName(name + " " + display + " keyframe");
+            return button;
         };
+        auto* prevKfButton = keyButton(VectorIcon::Type::KeyframePrev, "Previous", "Jump to previous keyframe");
+        auto* kfButton = keyButton(VectorIcon::Type::Keyframe, "Toggle",
+                                   hasKfAtPlayhead ? "Remove keyframe at playhead" : "Add keyframe at playhead");
+        kfButton->setObjectName("keyToggle_" + paramName);
+        kfButton->setCheckable(true);
+        kfButton->setChecked(hasKfAtPlayhead);
+        auto* nextKfButton = keyButton(VectorIcon::Type::KeyframeNext, "Next", "Jump to next keyframe");
+
+        const auto jumpToKey = [this, pIdx](bool forward) {
+            if (pIdx >= currentParameters.size()) return;
+            const auto& curve = currentParameters[pIdx].curve;
+            const auto& keys = curve.getKeyframes();
+            const int current = keyIndexAt(curve, currentPlayheadTime);
+            const double anchor = current < 0 ? currentPlayheadTime : keys[current].time;
+            if (forward) {
+                const auto next = std::upper_bound(keys.begin(), keys.end(), anchor,
+                    [](double time, const Keyframe& key) { return time < key.time; });
+                if (next != keys.end()) emit scrubRequested(next->time);
+            } else {
+                const auto here = std::lower_bound(keys.begin(), keys.end(), anchor,
+                    [](const Keyframe& key, double time) { return key.time < time; });
+                if (here != keys.begin()) emit scrubRequested((here - 1)->time);
+            }
+        };
+        prevKfButton->setObjectName("keyPrevious_" + paramName);
+        nextKfButton->setObjectName("keyNext_" + paramName);
+        connect(prevKfButton, &QPushButton::clicked, this, [jumpToKey] { jumpToKey(false); });
+        connect(nextKfButton, &QPushButton::clicked, this, [jumpToKey] { jumpToKey(true); });
+
+        auto addKey = [this, effectId, paramName, inputWidget, pIdx] {
+            if (pIdx >= currentParameters.size()) return;
+            const double value = currentParameters[pIdx].isBool
+                ? (static_cast<QCheckBox*>(inputWidget)->isChecked() ? 1.0 : 0.0)
+                : static_cast<ParameterEditor*>(inputWidget)->value();
+            emit keyframeRequested(effectId, paramName, currentPlayheadTime, value);
+        };
+        connect(kfButton, &QPushButton::clicked, this, [this, effectId, paramName, addKey, pIdx] {
+            if (pIdx >= currentParameters.size()) return;
+            if (keyIndexAt(currentParameters[pIdx].curve, currentPlayheadTime) >= 0)
+                emit keyframeRemoveRequested(effectId, paramName, currentPlayheadTime);
+            else
+                addKey();
+        });
+        auto* curvePreview = new CurvePreviewWidget(param, currentTime, this);
+        curvePreview->onAddKeyframe = addKey;
         curvePreview->onRemoveKeyframe = [this, effectId, paramName]() {
             emit keyframeRemoveRequested(effectId, paramName, currentPlayheadTime);
         };
 
-        QComboBox* interpolation = new QComboBox(this);
-        interpolation->addItems({"Linear", "Hold", "Bezier"});
-        interpolation->setToolTip("Interpolation for the keyframe at the playhead");
-        interpolation->setEnabled(hasKfAtPlayhead);
-        for (const auto& kf : param.curve.getKeyframes()) {
-            if (std::abs(kf.time - currentPlayheadTime) < 0.001) {
-                interpolation->setCurrentIndex(static_cast<int>(kf.mode));
-                break;
-            }
+        // temporal interpolation for the keyframe at the playhead;
+        // "Mixed" (not selectable) when its sides match no single command
+        auto* interpolation = new FocusWheel<QComboBox>(rowWidget);
+        interpolation->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        interpolation->setMinimumContentsLength(6);
+        interpolation->setObjectName("keyInterpolation_" + paramName);
+        interpolation->setAccessibleName(display + " keyframe interpolation");
+        curvePreview->setObjectName("keyCurve_" + paramName);
+        curvePreview->setAccessibleName(display + " keyframe curve");
+        for (int c = 0; c < static_cast<int>(KeyframeInterpolation::Count); ++c) {
+            interpolation->addItem(QString::fromLatin1(AnimationCurve::commandName(static_cast<KeyframeInterpolation>(c))), c);
         }
-        connect(interpolation, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, effectId, paramName](int mode) {
-            emit keyframeInterpolationRequested(effectId, paramName, currentPlayheadTime, mode);
+        interpolation->addItem("Mixed", -1);
+        if (auto* items = qobject_cast<QStandardItemModel*>(interpolation->model())) {
+            items->item(interpolation->count() - 1)->setEnabled(false);
+        }
+        interpolation->setToolTip("Temporal interpolation of the keyframe at the playhead: Linear, Bezier (eases both ways), "
+                                  "Auto Bezier (smooth through it), Hold, Ease In (slows into it), Ease Out (speeds away from it)");
+        interpolation->setEnabled(hasKfAtPlayhead);
+        if (keyIndex >= 0) {
+            KeyframeInterpolation shown = KeyframeInterpolation::Linear;
+            interpolation->setCurrentIndex(param.curve.describe(static_cast<size_t>(keyIndex), shown) ? static_cast<int>(shown)
+                                                                                                     : interpolation->count() - 1);
+        }
+        connect(interpolation, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, effectId, paramName, interpolation](int index) {
+            const int command = interpolation->itemData(index).toInt();
+            if (command >= 0) emit keyframeInterpolationRequested(effectId, paramName, currentPlayheadTime, command);
         });
 
-        timeUpdateCallbacks.push_back([this, inputWidget, valLabel, kfButton, interpolation, curvePreview, pIdx](double t) {
+        const auto revealAnimation = [interpolation, curvePreview, prevKfButton, nextKfButton](bool animated) {
+            interpolation->setVisible(animated);
+            curvePreview->setVisible(animated);
+            prevKfButton->setVisible(animated);
+            nextKfButton->setVisible(animated);
+        };
+        revealAnimation(!param.curve.getKeyframes().empty());
+        timeUpdateCallbacks.push_back([this, pIdx, inputWidget, valLabel, syncCompanion, revealAnimation, curvePreview,
+                                       prevKfButton, kfButton, nextKfButton, interpolation](double t, bool dataChanged) {
             if (pIdx >= currentParameters.size()) return;
             const auto& curParam = currentParameters[pIdx];
-            bool hasKf = false;
-            if (!curParam.curve.getKeyframes().empty()) {
-                double val = curParam.curve.evaluate(t);
-                if (curParam.isBool) {
-                    auto* cb = static_cast<QCheckBox*>(inputWidget);
-                    bool oldState = cb->signalsBlocked();
-                    cb->blockSignals(true);
-                    cb->setChecked(val > 0.5);
-                    cb->blockSignals(oldState);
-                    if (valLabel) valLabel->setText(val > 0.5 ? "ON" : "OFF");
-                } else {
-                    auto* scrub = static_cast<ScrubLabel*>(inputWidget);
-                    bool oldState = scrub->signalsBlocked();
-                    scrub->blockSignals(true);
-                    scrub->setValue(val);
-                    scrub->blockSignals(oldState);
-                }
-            for (const auto& kf : curParam.curve.getKeyframes()) {
-                    if (std::abs(kf.time - t) < 0.001) {
-                        hasKf = true;
-                        const bool wasBlocked = interpolation->signalsBlocked();
-                        interpolation->blockSignals(true);
-                        interpolation->setCurrentIndex(static_cast<int>(kf.mode));
-                        interpolation->blockSignals(wasBlocked);
-                        break;
-                    }
-                }
+            const auto& keys = curParam.curve.getKeyframes();
+            const bool animated = !keys.empty();
+            if (!dataChanged && !animated) return;
+            if (curvePreview->isHidden() == animated) revealAnimation(animated);
+            const int index = animated ? keyIndexAt(curParam.curve, t) : -1;
+            const bool hasKey = index >= 0;
+            const double value = curParam.curve.evaluate(t);
+            const QSignalBlocker blocker(inputWidget);
+            if (curParam.isBool) {
+                static_cast<QCheckBox*>(inputWidget)->setChecked(value > 0.5);
+                valLabel->setText(value > 0.5 ? "ON" : "OFF");
+            } else {
+                auto* spin = static_cast<ParameterEditor*>(inputWidget);
+                if (!spin->hasFocus() || dataChanged) spin->setValue(value);
+                if (syncCompanion) syncCompanion(value);
             }
-            interpolation->setEnabled(hasKf);
-            curvePreview->setParam(curParam);
-            curvePreview->setPlayheadTime(t);
-
-            QString kfStyle = hasKf ? 
-                "QPushButton { background: #3D1226; border: 1px solid #FF4F91; border-radius: 2px; }" : 
-                "QPushButton { background: #19191F; border: 1px solid #4E4E58; border-radius: 2px; } QPushButton:hover { border-color: #FF4F91; }";
-            kfButton->setStyleSheet(kfStyle);
-            kfButton->setIcon(VectorIcon::create(VectorIcon::Type::Keyframe, hasKf ? QColor(245, 158, 248) : QColor(110, 100, 125), QSize(14, 14)));
-            kfButton->setToolTip(hasKf ? "Remove keyframe at playhead" : "Add keyframe at playhead");
+            if (hasKey) {
+                KeyframeInterpolation shown = KeyframeInterpolation::Linear;
+                const bool known = curParam.curve.describe(static_cast<size_t>(index), shown);
+                const QSignalBlocker ignore(interpolation);
+                interpolation->setCurrentIndex(known ? static_cast<int>(shown) : interpolation->count() - 1);
+            }
+            if (animated) {
+                prevKfButton->setEnabled(hasKey ? index > 0 : keys.front().time < t);
+                nextKfButton->setEnabled(hasKey ? index + 1 < int(keys.size()) : keys.back().time > t);
+                interpolation->setEnabled(hasKey);
+                if (dataChanged) curvePreview->setParam(curParam);
+                curvePreview->setPlayheadTime(t);
+            }
+            if (kfButton->isChecked() != hasKey) kfButton->setChecked(hasKey);
+            const auto tip = hasKey ? "Remove keyframe at playhead" : "Add keyframe at playhead";
+            if (kfButton->toolTip() != tip) kfButton->setToolTip(tip);
         });
+        if (!param.curve.getKeyframes().empty()) timeUpdateCallbacks.back()(currentTime, false);
 
-        rowLayout->addWidget(prevKfButton);
         rowLayout->addWidget(kfButton);
-        rowLayout->addWidget(nextKfButton);
+        auto* keyNavigation = new QHBoxLayout;
+        keyNavigation->setSpacing(UiMetrics::gap);
+        keyNavigation->addWidget(prevKfButton);
+        keyNavigation->addWidget(interpolation, 1);
+        keyNavigation->addWidget(nextKfButton);
+        column->addLayout(keyNavigation);
         scrollLayout->addWidget(rowWidget);
-
-        scrollLayout->addWidget(interpolation);
         scrollLayout->addWidget(curvePreview);
     }
 }

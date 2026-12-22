@@ -6,24 +6,7 @@
 
 namespace CpuEffects {
 
-// Performance notes (see reports/PROJECT_Z_PERFORMANCE_OPTIMIZATION_REPORT.md).
-//
-// Every function here must produce byte-identical output to the original
-// single-threaded double-precision loops; the benchmark records output hashes
-// so any drift is caught.
-//
-// * The bitwise effects compute out = trunc(c * (1 - mix) + v * mix) with c the
-//   current byte and v = op(c, previous byte). For a given mix that is a pure
-//   function of two bytes, so a 256x256 table built with the *same* double
-//   expression reproduces it exactly and turns the hot loop into two table
-//   reads per byte. Full intensity is the bare bitwise op, and mixes whose
-//   table an 8-bit fixed-point blend matches entry for entry use that
-//   vectorisable form instead.
-// * Optical smear depends on three previous-frame channels, so it keeps its
-//   double arithmetic; only the per-pixel alpha (a function of the integer sum
-//   of the previous pixel, 0..765) is tabulated, again with the original
-//   expression.
-// * Rows are independent, so both run on the shared Qt thread pool.
+// fast paths must match the scalar double-precision result byte for byte
 
 namespace {
 
@@ -31,33 +14,29 @@ inline uint8_t clampByte(int value) {
     return static_cast<uint8_t>(std::clamp(value, 0, 255));
 }
 
-// Bytes per parallel work item. Large enough to amortise pool dispatch, small
-// enough to split a 720p frame (2.7 MB) across all workers.
+// bytes per parallel work item. large enough to amortise pool dispatch, small
+// enough to split a 720p frame (2.7 mb) across all workers
 constexpr size_t kBlockBytes = 3 * 4096;
-// The table loops are memory bound; more than 8 threads stopped helping.
+// the table loops are memory bound; more than 8 threads stopped helping
 constexpr int kMaxThreads = 8;
-// The vectorised full-intensity loop runs at several GB/s on one core; below
-// this size waking pool threads costs more than it saves.
+// the vectorised full-intensity loop runs at several gb/s on one core; below
+// this size waking pool threads costs more than it saves
 constexpr size_t kBitwiseMinParallelBytes = 4u * 1024u * 1024u;
 
 using MixTable = std::array<uint8_t, 256 * 256>;
 
-// How to evaluate trunc(c * (1 - mix) + v * mix) for one mix value.
+// how to evaluate trunc(c * (1 - mix) + v * mix) for one mix value
 struct MixPlan {
     double mix = -1.0;
-    // Table of the exact double result, indexed [c * 256 + v].
+    // table of the exact double result, indexed [c * 256 + v]
     MixTable table{};
-    // When an 8-bit fixed-point blend (c * (256 - w) + v * w) >> 8 reproduces
-    // every one of the 65536 table entries, the loop can use it instead: it
-    // vectorises (16-bit lanes) where the table needs a scattered load per
-    // byte. This holds for mixes such as 0.5 or 0.25; most others fall back
-    // to the table. Equality is verified, never assumed.
+    // use fixed point only if every input pair matches the lookup table
     bool useFixedPoint = false;
     uint16_t weight = 0;
 };
 
-// The most recently used plan is cached per thread; effect parameters rarely
-// change between frames, and building a plan costs about 0.1 ms.
+// the most recently used plan is cached per thread; effect parameters rarely
+// change between frames, and building a plan costs about 0.1 ms
 const MixPlan& mixPlan(double mix) {
     thread_local MixPlan plan;
     if (plan.mix != mix) {
@@ -86,8 +65,8 @@ const MixPlan& mixPlan(double mix) {
     return plan;
 }
 
-// Applies current[i] = mix(current[i], op(current[i], previous[i])) for all
-// bytes, in parallel blocks.
+// applies current[i] = mix(current[i], op(current[i], previous[i])) for all
+// bytes, in parallel blocks
 template <typename Op>
 void applyBitwise(std::vector<uint8_t>& current, const std::vector<uint8_t>& previous, double mix, Op op) {
     uint8_t* cur = current.data();
@@ -96,11 +75,9 @@ void applyBitwise(std::vector<uint8_t>& current, const std::vector<uint8_t>& pre
     const size_t blocks = (total + kBlockBytes - 1) / kBlockBytes;
     if (mix == 1.0) {
         // c * 0.0 + v * 1.0 == v exactly, so full intensity is the bare
-        // operation: a straight byte loop the compiler vectorises.
+        // operation: a straight byte loop the compiler vectorises
         Parallel::forRanges(blocks, kBlockBytes, [&](size_t firstBlock, size_t lastBlock) {
-            // Local copies: stores through uint8_t* may alias anything, so
-            // captured-by-reference pointers (and the op's captured mask)
-            // would be reloaded every byte and block vectorisation.
+            // copy constants locally: byte stores may alias captured references and block vectorization
             uint8_t* const out = cur;
             const uint8_t* const before = prev;
             const Op localOp = op;
@@ -171,9 +148,7 @@ void blendWithPreviousFrame(std::vector<uint8_t>& current, const std::vector<uin
     const double smearFactor = 1.0 - smear * 0.35;
     const double lumaScale = lumaBias * 0.65;
 
-    // alpha depends only on the integer channel sum of the previous pixel.
-    // The sum of three small integers is exact in double, so this table is
-    // bit-identical to evaluating the expression per pixel.
+    // index by the integer channel sum to preserve exact alpha values
     std::array<double, 766> alphaForSum{};
     for (int sum = 0; sum <= 765; ++sum) {
         const double prevLuma = static_cast<double>(sum) * (1.0 / (3.0 * 255.0));
@@ -191,8 +166,8 @@ void blendWithPreviousFrame(std::vector<uint8_t>& current, const std::vector<uin
         uint8_t* const cur = frame;
         const uint8_t* const prev = before;
         const double* const alphaTable = alphaForSum.data();
-        // Copied out of the closure: byte stores could otherwise alias the
-        // captured references and force reloads on every pixel.
+        // copied out of the closure: byte stores could otherwise alias the
+        // captured references and force reloads on every pixel
         const double keep = oneMinusBleedMix;
         const double bleedIn = bleedMix;
         const size_t begin = firstBlock * kBlockPixels;

@@ -43,8 +43,8 @@ YuvInterpretation interpret(AVColorSpace colorspace, AVColorRange range, AVColor
         result.matrixName = "BT.2020";
         break;
     default:
-        // Unspecified, reserved or a matrix libswscale cannot apply: use the
-        // conventional choice for the frame size.
+        // unspecified, reserved or a matrix libswscale cannot apply: use the
+        // conventional choice for the frame size
         result.matrixFromStream = false;
         if (isHdSize(width, height)) {
             result.swsColorspace = SWS_CS_ITU709;
@@ -63,7 +63,7 @@ YuvInterpretation interpret(AVColorSpace colorspace, AVColorRange range, AVColor
         result.fullRange = false;
         result.rangeFromStream = true;
     } else {
-        // Deprecated "J" formats are full range by definition.
+        // deprecated "J" formats are full range by definition
         result.fullRange = format == AV_PIX_FMT_YUVJ420P || format == AV_PIX_FMT_YUVJ422P ||
             format == AV_PIX_FMT_YUVJ444P || format == AV_PIX_FMT_YUVJ440P || format == AV_PIX_FMT_YUVJ411P;
         result.rangeFromStream = result.fullRange;

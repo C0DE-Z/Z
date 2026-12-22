@@ -31,13 +31,11 @@ public:
     void resetToDefaults();
 
     QKeySequence getShortcut(const QString& id) const;
-    // The active binding as shown to the user (native text, e.g. "Ctrl+K");
-    // empty when the action has no shortcut. Tooltips and menus use this so
-    // they always match the binding that actually triggers the action.
+    // use the active native binding for labels. unbound actions return an empty string
     QString displayText(const QString& id) const;
-    // "text (key)" when bound, otherwise just "text".
+    // "text (key)" when bound, otherwise just "text"
     QString withShortcut(const QString& text, const QString& id) const;
-    // Pairs of action names that share one key sequence.
+    // pairs of action names that share one key sequence
     QStringList conflicts() const;
     void setShortcut(const QString& id, const QKeySequence& sequence);
 

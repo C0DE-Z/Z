@@ -11,7 +11,6 @@ import { downloads, github, loadChannels, releases } from './releases.js';
 function Header() {
   return (
     <header id="top">
-      <a className="brand" href="#top" aria-label="Z home">Z</a>
       <nav aria-label="Main navigation">
         <a href="#editor">editor</a>
         <a href="#demo">demo</a>
@@ -116,7 +115,7 @@ function Downloads() {
       clearTimeout(timer);
       setChannels(result);
     }
-    // Wait until the user approaches downloads before contacting the API.
+    // wait until the user approaches downloads before contacting the api
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;
       observer.disconnect();
@@ -158,7 +157,7 @@ function Privacy() {
       <p>GitHub Pages hosts this site. As you approach the downloads section, your browser requests public release information from GitHub’s API. Downloads come directly from GitHub. These requests can share your IP address, browser information and the requested URL with GitHub.</p>
       <p>GitHub manages its own logs and retention. Read the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement ↗</a> for details.</p>
       <h2>Links and questions</h2>
-      <p>The shader guide uses Google Fonts. Google receives browser requests for these fonts. Other linked sites have their own privacy policies.</p>
+      <p>The shader guide and other linked pages are hosted elsewhere and have their own privacy policies.</p>
       <p>For general questions, <a href={`${github}/issues`}>contact the project on GitHub ↗</a>. Issues are public, so please don’t include personal information.</p>
     </section>
   );
@@ -172,7 +171,7 @@ function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // Fragment links also work on first load and when returning from the policy.
+  // fragment links also work on first load and when returning from the policy
   useLayoutEffect(() => {
     document.title = privacy ? 'Privacy policy · Z Video Editor' : 'Z Video Editor';
     const target = document.getElementById(location.hash.slice(1) || 'top');
@@ -185,7 +184,7 @@ function App() {
       <Header />
       <main>{privacy ? <Privacy /> : <><Hero /><Demo /><Downloads /></>}</main>
       <footer>
-        <a href="./docs/shader_plugin_guide.html">shader plugin guide</a>
+        <a href={`${github}/blob/master/plugins/README.md`}>shader plugin guide</a>
         <a href={`${github}/issues`}>report a bug</a>
         <a href="#privacy">privacy policy</a>
         <a href="https://codezey.dev">Made with <b>♥</b> from CodeZ</a>

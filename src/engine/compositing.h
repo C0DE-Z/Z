@@ -5,10 +5,7 @@
 #include <cstdint>
 #include "engine/colourspace.h"
 
-// The renderer produces straight (non-premultiplied) RGBA. Opaque encoders
-// simply drop alpha, which would reveal pixels that the preview shows as
-// transparent (masked-out or transparent source areas). Flatten onto black
-// first so opaque exports match the preview's empty-canvas result.
+// flatten straight rgba over black before dropping alpha, or masked pixels reappear
 inline void flattenRgbaOntoBlack(uint8_t* rgba, size_t pixelCount) {
     for (size_t i = 0; i < pixelCount; ++i) {
         uint8_t* pixel = rgba + i * 4;
@@ -21,9 +18,7 @@ inline void flattenRgbaOntoBlack(uint8_t* rgba, size_t pixelCount) {
     }
 }
 
-// CPU version of the GPU export conversion (GLWidget::renderExportFrameYuv420):
-// top-down RGBA -> I420, flattened onto black, limited range in the given
-// matrix, 2x2 chroma average. Used as a fallback and as the reference in tests.
+// match gpu i420 row order and chroma averaging
 inline void rgbaToI420(const uint8_t* rgba, int width, int height, uint8_t* out,
                        YuvMatrix matrix = YuvMatrix::Bt601) {
     const YuvCoefficients k = yuvCoefficients(matrix);

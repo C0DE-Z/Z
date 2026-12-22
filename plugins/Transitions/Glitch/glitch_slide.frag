@@ -22,7 +22,7 @@ void main() {
     float slice = floor(TexCoord.y * sliceCount);
     float r = hash(vec2(slice, seed));
     float burst = sin(progress * 3.14159265);
-    // Each slice switches to B at its own moment and shifts while switching.
+    // each slice switches to B at its own moment and shifts while switching
     float switchAt = 0.15 + 0.7 * r;
     float local = smoothstep(switchAt - 0.15, switchAt + 0.15, progress);
     float shift = (r - 0.5) * 2.0 * displacement * burst;

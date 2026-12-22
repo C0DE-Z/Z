@@ -11,4 +11,5 @@ struct DecodedVideoFrame {
     std::vector<uint8_t> alphaData;
     bool hasAlpha = false;
     std::vector<uint8_t> baseRgb;
+    double presentationEnd = -1.0; // exclusive next display pts, if known
 };

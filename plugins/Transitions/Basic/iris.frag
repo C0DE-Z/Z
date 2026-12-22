@@ -26,7 +26,7 @@ void main() {
     float aspect = resolution.x / max(resolution.y, 1.0);
     vec2 p = (TexCoord - vec2(centerX, 1.0 - centerY)) * vec2(aspect, 1.0);
     float d = shape > 0.5 ? (abs(p.x) + abs(p.y)) : length(p);
-    // Radius that covers the whole frame from this centre.
+    // radius that covers the whole frame from this centre
     vec2 farCorner = max(vec2(centerX, 1.0 - centerY), 1.0 - vec2(centerX, 1.0 - centerY)) * vec2(aspect, 1.0);
     float maxRadius = shape > 0.5 ? (farCorner.x + farCorner.y) : length(farCorner);
     float t = easeInOut(progress);

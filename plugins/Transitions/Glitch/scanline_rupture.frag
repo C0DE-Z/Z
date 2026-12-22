@@ -24,7 +24,7 @@ void main() {
     float active = step(0.55, hash(vec2(band, seed + floor(progress * 24.0))));
     float jitter = (hash(vec2(floor(TexCoord.y * resolution.y * 0.5), seed + floor(progress * 60.0))) - 0.5) * 0.02;
     float offset = (active * (hash(vec2(band, seed)) - 0.5) * 0.3 + jitter) * burst;
-    // The switch line sweeps from top to bottom.
+    // the switch line sweeps from top to bottom
     float edge = mix(-0.06, 1.06, progress);
     float sweep = smoothstep(edge - 0.05, edge + 0.05, 1.0 - TexCoord.y);
     float fringe = 0.006 * burst;

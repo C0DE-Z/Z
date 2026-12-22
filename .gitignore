@@ -1,4 +1,4 @@
-# Build Directories & Artifacts
+# build directories & artifacts
 build/
 bin/
 *.o

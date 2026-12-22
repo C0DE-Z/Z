@@ -8,16 +8,7 @@
 
 namespace Parallel {
 
-// Runs body(begin, end) over [0, count) on pooled threads, calling thread
-// included. Uses Qt's global pool so workers are reused; creating threads per
-// call cost more than the work itself on Windows. Jobs below minWork stay on
-// the calling thread, and maxThreads caps the split (memory-bound loops stop
-// scaling early).
-//
-// Work is handed out in small grains from a shared counter instead of one
-// fixed slice per thread: on hybrid CPUs (P + E cores) and with pool threads
-// waking at different times, fixed slices left the call waiting for the
-// slowest worker. Each index is still processed exactly once, by one thread.
+// dynamic chunks keep slower cores from holding up the entire loop
 template <typename Body>
 void forRanges(std::size_t count, std::size_t workPerItem, const Body& body,
                int maxThreads = 8, std::size_t minWork = 150000) {

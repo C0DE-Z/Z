@@ -1,12 +1,27 @@
 #include "videoengine.h"
 #include <cmath>
-#include <future>
-#include "media/mediaimporter.h"
+#include "engine/framepool.h"
+#include <QString>
 #include <map>
 #include <algorithm>
 #include <QDebug>
 
+namespace {
+constexpr size_t kWarmSources = 4;
+
+// hand the pixels back once the cache held the last reference
+void recycle(std::shared_ptr<DecodedVideoFrame>& frame) {
+    if (frame && frame.use_count() == 1) FramePool::release(std::move(frame->rgbData));
+}
+}
+
 VideoEngine::~VideoEngine() {
+    stopWorkers();
+}
+
+void VideoEngine::stopWorkers() {
+    cancelPreview();
+    previewWorkers.waitForDone();
     {
         std::lock_guard<std::mutex> lock(workerMutex);
         workerStop = true;
@@ -16,9 +31,25 @@ VideoEngine::~VideoEngine() {
     if (workerThread.joinable()) {
         workerThread.join();
     }
+    std::deque<std::shared_ptr<VideoDecoder>> unwarmed;
+    {
+        std::lock_guard<std::mutex> lock(warmMutex);
+        warmStop = true;
+        unwarmed.swap(warmQueue);
+    }
+    warmCv.notify_all();
+    if (warmThread.joinable()) warmThread.join();
+}
+
+void VideoEngine::shutdown() {
+    clear();
+    stopWorkers();
+    // the worker can hold the last reference to a decoder until it stops
+    clear();
 }
 
 void VideoEngine::setAsyncDecodeEnabled(bool enabled) {
+    cancelPreview();
     std::lock_guard<std::mutex> lock(workerMutex);
     asyncDecodeEnabled = enabled;
     ++workerGeneration;
@@ -26,7 +57,6 @@ void VideoEngine::setAsyncDecodeEnabled(bool enabled) {
     workerPlayheadTimestamp = 0.0;
     workerNextDecodeTime = 0.0;
     workerCv.notify_all();
-    qDebug() << "[AsyncDecode] Async video decoding" << (enabled ? "ENABLED" : "DISABLED");
 }
 
 bool VideoEngine::isAsyncDecodeEnabled() const {
@@ -59,7 +89,6 @@ void VideoEngine::requestFrameAsync(const std::string& clipId, double timestamp)
         workerThread = std::thread(&VideoEngine::workerLoop, this);
     }
 
-    // Detect seek, jump, or clip change
     const bool clipChanged = (workerClipId != clipId);
     const bool timeJumped = (timestamp < workerPlayheadTimestamp - 0.08) || (timestamp > workerPlayheadTimestamp + 0.6);
 
@@ -69,12 +98,10 @@ void VideoEngine::requestFrameAsync(const std::string& clipId, double timestamp)
         workerNextDecodeTime = timestamp;
         ++workerGeneration;
         workerHasRequest = true;
-        qDebug() << "[AsyncDecode] Seek/Jump to" << timestamp << "s on clip" << QString::fromStdString(clipId)
-                 << "(gen" << workerGeneration << ")";
         workerCv.notify_one();
     } else {
         workerPlayheadTimestamp = timestamp;
-        // If worker has fallen behind or is close to playhead, wake it to continue buffering
+        // if worker has fallen behind or is close to playhead, wake it to continue buffering
         if (workerNextDecodeTime < timestamp + 0.8) {
             workerHasRequest = true;
             workerCv.notify_one();
@@ -85,37 +112,13 @@ void VideoEngine::requestFrameAsync(const std::string& clipId, double timestamp)
 bool VideoEngine::cacheEntryCovers(const CacheEntry& entry, const std::string& clipId,
                                    double timestamp, double frameDuration) {
     if (entry.clipId != clipId || !entry.frame) return false;
-    // Same half-millisecond slack the decoder uses for its own frame choice.
+    // same half-millisecond slack the decoder uses for its own frame choice
     constexpr double kSlack = 0.0005;
     const double pts = entry.frame->timestamp;
-    return timestamp >= pts - kSlack && timestamp < pts + frameDuration - kSlack;
-}
-
-std::shared_ptr<VideoDecoder> VideoEngine::cacheableDecoder(const std::string& clipId, double& frameDuration) const {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    auto decoder = decoderForClipLocked(clipId, false);
-    frameDuration = 1.0 / 30.0;
-    if (!decoder) return nullptr;
-    if (decoder->getFps() > 0.0) frameDuration = 1.0 / decoder->getFps();
-    if (!decoder->canUseAsyncFrameCache()) return nullptr;
-    return decoder;
-}
-
-void VideoEngine::requestFrameDecode(const std::string& clipId, double timestamp) {
-    {
-        std::lock_guard<std::mutex> engineLock(engineMutex);
-        const auto decoder = decoderForClipLocked(clipId, true);
-        if (!decoder || !decoder->canUseAsyncFrameCache()) return;
+    if (entry.frame->presentationEnd > pts) {
+        return timestamp >= pts - 1e-9 && timestamp < entry.frame->presentationEnd - 1e-9;
     }
-    std::lock_guard<std::mutex> lock(workerMutex);
-    if (!asyncDecodeEnabled) return;
-    if (!workerThread.joinable()) workerThread = std::thread(&VideoEngine::workerLoop, this);
-    workerClipId = clipId;
-    workerPlayheadTimestamp = timestamp;
-    workerNextDecodeTime = timestamp;
-    ++workerGeneration;
-    workerHasRequest = true;
-    workerCv.notify_one();
+    return timestamp >= pts - kSlack && timestamp < pts + frameDuration - kSlack;
 }
 
 void VideoEngine::restartWorkerLocked() {
@@ -162,201 +165,200 @@ std::shared_ptr<const DecodedVideoFrame> VideoEngine::tryGetCachedFrameAtOrBefor
     return best;
 }
 
-std::shared_ptr<const DecodedVideoFrame> VideoEngine::tryGetNearestCachedFramePtr(const std::string& clipId, double timestamp, double maxAgeSeconds) {
-    {
-        std::lock_guard<std::mutex> lock(engineMutex);
-        const auto decoder = decoderForClipLocked(clipId, false);
-        if (decoder && !decoder->canUseAsyncFrameCache()) return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(cacheMutex);
-    const CacheEntry* best = nullptr;
-    double bestDistance = maxAgeSeconds;
-    for (const auto& entry : frameCache) {
-        if (entry.clipId != clipId) continue;
-        const double distance = std::abs(timestamp - entry.timestamp);
-        if (distance <= bestDistance && (!best || distance < bestDistance)) {
-            bestDistance = distance;
-            best = &entry;
-        }
-    }
-    return best ? best->frame : nullptr;
-}
-
-bool VideoEngine::tryGetCachedFrame(const std::string& clipId, double timestamp, DecodedVideoFrame& outFrame) {
-    double frameDuration = 0.0;
-    {
-        std::lock_guard<std::mutex> lock(engineMutex);
-        const auto decoder = decoderForClipLocked(clipId, false);
-        if (decoder && !decoder->canUseAsyncFrameCache()) return false;
-        frameDuration = decoder && decoder->getFps() > 0.0 ? 1.0 / decoder->getFps() : 1.0 / 30.0;
-    }
-    std::lock_guard<std::mutex> lock(cacheMutex);
-    for (const auto& entry : frameCache) {
-        if (cacheEntryCovers(entry, clipId, timestamp, frameDuration)) {
-            outFrame = *entry.frame;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool VideoEngine::tryGetNearestCachedFrame(const std::string& clipId, double timestamp, DecodedVideoFrame& outFrame, double maxAgeSeconds) {
-    {
-        std::lock_guard<std::mutex> lock(engineMutex);
-        const auto decoder = decoderForClipLocked(clipId, false);
-        if (decoder && !decoder->canUseAsyncFrameCache()) return false;
-    }
-    std::lock_guard<std::mutex> lock(cacheMutex);
-
-    const CacheEntry* bestEntry = nullptr;
-    double bestDistance = maxAgeSeconds;
-
-    for (const auto& entry : frameCache) {
-        if (entry.clipId != clipId) {
-            continue;
-        }
-
-        const double distance = std::abs(timestamp - entry.timestamp);
-        if (distance > bestDistance) {
-            continue;
-        }
-
-        if (!bestEntry || distance < bestDistance) {
-            bestDistance = distance;
-            bestEntry = &entry;
-        }
-    }
-
-    if (bestEntry) {
-        outFrame = *bestEntry->frame;
-        return true;
-    }
-
-    return false;
-}
-
-
-
-// Decode or retrieve the requested cursor frame through the normal cache path.
-void VideoEngine::requestCursorFrame(const std::string& clipId, double timestamp, DecodedVideoFrame& outFrame) {
-    getFrame(clipId, timestamp, outFrame);
-}
-
-bool VideoEngine::isCursorFrameAvailable(const std::string& clipId, double timestamp) {
-    DecodedVideoFrame dummyFrame;
-    return tryGetCachedFrame(clipId, timestamp, dummyFrame);
-}
-
-
 bool VideoEngine::loadVideo(const std::string& clipId, const std::string& filePath, const std::string& datamoshProxyPath) {
-    // Open (and pre-decode audio) without holding the engine lock: opening a
-    // long file can take seconds, and every preview tick needs that lock.
-    // The decoders are independent, so they are opened concurrently: project
-    // open time was the sum of four to six container probes per file.
-    const auto openDecoder = [](const std::string& path, bool preloadAudio, bool allowHardware) {
-        auto decoder = std::make_shared<VideoDecoder>();
-        return decoder->openFile(path, preloadAudio, allowHardware) ? decoder : std::shared_ptr<VideoDecoder>();
-    };
-    // Audio is streamed by the AudioEngine mixer; nothing is preloaded here.
-    auto mainOpen = std::async(std::launch::async, openDecoder, filePath, false, true);
-    auto asyncOpen = std::async(std::launch::async, openDecoder, filePath, false, true);
-    struct DatamoshOpen {
-        bool direct = false;
-        std::shared_ptr<VideoDecoder> decoder;
-        std::shared_ptr<VideoDecoder> asyncDecoder;
-    };
-    auto datamoshOpen = std::async(std::launch::async, [&openDecoder, filePath, datamoshProxyPath, clipId] {
-        DatamoshOpen result;
-        result.direct = MediaImporter::isDatamoshDirectSourceEligible(QString::fromStdString(filePath));
-        const std::string packetSourcePath = result.direct ? filePath : datamoshProxyPath;
-        if (packetSourcePath.empty()) return result;
-        auto second = std::async(std::launch::async, openDecoder, packetSourcePath, false, false);
-        result.decoder = openDecoder(packetSourcePath, false, false);
-        result.asyncDecoder = second.get();
-        if (!result.decoder) {
-            qWarning() << "Datamosh packet source could not be opened for" << QString::fromStdString(clipId);
-            result.asyncDecoder.reset();
-        }
-        return result;
-    });
-    auto decoder = mainOpen.get();
-    auto asyncDecoder = asyncOpen.get();
-    DatamoshOpen mosh = datamoshOpen.get();
-    if (!decoder) {
-        return false;
+    auto prepared = prepareVideo(filePath, datamoshProxyPath);
+    if (!prepared.main) return false;
+    const auto main = prepared.main;
+    const auto async = prepared.async;
+    // whoever opens a project draws its first picture as soon as this returns,
+    // so the sources that warm up are ready by then instead of some time after
+    if (installVideo(clipId, std::move(prepared))) {
+        main->warm();
+        if (async) async->warm();
     }
-    const bool useDirectSource = mosh.direct;
-    std::shared_ptr<VideoDecoder> datamoshDecoder = std::move(mosh.decoder);
-    std::shared_ptr<VideoDecoder> asyncDatamoshDecoder = std::move(mosh.asyncDecoder);
+    return true;
+}
 
+VideoEngine::PreparedVideo VideoEngine::prepareVideo(const std::string& filePath, const std::string& datamoshProxyPath) {
+    // every cursor starts asleep: a probe reads the file once, and nothing holds a codec
+    // or its threads until that cursor decodes its first frame
+    const auto probe = [](const std::string& path, bool hardware) {
+        auto decoder = std::make_shared<VideoDecoder>();
+        return decoder->probeFile(path, hardware) ? decoder : nullptr;
+    };
+    PreparedVideo result;
+    result.main = probe(filePath, true);
+    if (!result.main) return result;
+    result.async = result.main->cloneAsleep(true);
+    // the probe already looked at the stream. asking the importer would open the file a second time
+    const bool direct = result.main->allowsPacketEdits() &&
+        QString::fromStdString(filePath).endsWith(QLatin1String(".mp4"), Qt::CaseInsensitive);
+    const auto& packetSource = direct ? filePath : datamoshProxyPath;
+    if (!packetSource.empty()) {
+        result.packets = direct ? result.main->cloneAsleep(false) : probe(packetSource, false);
+        if (result.packets) result.asyncPackets = result.packets->cloneAsleep(false);
+        else qWarning() << "Datamosh packet source could not be opened for" << QString::fromStdString(filePath);
+    }
+    return result;
+}
+
+bool VideoEngine::installVideo(const std::string& clipId, PreparedVideo video) {
+    if (!video.main) return false;
+    std::shared_ptr<VideoDecoder> warmMain, warmAsync;
     {
         std::lock_guard<std::mutex> lock(engineMutex);
-        decoders[clipId] = decoder;
-        if (asyncDecoder) asyncDecoders[clipId] = std::move(asyncDecoder);
+        for (const auto& decoder : {video.main, video.async, video.packets, video.asyncPackets}) {
+            if (decoder) decoder->setPlaybackQuality(playbackQualityFactor);
+        }
+        // a small project gets its sources open before the first frame is asked for.
+        // past that everything stays asleep until touched, or 100 sources means 1600 threads
+        if (decoders.size() < kWarmSources || decoders.contains(clipId)) {
+            warmMain = video.main;
+            warmAsync = video.async;
+        }
+        decoders[clipId] = std::move(video.main);
+        if (video.async) asyncDecoders[clipId] = std::move(video.async);
         else asyncDecoders.erase(clipId);
         datamoshDecoders.erase(clipId);
         asyncDatamoshDecoders.erase(clipId);
         datamoshActive[clipId] = false;
-        directDatamoshSources.erase(clipId);
-        // New decoders start with default effect state: forget what was
-        // applied to the previous ones, or the setters would skip them.
+        // new decoders start with default effect state: forget what was
+        // applied to the previous ones, or the setters would skip them
         datamoshSettings.erase(clipId);
-        xorSettings.erase(clipId);
-        orSettings.erase(clipId);
-        andSettings.erase(clipId);
-        xnorSettings.erase(clipId);
-        nandSettings.erase(clipId);
         smearSettings.erase(clipId);
         captureBaseClips.erase(clipId);
-        if (datamoshDecoder) {
-            datamoshDecoders[clipId] = std::move(datamoshDecoder);
-            if (asyncDatamoshDecoder) asyncDatamoshDecoders[clipId] = std::move(asyncDatamoshDecoder);
-            directDatamoshSources[clipId] = useDirectSource;
+        if (video.packets) {
+            datamoshDecoders[clipId] = std::move(video.packets);
+            if (video.asyncPackets) asyncDatamoshDecoders[clipId] = std::move(video.asyncPackets);
         }
     }
-    // Frames cached under this id may come from a previous file.
     invalidateCacheForClip(clipId);
+    if (!warmMain) return false;
+    // not a qt pool: this runs on whatever thread loads the project
+    std::lock_guard<std::mutex> lock(warmMutex);
+    if (warmStop) return false;
+    warmQueue.push_back(std::move(warmMain));
+    if (warmAsync) warmQueue.push_back(std::move(warmAsync));
+    if (!warmThread.joinable()) warmThread = std::thread([this] { warmLoop(); });
+    warmCv.notify_one();
     return true;
 }
 
-// Has packet
+void VideoEngine::warmLoop() {
+    for (;;) {
+        std::shared_ptr<VideoDecoder> decoder;
+        {
+            std::unique_lock<std::mutex> lock(warmMutex);
+            warmCv.wait(lock, [this] { return warmStop || !warmQueue.empty(); });
+            if (warmStop) return;
+            decoder = std::move(warmQueue.front());
+            warmQueue.pop_front();
+        }
+        decoder->warm();
+    }
+}
+
+size_t VideoEngine::sleepIdleDecoders(int idleMs) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::vector<std::shared_ptr<VideoDecoder>> idle;
+    {
+        std::lock_guard<std::mutex> lock(engineMutex);
+        for (const auto* group : {&decoders, &asyncDecoders, &datamoshDecoders, &asyncDatamoshDecoders}) {
+            for (const auto& entry : *group) {
+                if (entry.second->isAwake() && now - entry.second->lastUsedMs() >= idleMs) idle.push_back(entry.second);
+            }
+        }
+    }
+    // freeing a codec joins its threads, so that happens with the engine unlocked
+    for (const auto& decoder : idle) decoder->sleep(idleMs);
+    return idle.size();
+}
+
+void VideoEngine::keepAwake(const std::vector<std::string>& ids) {
+    std::lock_guard<std::mutex> lock(engineMutex);
+    for (const auto* group : {&decoders, &asyncDecoders, &datamoshDecoders, &asyncDatamoshDecoders}) {
+        for (const auto& id : ids) {
+            if (const auto found = group->find(id); found != group->end()) found->second->markUsed();
+        }
+    }
+}
+
+size_t VideoEngine::awakeDecoderCount() const {
+    std::lock_guard<std::mutex> lock(engineMutex);
+    size_t awake = 0;
+    for (const auto* group : {&decoders, &asyncDecoders, &datamoshDecoders, &asyncDatamoshDecoders}) {
+        for (const auto& entry : *group) awake += entry.second->isAwake() ? 1 : 0;
+    }
+    return awake;
+}
+
 bool VideoEngine::hasDatamoshPacketSource(const std::string& clipId) const {
     std::lock_guard<std::mutex> lock(engineMutex);
     return datamoshDecoders.contains(clipId);
 }
 
-// Direct datamosh check 
-bool VideoEngine::usesDirectDatamoshSource(const std::string& clipId) const {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    const auto it = directDatamoshSources.find(clipId);
-    return it != directDatamoshSources.end() && it->second;
+bool VideoEngine::getFrame(const std::string& clipId, double timestamp, DecodedVideoFrame& outFrame) {
+    const auto frame = getFramePtr(clipId, timestamp);
+    if (!frame) return false;
+    outFrame = *frame;
+    return true;
 }
 
-// Grab frame at timestamp
-bool VideoEngine::getFrame(const std::string& clipId, double timestamp, DecodedVideoFrame& outFrame) {
+std::shared_ptr<const DecodedVideoFrame> VideoEngine::getFramePtr(const std::string& clipId, double timestamp) {
+    const uint64_t epoch = currentCacheEpoch();
     std::shared_ptr<VideoDecoder> decoder;
     {
         std::lock_guard<std::mutex> lock(engineMutex);
         decoder = decoderForClipLocked(clipId, false);
         if (!decoder) {
-            return false;
+            return nullptr;
         }
     }
 
-    if (decoder->canUseAsyncFrameCache() && getFromCache(clipId, timestamp, outFrame)) {
-        return true;
+    if (auto cached = tryGetCachedFramePtr(clipId, timestamp)) return cached;
+    auto frame = std::make_shared<DecodedVideoFrame>();
+    if (!decoder->decodeFrameAt(timestamp, *frame)) return nullptr;
+    attachDatamoshBase(clipId, timestamp, *frame, false);
+    if (decoder->canUseAsyncFrameCache()) {
+        addToCache(clipId, timestamp, frame, epoch);
     }
+    return frame;
+}
 
-    const uint64_t epoch = currentCacheEpoch();
-    auto framePtr = std::make_shared<DecodedVideoFrame>();
-    if (decoder->decodeFrameAt(timestamp, *framePtr)) {
-        attachDatamoshBase(clipId, timestamp, *framePtr, false);
-        outFrame = *framePtr;
-        addToCache(clipId, timestamp, std::move(framePtr), epoch);
-        return true;
+std::shared_ptr<const DecodedVideoFrame> VideoEngine::waitForFrame(const std::string& clipId, double timestamp,
+                                                                   int timeoutMs) {
+    double frameDuration = 1.0 / 30.0;
+    {
+        std::lock_guard<std::mutex> lock(engineMutex);
+        const auto decoder = decoderForClipLocked(clipId, true);
+        if (!decoder || !decoder->canUseAsyncFrameCache()) return nullptr;
+        if (decoder->getFps() > 0.0) frameDuration = 1.0 / decoder->getFps();
+        // the worker stops at the duration in the header, which can be short of the last frames
+        const double duration = decoder->getDuration();
+        if (duration > 0.0 && timestamp >= duration - frameDuration) return nullptr;
     }
-
-    return false;
+    if (!isAsyncDecodeEnabled()) return nullptr;
+    requestFrameAsync(clipId, timestamp);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    std::unique_lock<std::mutex> lock(cacheMutex);
+    // after a timeout the worker gets a rest, so a source it cant keep up with costs one wait, not one per frame
+    if (waitBackoff > 0) {
+        --waitBackoff;
+        return nullptr;
+    }
+    const uint64_t stalls = workerStalls;
+    for (;;) {
+        for (const auto& entry : frameCache) {
+            if (cacheEntryCovers(entry, clipId, timestamp, frameDuration)) return entry.frame;
+        }
+        // end of stream or a decode error: the caller's own decoder gets to try
+        if (workerStalls != stalls) return nullptr;
+        if (cacheCv.wait_until(lock, deadline) == std::cv_status::timeout) {
+            waitBackoff = 48;
+            return nullptr;
+        }
+    }
 }
 
 bool VideoEngine::canDecodeWithoutSeek(const std::string& clipId, double timestamp) {
@@ -382,13 +384,20 @@ double VideoEngine::getDuration(const std::string& clipId) {
     return 0.0;
 }
 
-bool VideoEngine::getVideoSize(const std::string& clipId, int& width, int& height) {
+bool VideoEngine::getVideoSize(const std::string& clipId, int& width, int& height, bool* mayHaveAlpha) {
     std::lock_guard<std::mutex> lock(engineMutex);
     auto it = decoders.find(clipId);
     if (it == decoders.end() || it->second->getWidth() <= 0) return false;
     width = it->second->getWidth();
     height = it->second->getHeight();
+    if (mayHaveAlpha) *mayHaveAlpha = it->second->mayHaveAlpha();
     return true;
+}
+
+double VideoEngine::frameBefore(const std::string& clipId, double exclusiveEnd) const {
+    std::lock_guard lock(engineMutex);
+    const auto decoder = decoderForClipLocked(clipId, false);
+    return decoder ? decoder->frameBefore(exclusiveEnd) : std::max(0.0, exclusiveEnd);
 }
 
 double VideoEngine::getFps(const std::string& clipId) {
@@ -416,13 +425,10 @@ void VideoEngine::setDatamoshing(const std::string& clipId, bool datamoshEnabled
     };
     const auto oldSettings = datamoshSettings.find(clipId);
     const bool settingsChanged = oldSettings == datamoshSettings.end() || oldSettings->second != newSettings;
-    if (!settingsChanged) {
-
-        return;
-    }
+    if (!settingsChanged) return;
     datamoshSettings[clipId] = newSettings;
     datamoshActive[clipId] = isActive;
-    if (effectIsEffective && !proxyAvailable && settingsChanged) {
+    if (effectIsEffective && !proxyAvailable) {
         qWarning() << "Datamosh packet source is unavailable for" << QString::fromStdString(clipId);
     }
     if (auto it = decoders.find(clipId); it != decoders.end()) {
@@ -447,10 +453,7 @@ void VideoEngine::setDatamoshing(const std::string& clipId, bool datamoshEnabled
 
 void VideoEngine::setOpticalSmear(const std::string& clipId, bool smearEnabled, double frameMerge, double frameSmear, double colorBleed, double lumaBias) {
     std::lock_guard<std::mutex> lock(engineMutex);
-    // Called on every preview tick. Only touch the decoders when something
-    // changed: each setter takes the decoder's mutex, which the async worker
-    // holds for a whole (possibly seeking) decode, and the UI thread used to
-    // wait 200-300 ms here while holding the engine lock.
+    // skip unchanged setters: the decoder mutex may be held for a full seek
     const SmearParams params{smearEnabled, frameMerge, frameSmear, colorBleed, lumaBias};
     if (const auto known = smearSettings.find(clipId); known != smearSettings.end() && known->second == params) {
         return;
@@ -466,141 +469,6 @@ void VideoEngine::setOpticalSmear(const std::string& clipId, bool smearEnabled, 
     if (datamoshIt != datamoshDecoders.end()) datamoshIt->second->setOpticalSmear(smearEnabled, frameMerge, frameSmear, colorBleed, lumaBias);
     const auto asyncDatamoshIt = asyncDatamoshDecoders.find(clipId);
     if (asyncDatamoshIt != asyncDatamoshDecoders.end()) asyncDatamoshIt->second->setOpticalSmear(smearEnabled, frameMerge, frameSmear, colorBleed, lumaBias);
-}
-
-void VideoEngine::setCpuXor(const std::string& clipId, bool xorEnabled, double xorValue, double intensity) {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    const CpuEffectParams newParams{xorEnabled, xorValue, intensity};
-    const auto itSetting = xorSettings.find(clipId);
-    if (itSetting != xorSettings.end() && itSetting->second == newParams) {
-        return;
-    }
-    xorSettings[clipId] = newParams;
-
-    auto it = decoders.find(clipId);
-    if (it != decoders.end()) {
-        it->second->setCpuXor(xorEnabled, xorValue, intensity);
-    }
-    const auto asyncIt = asyncDecoders.find(clipId);
-    if (asyncIt != asyncDecoders.end()) asyncIt->second->setCpuXor(xorEnabled, xorValue, intensity);
-    const auto datamoshIt = datamoshDecoders.find(clipId);
-    if (datamoshIt != datamoshDecoders.end()) datamoshIt->second->setCpuXor(xorEnabled, xorValue, intensity);
-    const auto asyncDatamoshIt = asyncDatamoshDecoders.find(clipId);
-    if (asyncDatamoshIt != asyncDatamoshDecoders.end()) asyncDatamoshIt->second->setCpuXor(xorEnabled, xorValue, intensity);
-
-    invalidateCacheForClip(clipId);
-    std::lock_guard<std::mutex> workerLock(workerMutex);
-    ++workerGeneration;
-    workerHasRequest = false;
-    qDebug() << "[AsyncDecode] CPU XOR effect" << (xorEnabled ? "ENABLED" : "DISABLED") << "for clip" << QString::fromStdString(clipId);
-}
-
-void VideoEngine::setCpuOr(const std::string& clipId, bool orEnabled, double orValue, double intensity) {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    const CpuEffectParams newParams{orEnabled, orValue, intensity};
-    const auto itSetting = orSettings.find(clipId);
-    if (itSetting != orSettings.end() && itSetting->second == newParams) {
-        return;
-    }
-    orSettings[clipId] = newParams;
-
-    auto it = decoders.find(clipId);
-    if (it != decoders.end()) {
-        it->second->setCpuOr(orEnabled, orValue, intensity);
-    }
-    const auto asyncIt = asyncDecoders.find(clipId);
-    if (asyncIt != asyncDecoders.end()) asyncIt->second->setCpuOr(orEnabled, orValue, intensity);
-    const auto datamoshIt = datamoshDecoders.find(clipId);
-    if (datamoshIt != datamoshDecoders.end()) datamoshIt->second->setCpuOr(orEnabled, orValue, intensity);
-    const auto asyncDatamoshIt = asyncDatamoshDecoders.find(clipId);
-    if (asyncDatamoshIt != asyncDatamoshDecoders.end()) asyncDatamoshIt->second->setCpuOr(orEnabled, orValue, intensity);
-
-    invalidateCacheForClip(clipId);
-    std::lock_guard<std::mutex> workerLock(workerMutex);
-    ++workerGeneration;
-    workerHasRequest = false;
-    qDebug() << "[AsyncDecode] CPU OR effect" << (orEnabled ? "ENABLED" : "DISABLED") << "for clip" << QString::fromStdString(clipId);
-}
-
-void VideoEngine::setCpuAnd(const std::string& clipId, bool andEnabled, double andValue, double intensity) {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    const CpuEffectParams newParams{andEnabled, andValue, intensity};
-    const auto itSetting = andSettings.find(clipId);
-    if (itSetting != andSettings.end() && itSetting->second == newParams) {
-        return;
-    }
-    andSettings[clipId] = newParams;
-
-    auto it = decoders.find(clipId);
-    if (it != decoders.end()) {
-        it->second->setCpuAnd(andEnabled, andValue, intensity);
-    }
-    const auto asyncIt = asyncDecoders.find(clipId);
-    if (asyncIt != asyncDecoders.end()) asyncIt->second->setCpuAnd(andEnabled, andValue, intensity);
-    const auto datamoshIt = datamoshDecoders.find(clipId);
-    if (datamoshIt != datamoshDecoders.end()) datamoshIt->second->setCpuAnd(andEnabled, andValue, intensity);
-    const auto asyncDatamoshIt = asyncDatamoshDecoders.find(clipId);
-    if (asyncDatamoshIt != asyncDatamoshDecoders.end()) asyncDatamoshIt->second->setCpuAnd(andEnabled, andValue, intensity);
-
-    invalidateCacheForClip(clipId);
-    std::lock_guard<std::mutex> workerLock(workerMutex);
-    ++workerGeneration;
-    workerHasRequest = false;
-    qDebug() << "[AsyncDecode] CPU AND effect" << (andEnabled ? "ENABLED" : "DISABLED") << "for clip" << QString::fromStdString(clipId);
-}
-
-void VideoEngine::setCpuXnor(const std::string& clipId, bool xnorEnabled, double xnorValue, double intensity) {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    const CpuEffectParams newParams{xnorEnabled, xnorValue, intensity};
-    const auto itSetting = xnorSettings.find(clipId);
-    if (itSetting != xnorSettings.end() && itSetting->second == newParams) {
-        return;
-    }
-    xnorSettings[clipId] = newParams;
-
-    auto it = decoders.find(clipId);
-    if (it != decoders.end()) {
-        it->second->setCpuXnor(xnorEnabled, xnorValue, intensity);
-    }
-    const auto asyncIt = asyncDecoders.find(clipId);
-    if (asyncIt != asyncDecoders.end()) asyncIt->second->setCpuXnor(xnorEnabled, xnorValue, intensity);
-    const auto datamoshIt = datamoshDecoders.find(clipId);
-    if (datamoshIt != datamoshDecoders.end()) datamoshIt->second->setCpuXnor(xnorEnabled, xnorValue, intensity);
-    const auto asyncDatamoshIt = asyncDatamoshDecoders.find(clipId);
-    if (asyncDatamoshIt != asyncDatamoshDecoders.end()) asyncDatamoshIt->second->setCpuXnor(xnorEnabled, xnorValue, intensity);
-
-    invalidateCacheForClip(clipId);
-    std::lock_guard<std::mutex> workerLock(workerMutex);
-    ++workerGeneration;
-    workerHasRequest = false;
-    qDebug() << "[AsyncDecode] CPU XNOR effect" << (xnorEnabled ? "ENABLED" : "DISABLED") << "for clip" << QString::fromStdString(clipId);
-}
-
-void VideoEngine::setCpuNand(const std::string& clipId, bool nandEnabled, double nandValue, double intensity) {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    const CpuEffectParams newParams{nandEnabled, nandValue, intensity};
-    const auto itSetting = nandSettings.find(clipId);
-    if (itSetting != nandSettings.end() && itSetting->second == newParams) {
-        return;
-    }
-    nandSettings[clipId] = newParams;
-
-    auto it = decoders.find(clipId);
-    if (it != decoders.end()) {
-        it->second->setCpuNand(nandEnabled, nandValue, intensity);
-    }
-    const auto asyncIt = asyncDecoders.find(clipId);
-    if (asyncIt != asyncDecoders.end()) asyncIt->second->setCpuNand(nandEnabled, nandValue, intensity);
-    const auto datamoshIt = datamoshDecoders.find(clipId);
-    if (datamoshIt != datamoshDecoders.end()) datamoshIt->second->setCpuNand(nandEnabled, nandValue, intensity);
-    const auto asyncDatamoshIt = asyncDatamoshDecoders.find(clipId);
-    if (asyncDatamoshIt != asyncDatamoshDecoders.end()) asyncDatamoshIt->second->setCpuNand(nandEnabled, nandValue, intensity);
-
-    invalidateCacheForClip(clipId);
-    std::lock_guard<std::mutex> workerLock(workerMutex);
-    ++workerGeneration;
-    workerHasRequest = false;
-    qDebug() << "[AsyncDecode] CPU NAND effect" << (nandEnabled ? "ENABLED" : "DISABLED") << "for clip" << QString::fromStdString(clipId);
 }
 
 void VideoEngine::setCaptureBase(const std::string& clipId, bool capture) {
@@ -643,7 +511,10 @@ int VideoEngine::playbackQuality() const {
 }
 
 void VideoEngine::setExportPrefetch(bool enabled) {
+    if (enabled) cancelPreview();
     exportPrefetch = enabled;
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    waitBackoff = 0;
 }
 
 bool VideoEngine::isExportPrefetchEnabled() const {
@@ -656,55 +527,26 @@ void VideoEngine::setPlaybackQuality(int downscaleFactor) {
         std::lock_guard<std::mutex> lock(engineMutex);
         if (downscaleFactor == playbackQualityFactor) return;
         playbackQualityFactor = downscaleFactor;
+        // publish the scale before a worker can read the new cache epoch
+        for (auto* group : {&decoders, &asyncDecoders, &datamoshDecoders, &asyncDatamoshDecoders}) {
+            for (const auto& entry : *group) entry.second->setPlaybackQuality(downscaleFactor);
+        }
     }
-    // Cached frames were decoded at the previous scale; serving them after a
-    // quality change would show (or export) the wrong resolution. Frames
-    // still being decoded at the old scale are rejected via the epoch.
+    cancelPreview();
+    // frames cached at the old scale are invalid after a quality change
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
         frameCache.clear();
         ++cacheEpoch;
     }
+    // spares at the old scale would never be asked for again
+    FramePool::clear();
     {
         std::lock_guard<std::mutex> lock(workerMutex);
         restartWorkerLocked();
     }
-    std::lock_guard<std::mutex> lock(engineMutex);
-    for (auto& pair : decoders) {
-        pair.second->setPlaybackQuality(downscaleFactor);
-    }
-    for (auto& pair : asyncDecoders) {
-        pair.second->setPlaybackQuality(downscaleFactor);
-    }
-    for (auto& pair : datamoshDecoders) {
-        pair.second->setPlaybackQuality(downscaleFactor);
-    }
-    for (auto& pair : asyncDatamoshDecoders) {
-        pair.second->setPlaybackQuality(downscaleFactor);
-    }
 }
 
-std::shared_ptr<const std::vector<float>> VideoEngine::sharedAudioSamples(const std::string& clipId) {
-    std::shared_ptr<VideoDecoder> decoder;
-    {
-        std::lock_guard<std::mutex> lock(engineMutex);
-        const auto it = decoders.find(clipId);
-        if (it == decoders.end()) return nullptr;
-        decoder = it->second;
-    }
-    auto samples = decoder->sharedAudioSamples();
-    return samples && !samples->empty() ? samples : nullptr;
-}
-
-bool VideoEngine::getAudioSamples(const std::string& clipId, std::vector<float>& outSamples) {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    auto it = decoders.find(clipId);
-    if (it != decoders.end()) {
-        outSamples = it->second->getAudioSamples();
-        return true;
-    }
-    return false;
-}
 
 bool VideoEngine::hasAudioStream(const std::string& clipId) {
     std::lock_guard<std::mutex> lock(engineMutex);
@@ -712,11 +554,6 @@ bool VideoEngine::hasAudioStream(const std::string& clipId) {
     return it != decoders.end() && it->second->hasAudioStream();
 }
 
-bool VideoEngine::wasAudioPreloadSkipped(const std::string& clipId) {
-    std::lock_guard<std::mutex> lock(engineMutex);
-    const auto it = decoders.find(clipId);
-    return it != decoders.end() && it->second->wasAudioPreloadSkipped();
-}
 
 size_t VideoEngine::getCacheFrameCount() const {
     std::lock_guard<std::mutex> lock(cacheMutex);
@@ -733,6 +570,11 @@ size_t VideoEngine::getCacheByteSize() const {
 }
 
 void VideoEngine::clear() {
+    cancelPreview();
+    {
+        std::lock_guard<std::mutex> lock(warmMutex);
+        warmQueue.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(workerMutex);
         workerHasRequest = false;
@@ -741,19 +583,14 @@ void VideoEngine::clear() {
         workerNextDecodeTime = 0.0;
         workerClipId.clear();
     }
+    workerCv.notify_all();
     std::lock_guard<std::mutex> lock(engineMutex);
     decoders.clear();
     asyncDecoders.clear();
     datamoshDecoders.clear();
     asyncDatamoshDecoders.clear();
     datamoshActive.clear();
-    directDatamoshSources.clear();
     datamoshSettings.clear();
-    xorSettings.clear();
-    orSettings.clear();
-    andSettings.clear();
-    xnorSettings.clear();
-    nandSettings.clear();
     smearSettings.clear();
     captureBaseClips.clear();
     {
@@ -761,6 +598,7 @@ void VideoEngine::clear() {
         frameCache.clear();
         ++cacheEpoch;
     }
+    FramePool::clear();
 }
 
 std::shared_ptr<VideoDecoder> VideoEngine::decoderForClipLocked(const std::string& clipId, bool asynchronous) const {
@@ -779,34 +617,31 @@ std::shared_ptr<VideoDecoder> VideoEngine::decoderForClipLocked(const std::strin
 }
 
 bool VideoEngine::addToCache(const std::string& clipId, double timestamp, std::shared_ptr<DecodedVideoFrame> frame,
-                             uint64_t epoch, double playhead) {
-    // Eviction is judged against the playhead (where frames are consumed),
-    // not the incoming frame. Using the incoming decode-ahead frame as the
-    // reference treated the frames *just ahead of the playhead* as "past"
-    // whenever the cache was full of frames from an earlier pass (replay,
-    // seek back), evicting exactly the frames about to be shown: playback
-    // then ran at ~14 fps on 30 fps media with stale frames.
+                             uint64_t epoch, double playhead, bool layered) {
+    // evict relative to the playhead. using the decode-ahead timestamp evicts frames about to be displayed
     if (std::isnan(playhead)) playhead = timestamp;
     std::lock_guard<std::mutex> lock(cacheMutex);
     if (epoch != cacheEpoch) return false;
     const size_t incomingBytes = frameByteSize(*frame);
+    if (incomingBytes > MAX_CACHE_BYTES) return false;
     size_t cachedBytes = 0;
     for (const auto& entry : frameCache) {
+        if (entry.clipId == clipId && entry.frame->timestamp == frame->timestamp) return true;
         cachedBytes += frameByteSize(*entry.frame);
     }
     while (!frameCache.empty() && (frameCache.size() >= MAX_CACHE_SIZE || cachedBytes + incomingBytes > MAX_CACHE_BYTES)) {
-        // 1. Frames of other clips.
-        auto victim = std::find_if(frameCache.begin(), frameCache.end(), [&](const CacheEntry& e) {
+        // layers have independent source clocks. the oldest insertion is a safer victim
+        // than another layer's most recent frame
+        auto victim = layered ? frameCache.begin() : std::find_if(frameCache.begin(), frameCache.end(), [&](const CacheEntry& e) {
             return e.clipId != clipId;
         });
-        // 2. Frames already behind the playhead (oldest first).
+        // evict past frames oldest first
         if (victim == frameCache.end()) {
             victim = std::find_if(frameCache.begin(), frameCache.end(), [&](const CacheEntry& e) {
                 return e.timestamp < playhead - 0.15;
             });
         }
-        // 3. The frame furthest from the playhead (e.g. left over from an
-        //    earlier pass), keeping the frames that are needed next.
+        // otherwise drop the frame farthest from the playhead
         if (victim == frameCache.end()) {
             victim = std::max_element(frameCache.begin(), frameCache.end(), [&](const CacheEntry& a, const CacheEntry& b) {
                 return std::abs(a.timestamp - playhead) < std::abs(b.timestamp - playhead);
@@ -814,27 +649,33 @@ bool VideoEngine::addToCache(const std::string& clipId, double timestamp, std::s
         }
         if (victim != frameCache.end()) {
             cachedBytes -= frameByteSize(*victim->frame);
+            recycle(victim->frame);
             frameCache.erase(victim);
         } else {
             cachedBytes -= frameByteSize(*frameCache.front().frame);
+            recycle(frameCache.front().frame);
             frameCache.erase(frameCache.begin());
         }
     }
     frameCache.push_back({ clipId, timestamp, std::move(frame) });
+    cacheCv.notify_all();
     return true;
 }
 
 void VideoEngine::invalidateCacheForClip(const std::string& clipId) {
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
+        for (auto& entry : frameCache) {
+            if (entry.clipId == clipId) recycle(entry.frame);
+        }
         std::erase_if(frameCache, [&clipId](const CacheEntry& entry) {
             return entry.clipId == clipId;
         });
-        // Also rejects decodes of other clips in flight; they are simply
-        // decoded again, which is cheaper than tracking epochs per clip.
+        // also rejects decodes of other clips in flight; they are simply
+        // decoded again, which is cheaper than tracking epochs per clip
         ++cacheEpoch;
     }
-    // The worker may believe these frames are decoded; start it again.
+    // the worker may believe these frames are decoded; start it again
     std::lock_guard<std::mutex> lock(workerMutex);
     if (workerClipId == clipId) restartWorkerLocked();
 }
@@ -843,23 +684,9 @@ size_t VideoEngine::frameByteSize(const DecodedVideoFrame& frame) {
     return frame.rgbData.size() + frame.alphaData.size() + frame.baseRgb.size();
 }
 
-bool VideoEngine::getFromCache(const std::string& clipId, double timestamp, DecodedVideoFrame& outFrame) {
-    double frameDuration = 0.0;
-    cacheableDecoder(clipId, frameDuration);
-    std::lock_guard<std::mutex> lock(cacheMutex);
-    for (const auto& entry : frameCache) {
-        if (cacheEntryCovers(entry, clipId, timestamp, frameDuration)) {
-            outFrame = *entry.frame;
-            return true;
-        }
-    }
-    return false;
-}
-
 void VideoEngine::workerLoop() {
     while (true) {
         std::string clipId;
-        double playhead = 0.0;
         double nextDecodeTime = 0.0;
         uint64_t currentGen = 0;
 
@@ -878,7 +705,6 @@ void VideoEngine::workerLoop() {
             }
 
             clipId = workerClipId;
-            playhead = workerPlayheadTimestamp;
             nextDecodeTime = workerNextDecodeTime;
             currentGen = workerGeneration;
             workerHasRequest = false;
@@ -899,16 +725,9 @@ void VideoEngine::workerLoop() {
         size_t lastFrameBytes = 0;
         double duration = decoder->getDuration();
 
-        // Once per seek/clip change, not on every playhead wake-up (those
-        // came at the preview tick rate and flooded the log file).
-        static thread_local uint64_t loggedGeneration = UINT64_MAX;
-        if (loggedGeneration != currentGen) {
-            loggedGeneration = currentGen;
-            qDebug() << "[AsyncWorker] Prefetch started for clip" << QString::fromStdString(clipId)
-                     << "at decode time" << nextDecodeTime << "s (playhead:" << playhead << "s, fps:" << fps << "dur:" << duration << "s)";
-        }
-
         while (true) {
+            // a project switch may reuse an id. never publish the old decoder under a new epoch
+            const uint64_t epoch = currentCacheEpoch();
             double currentPlayhead = 0.0;
             {
                 std::lock_guard<std::mutex> lock(workerMutex);
@@ -918,8 +737,8 @@ void VideoEngine::workerLoop() {
                 currentPlayhead = workerPlayheadTimestamp;
             }
 
-            // Decode ahead at most 1.2 s, and never more frames than half the
-            // cache can hold (large frames would otherwise evict each other).
+            // decode ahead at most 1.2 s, and never more frames than half the
+            // cache can hold (large frames would otherwise evict each other)
             double horizon = currentPlayhead + 1.2;
             if (lastFrameBytes > 0) {
                 const double cacheFrames = std::min<double>(MAX_CACHE_SIZE,
@@ -931,8 +750,8 @@ void VideoEngine::workerLoop() {
             }
 
             if (nextDecodeTime > horizon || (duration > 0.0 && nextDecodeTime >= duration)) {
-                // Buffer is sufficiently filled ahead of playhead or reached EOF.
-                // Wait briefly for playback to advance or a seek/interrupt.
+                // buffer is sufficiently filled ahead of playhead or reached eof.
+                // wait briefly for playback to advance or a seek/interrupt
                 std::unique_lock<std::mutex> lock(workerMutex);
                 workerNextDecodeTime = nextDecodeTime;
                 workerCv.wait_for(lock, std::chrono::milliseconds(25), [&] {
@@ -944,25 +763,21 @@ void VideoEngine::workerLoop() {
                 continue;
             }
 
-            // Check if already in cache
+            double followingPts = -1.0;
             bool alreadyCached = false;
             {
                 std::lock_guard<std::mutex> lock(cacheMutex);
                 for (const auto& entry : frameCache) {
                     if (cacheEntryCovers(entry, clipId, nextDecodeTime, frameDuration)) {
                         alreadyCached = true;
+                        followingPts = entry.frame->presentationEnd;
                         break;
                     }
                 }
             }
 
             if (!alreadyCached) {
-                const uint64_t epoch = currentCacheEpoch();
-                // An invalidation (quality, effect settings, source) makes the
-                // frame being decoded useless: stop it rather than finish a
-                // decode that can take most of a second at 4K. Seeks don't
-                // cancel; a completed frame of an earlier position is still
-                // correct and gives feedback while scrubbing.
+                // abort on invalidation, not on seek: a scrub can still use the decoded frame
                 const auto invalidated = [this, epoch] {
                     return cacheEpoch.load(std::memory_order_relaxed) != epoch;
                 };
@@ -971,34 +786,34 @@ void VideoEngine::workerLoop() {
                     attachDatamoshBase(clipId, nextDecodeTime, decoded, true);
                     bool obsolete = false;
                     {
-                        // A newer request (seek, clip change, stop) ends this
-                        // pass. The frame just decoded is still a correct
-                        // frame of this clip, so it is cached rather than
-                        // thrown away: the decoder cannot produce it again
-                        // without seeking back.
+                        // cache superseded frames to avoid seeking back to decode them again
                         std::lock_guard<std::mutex> lock(workerMutex);
                         obsolete = workerStop || !asyncDecodeEnabled || workerGeneration != currentGen;
                     }
                     auto framePtr = std::make_shared<DecodedVideoFrame>(std::move(decoded));
                     lastFrameBytes = frameByteSize(*framePtr);
                     const double readyPts = framePtr->timestamp;
+                    followingPts = framePtr->presentationEnd;
                     const bool cached = addToCache(clipId, nextDecodeTime, std::move(framePtr), epoch, currentPlayhead);
                     if (cached) {
                         std::lock_guard<std::mutex> lock(listenerMutex);
                         if (frameReadyListener) frameReadyListener(clipId, readyPts);
                     }
                     if (obsolete) break;
-                    // Rejected: the cache was invalidated while this frame was
-                    // decoded with the old settings. Decode the same time again.
+                    // rejected: the cache was invalidated while this frame was
+                    // decoded with the old settings. decode the same time again
                     if (!cached) continue;
                 } else if (invalidated()) {
-                    // Cancelled by an invalidation: decode this time again
-                    // with the new settings (or follow the restart request).
+                    // cancelled by an invalidation: decode this time again
+                    // with the new settings (or follow the restart request)
                     continue;
                 } else if (decoder->lastDecodeReachedEndOfStream()) {
-                    // Past the last displayable frame (the container's
-                    // duration can extend a frame or two beyond it): nothing
-                    // left to prefetch. Not an error; wait for a new request.
+                    {
+                        std::lock_guard<std::mutex> cacheLock(cacheMutex);
+                        ++workerStalls;
+                    }
+                    cacheCv.notify_all();
+                    // the container can outlast the final frame
                     std::unique_lock<std::mutex> lock(workerMutex);
                     workerNextDecodeTime = nextDecodeTime;
                     workerCv.wait_for(lock, std::chrono::milliseconds(50), [&] {
@@ -1008,7 +823,12 @@ void VideoEngine::workerLoop() {
                 } else {
                     qWarning() << "[AsyncWorker] Decode failed at" << nextDecodeTime << "s on clip"
                                << QString::fromStdString(clipId);
-                    // Frame decode failed at nextDecodeTime - pause briefly to prevent spinning
+                    {
+                        std::lock_guard<std::mutex> cacheLock(cacheMutex);
+                        ++workerStalls;
+                    }
+                    cacheCv.notify_all();
+                    // frame decode failed at nextDecodeTime - pause briefly to prevent spinning
                     std::unique_lock<std::mutex> lock(workerMutex);
                     workerCv.wait_for(lock, std::chrono::milliseconds(50), [&] {
                         return workerStop || !asyncDecodeEnabled || workerGeneration != currentGen || workerHasRequest;
@@ -1017,7 +837,7 @@ void VideoEngine::workerLoop() {
                 }
             }
 
-            nextDecodeTime += frameDuration;
+            nextDecodeTime = followingPts > nextDecodeTime ? followingPts : nextDecodeTime + frameDuration;
             {
                 std::lock_guard<std::mutex> lock(workerMutex);
                 workerNextDecodeTime = nextDecodeTime;

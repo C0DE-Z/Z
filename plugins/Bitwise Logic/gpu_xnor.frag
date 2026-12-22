@@ -19,7 +19,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 xorMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 xnorInt = (~(intColor ^ xorMask)) & 255u;
     vec3 resultRGB = vec3(xnorInt) / 255.0;

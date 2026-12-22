@@ -12,7 +12,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #if __has_include(<opencv2/geometry.hpp>)
-// OpenCV 5 moved contourArea/approxPolyDP/arcLength out of imgproc.
+// OpenCV 5 moved contourArea/approxPolyDP/arcLength out of imgproc
 #include <opencv2/geometry.hpp>
 #endif
 #endif
@@ -100,28 +100,55 @@ QSize MaskGenerator::rasterSize(int targetWidth, int targetHeight, int sourceWid
     return {width, targetHeight};
 }
 
-bool MaskGenerator::appliesTo(const ClipMask& m, const std::string& targetEffectId,
-    bool targetSourceClip, const std::string& targetPluginId) {
-    if (!m.enabled || m.maskSourceClip != targetSourceClip) return false;
-    if (targetSourceClip || targetEffectId.empty() || m.targetEffectIds.empty()) return true;
-    const auto& targets = m.targetEffectIds;
-    return std::find(targets.begin(), targets.end(), targetEffectId) != targets.end() ||
-        (!targetPluginId.empty() && std::find(targets.begin(), targets.end(), targetPluginId) != targets.end());
+std::vector<MaskGenerator::Use> MaskGenerator::clipUses(const std::vector<ClipMask>& masks) {
+    std::vector<Use> uses;
+    for (const auto& m : masks) {
+        if (m.enabled && m.maskSourceClip) uses.push_back({&m, m.excludeRegion});
+    }
+    return uses;
 }
 
-uint64_t MaskGenerator::signature(
+std::vector<MaskGenerator::Use> MaskGenerator::effectUses(const std::vector<ClipMask>& masks,
+    const std::vector<EffectMaskRef>& refs) {
+    std::vector<Use> uses;
+    if (refs.empty()) return uses;
+    for (const auto& m : masks) {
+        if (!m.enabled || m.maskSourceClip) continue;
+        const auto ref = std::find_if(refs.begin(), refs.end(), [&m](const EffectMaskRef& r) { return r.maskId == m.id; });
+        if (ref != refs.end()) uses.push_back({&m, ref->outside});
+    }
+    return uses;
+}
+
+namespace {
+std::vector<MaskGenerator::Use> usesOfKind(const std::vector<ClipMask>& masks, bool clipMasks) {
+    std::vector<MaskGenerator::Use> uses;
+    for (const auto& m : masks) {
+        if (m.enabled && m.maskSourceClip == clipMasks) uses.push_back({&m, m.excludeRegion});
+    }
+    return uses;
+}
+} // namespace
+
+uint64_t MaskGenerator::signature(int width, int height, const std::vector<ClipMask>& masks,
+    double clipLocalTime, bool clipMasks, double pixelScale) {
+    return selectionSignature(width, height, usesOfKind(masks, clipMasks), clipLocalTime, pixelScale);
+}
+
+std::vector<uint8_t> MaskGenerator::renderMask(int width, int height, const std::vector<ClipMask>& masks,
+    double clipLocalTime, bool clipMasks, double pixelScale) {
+    return renderSelection(width, height, usesOfKind(masks, clipMasks), clipLocalTime, pixelScale);
+}
+
+uint64_t MaskGenerator::selectionSignature(
     int width,
     int height,
-    const std::vector<ClipMask>& masks,
+    const std::vector<Use>& uses,
     double clipLocalTime,
-    const std::string& targetEffectId,
-    bool targetSourceClip,
-    const std::string& targetPluginId,
     double pixelScale
 ) {
-    if (width <= 0 || height <= 0) return 0;
+    if (width <= 0 || height <= 0 || uses.empty()) return 0;
     uint64_t hash = 1469598103934665603ull;
-    bool any = false;
     const auto mix = [&hash](const void* data, size_t size) {
         const auto* bytes = static_cast<const unsigned char*>(data);
         for (size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
@@ -131,18 +158,15 @@ uint64_t MaskGenerator::signature(
     mixValue(width);
     mixValue(height);
     mixValue(pixelScale);
-    mixValue(targetSourceClip);
-    // The raster depends only on which masks apply, not on which effect asks,
-    // so effects sharing the same masks share one cached raster.
-    for (const auto& m : masks) {
-        if (!appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) continue;
-        any = true;
+    // share rasters across effects using the same mask set
+    for (const auto& use : uses) {
+        const ClipMask& m = *use.mask;
         mix(m.id.data(), m.id.size());
         const Sample s = sample(m, clipLocalTime);
         mixValue(static_cast<int>(m.shapeType));
         mixValue(static_cast<int>(m.mode));
         mixValue(m.inverted);
-        mixValue(m.excludeRegion);
+        mixValue(use.exclude);
         mixValue(m.closed);
         mixValue(s.posX);
         mixValue(s.posY);
@@ -162,29 +186,23 @@ uint64_t MaskGenerator::signature(
         }
         mixValue(s.points.size());
     }
-    return any ? (hash | 1ull) : 0;
+    return hash | 1ull;
 }
 
-std::vector<uint8_t> MaskGenerator::renderMask(
+std::vector<uint8_t> MaskGenerator::renderSelection(
     int width,
     int height,
-    const std::vector<ClipMask>& masks,
+    const std::vector<Use>& uses,
     double clipLocalTime,
-    const std::string& targetEffectId,
-    bool targetSourceClip,
-    const std::string& targetPluginId,
     double pixelScale
 ) {
-    if (width <= 0 || height <= 0 || masks.empty()) return {};
+    if (width <= 0 || height <= 0 || uses.empty()) return {};
 
-    // "Keep" masks select where the effect/clip shows; "exclude" masks remove
-    // their area from that selection (or from everything when there are no
-    // keep masks). Each group combines with its own list order and modes.
+    // exclusions subtract from the full frame if no keep masks apply
     std::vector<const ClipMask*> keepMasks;
     std::vector<const ClipMask*> excludeMasks;
-    for (const auto& m : masks) {
-        if (!appliesTo(m, targetEffectId, targetSourceClip, targetPluginId)) continue;
-        (m.excludeRegion ? excludeMasks : keepMasks).push_back(&m);
+    for (const auto& use : uses) {
+        (use.exclude ? excludeMasks : keepMasks).push_back(use.mask);
     }
     if (keepMasks.empty() && excludeMasks.empty()) return {};
 
@@ -192,7 +210,7 @@ std::vector<uint8_t> MaskGenerator::renderMask(
     std::vector<uint8_t> layerData(pixelCount);
 
     const auto combineGroup = [&](const std::vector<const ClipMask*>& group) {
-        // Subtract/Intersect as the first operation act on the whole frame.
+        // subtract/intersect as the first operation act on the whole frame
         const MaskMode firstMode = group.front()->mode;
         const uint8_t initial = (firstMode == MaskMode::Subtract || firstMode == MaskMode::Intersect) ? 255 : 0;
         std::vector<uint8_t> composite(pixelCount, initial);
@@ -211,9 +229,7 @@ std::vector<uint8_t> MaskGenerator::renderMask(
                 painter.drawPath(path);
             }
 
-            // QImage scanlines are padded to a 4-byte boundary for odd widths.
-            // Copy rows into packed storage before applying full-frame operations;
-            // treating constBits() as width*height contiguous bytes corrupts masks.
+            // copy row by row: QImage scanlines can include padding
             for (int y = 0; y < height; ++y) {
                 std::copy_n(layer.constScanLine(y), width,
                     layerData.begin() + static_cast<size_t>(y) * static_cast<size_t>(width));
@@ -231,8 +247,8 @@ std::vector<uint8_t> MaskGenerator::renderMask(
                 for (auto& value : layerData) value = static_cast<uint8_t>(value * op);
             }
 
-            // The first mask combines with an empty (Add/Difference) or full
-            // (Subtract/Intersect) selection, which reduces to a copy.
+            // the first mask combines with an empty (add/difference) or full
+            // (subtract/intersect) selection, which reduces to a copy
             if (mask == group.front()) {
                 if (mask->mode == MaskMode::Subtract) {
                     for (size_t i = 0; i < pixelCount; ++i) composite[i] = static_cast<uint8_t>(255 - layerData[i]);
@@ -330,6 +346,19 @@ void MaskGenerator::convertToPath(ClipMask& mask) {
     mask.pathKeyframes.clear();
 }
 
+std::vector<MaskPoint> MaskGenerator::subjectPath(const DetectionBox& box) {
+    if (!box.outlineIsSemantic || box.outline.size() < 3 || box.w <= 0 || box.h <= 0) return {};
+    std::vector<MaskPoint> path;
+    path.reserve(box.outline.size());
+    const float scaleX = std::max(0.01f, box.w * 2.0f);
+    const float scaleY = std::max(0.01f, box.h * 2.0f);
+    for (const auto& point : box.outline) {
+        path.push_back({0.5f + (point.x - box.x - box.w * 0.5f) / scaleX,
+                        0.5f - (point.y - box.y - box.h * 0.5f) / scaleY});
+    }
+    return path;
+}
+
 std::vector<MaskPoint> MaskGenerator::traceObjectOutline(
     const DecodedVideoFrame& frame,
     const DetectionBox& box,
@@ -383,8 +412,8 @@ std::vector<MaskPoint> MaskGenerator::traceObjectOutline(
                 }
             }
         } catch (const cv::Exception&) {
-            // Segmentation may fail on low-texture or degenerate selections;
-            // the editable detector geometry below is the deliberate fallback.
+            // segmentation may fail on low-texture or degenerate selections;
+            // the editable detector geometry below is the deliberate fallback
         }
     }
 #else
@@ -408,7 +437,7 @@ std::vector<MaskPoint> MaskGenerator::traceObjectOutline(
 }
 
 namespace {
-// Row/column split for the feather passes (see core/parallel.h).
+// row/column split for the feather passes (see core/parallel.h)
 template <typename Body>
 void parallelRanges(int count, size_t workPerItem, const Body& body) {
     Parallel::forRanges(static_cast<size_t>(std::max(count, 0)), workPerItem,
@@ -423,9 +452,7 @@ void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float fea
     if (radius <= 0 || width <= 0 || height <= 0) return;
     radius = std::min(radius, std::min(width, height) / 2);
     const int count = 2 * radius + 1;
-    // Exact floor(sum / count) via a 64-bit reciprocal: sums never exceed
-    // 255 * count, far below the 2^40 / count bound where this stays exact.
-    // Integer division per pixel was the dominant cost of feathering.
+    // the reciprocal is exact for the bounded sum of byte values
     const uint64_t reciprocal = ((uint64_t{1} << 40) + static_cast<uint64_t>(count) - 1) / static_cast<uint64_t>(count);
     const auto average = [reciprocal](int sum) {
         return static_cast<uint8_t>((static_cast<uint64_t>(sum) * reciprocal) >> 40);
@@ -433,7 +460,7 @@ void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float fea
     const size_t stride = static_cast<size_t>(width);
     std::vector<uint8_t> temp(stride * static_cast<size_t>(height));
 
-    // Horizontal box pass (clamped edges); rows are independent.
+    // horizontal box pass (clamped edges); rows are independent
     parallelRanges(height, stride, [&](int firstRow, int lastRow) {
         for (int y = firstRow; y < lastRow; ++y) {
             const uint8_t* row = data + static_cast<size_t>(y) * stride;
@@ -447,10 +474,7 @@ void MaskGenerator::applyFeather(uint8_t* data, int width, int height, float fea
         }
     });
 
-    // Vertical box pass. Running sums are kept per column and updated a whole
-    // row at a time, so memory is read sequentially (the column-by-column
-    // version thrashed the cache and dominated mask time). Same result.
-    // Column ranges are independent, so each thread keeps its own sums.
+    // update column sums a row at a time for sequential reads
     parallelRanges(width, static_cast<size_t>(height), [&](int firstColumn, int lastColumn) {
         const int span = lastColumn - firstColumn;
         std::vector<int> sums(static_cast<size_t>(span), 0);

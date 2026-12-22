@@ -1,4 +1,5 @@
 #include "yolomodel.h"
+#include "core/utf8path.h"
 
 #include <algorithm>
 #include <cctype>
@@ -8,7 +9,7 @@
 
 namespace {
 
-// Minimal protobuf wire-format reader over an istream.
+// minimal protobuf wire-format reader over an istream
 class WireReader {
 public:
     explicit WireReader(std::istream& in, int64_t limit) : stream(in), end(limit) {}
@@ -25,6 +26,13 @@ public:
             if (!(c & 0x80)) return true;
         }
         return false;
+    }
+
+    bool submessage(int64_t& limit) {
+        uint64_t length;
+        if (!varint(length) || position() < 0 || position() > end || length > uint64_t(end-position())) return false;
+        limit = position() + static_cast<int64_t>(length);
+        return true;
     }
 
     bool skip(int wireType) {
@@ -54,7 +62,58 @@ private:
     int64_t end;
 };
 
-// StringStringEntryProto { string key = 1; string value = 2; } from a buffer.
+// read only graph input/output metadata. skip weights and node bodies by wire length
+bool tensorFields(std::istream& in, int64_t end, int level, YoloTensor& tensor) {
+    WireReader fields(in, end);
+    while (!fields.atEnd()) {
+        uint64_t key, value;
+        if (!fields.varint(key)) return false;
+        const int field = key >> 3, type = key & 7;
+        if (level == 0 && field == 1 && type == 2) {
+            if (!fields.bytes(tensor.name, 4096)) return false;
+        } else if (level == 2 && field == 1 && type == 0) {
+            if (!fields.varint(value)) return false;
+            tensor.precision = value == 1 ? "FP32" : value == 10 ? "FP16" : value == 2 ? "UINT8" :
+                value == 3 ? "INT8" : value == 7 ? "INT64" : value == 11 ? "FP64" : value == 16 ? "BF16" : "type " + std::to_string(value);
+        } else if (level == 4 && field == 1 && type == 0) {
+            if (!fields.varint(value)) return false;
+            tensor.dimensions.back() = std::to_string(value);
+        } else if (level == 4 && field == 2 && type == 2) {
+            if (!fields.bytes(tensor.dimensions.back(), 256)) return false;
+        } else if (type == 2 && level < 4 && field == ((level == 0 || level == 2) ? 2 : 1)) {
+            int64_t child;
+            if (!fields.submessage(child)) return false;
+            if (level == 3) {
+                if (tensor.dimensions.size() >= 16) return false;
+                tensor.dimensions.push_back("?");
+            }
+            if (!tensorFields(in, child, level+1, tensor)) return false;
+        } else if (!fields.skip(type)) return false;
+    }
+    return fields.position() == end;
+}
+
+void inspectGraph(std::istream& in, int64_t end, YoloModelInfo& info) {
+    WireReader graph(in, end);
+    while (!graph.atEnd()) {
+        uint64_t tag;
+        if (!graph.varint(tag)) break;
+        const int field = tag >> 3, type = tag & 7;
+        if (type == 2 && (field == 11 || field == 12)) {
+            int64_t child;
+            if (!graph.submessage(child)) break;
+            auto& tensors = field == 11 ? info.inputs : info.outputs;
+            YoloTensor tensor;
+            if (tensors.size() < 32 && tensorFields(in, child, 0, tensor)) tensors.push_back(std::move(tensor));
+            in.clear();
+            in.seekg(child);
+        } else if (!graph.skip(type)) break;
+    }
+    in.clear();
+    in.seekg(end);
+}
+
+// StringStringEntryProto { string key = 1; string value = 2; } from a buffer
 bool parseEntry(const std::string& buffer, std::string& key, std::string& value) {
     size_t pos = 0;
     auto readVarint = [&](uint64_t& v) {
@@ -90,7 +149,7 @@ std::string trim(const std::string& text) {
     return text.substr(a, b - a);
 }
 
-// Reads a quoted Python string literal starting at text[pos] (' or ").
+// reads a quoted python string literal starting at text[pos] (' or ")
 bool readQuoted(const std::string& text, size_t& pos, std::string& out) {
     if (pos >= text.size() || (text[pos] != '\'' && text[pos] != '"')) return false;
     const char quote = text[pos++];
@@ -114,6 +173,38 @@ void skipSpace(const std::string& text, size_t& pos) {
 }
 
 } // namespace
+
+std::string YoloTensor::describe() const {
+    std::string text = name + " " + precision + " [";
+    for (size_t i=0; i<dimensions.size(); ++i) text += (i ? "," : "") + dimensions[i];
+    return text + "]";
+}
+
+std::string YoloModelInfo::tensorSummary() const {
+    std::string text;
+    for (const auto& input : inputs) text += " Input: " + input.describe();
+    for (const auto& output : outputs) text += " Output: " + output.describe();
+    return text;
+}
+
+std::string YoloModelInfo::incompatibility() const {
+    if (!task.empty() && task != "detect" && task != "segment")
+        return "Unsupported task: " + task + ". Export a YOLO detect or segment model.";
+    if (inputs.size() > 1) return "Expected one image input. Export without additional inputs.";
+    if (!inputs.empty()) {
+        const auto& input = inputs.front();
+        const auto& shape = input.dimensions;
+        if (!input.precision.empty() && input.precision != "FP32" && input.precision != "FP16")
+            return "Unsupported image type: " + input.precision + ". Export FP32 or FP16.";
+        const auto fixed = [](const auto& dim) { return !dim.empty() && dim.find_first_not_of("0123456789") == std::string::npos; };
+        if (!shape.empty() && (shape.size() != 4 || (fixed(shape[0]) && shape[0] != "1") ||
+            (fixed(shape[1]) && shape[1] != "3") || (fixed(shape[2]) && fixed(shape[3]) && shape[2] != shape[3])))
+            return "Expected a square NCHW image with batch 1 and three channels.";
+    }
+    if (outputs.size() == 1 && outputs.front().dimensions.size() == 2 && task.empty() &&
+        outputs.front().dimensions[0] == "1") return "Single classification vector; use a detection or segmentation export.";
+    return {};
+}
 
 namespace YoloModel {
 
@@ -173,7 +264,7 @@ YoloModelInfo inspect(const std::string& path) {
     YoloModelInfo info;
     info.path = path;
     std::error_code ec;
-    const std::filesystem::path file(path);
+    const std::filesystem::path file = utf8Path(path);
     if (!std::filesystem::is_regular_file(file, ec)) {
         info.error = std::filesystem::exists(file, ec) ? "not a regular file" : "file not found";
         return info;
@@ -206,8 +297,12 @@ YoloModelInfo inspect(const std::string& path) {
             if (!reader.bytes(entry, 16 * 1024 * 1024)) break;
             std::string key, value;
             if (parseEntry(entry, key, value)) metadata[key] = value;
+        } else if (field == 7 && type == 2) {
+            int64_t end;
+            if (!reader.submessage(end)) break;
+            sawGraph = true;
+            inspectGraph(in, end, info);
         } else {
-            if (field == 7 && type == 2) sawGraph = true;
             if (!reader.skip(type)) break;
         }
     }
@@ -230,7 +325,7 @@ YoloModelInfo inspect(const std::string& path) {
         if (digit != std::string::npos) info.imageSize = std::atoi(v.c_str() + digit);
     }
 
-    // Darknet-style sidecar: <model>.names, one class per line.
+    // darknet-style sidecar: <model>.names, one class per line
     if (info.classNames.empty()) {
         std::filesystem::path sidecar = file;
         sidecar.replace_extension(".names");
@@ -244,7 +339,7 @@ YoloModelInfo inspect(const std::string& path) {
             }
             if (!list.empty()) {
                 info.classNames = std::move(list);
-                info.classSource = sidecar.filename().string();
+                info.classSource = utf8String(sidecar.filename());
             }
         }
     }

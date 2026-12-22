@@ -14,11 +14,12 @@
 void PluginManager::scanPluginsDir(const std::string& path) {
     plugins.clear();
     QDir dir(QString::fromStdString(path));
+    libraryDirectory = dir.absolutePath().toStdString();
     if (!dir.exists()) {
         dir.mkpath(dir.absolutePath());
     }
 
-    // Directory iteration order is not defined; sort so results are stable.
+    // directory iteration order is not defined; sort so results are stable
     QStringList fragPaths;
     QDirIterator it(QString::fromStdString(path), QStringList() << "*.frag", QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) fragPaths << it.next();
@@ -26,10 +27,7 @@ void PluginManager::scanPluginsDir(const std::string& path) {
         return dir.relativeFilePath(a).compare(dir.relativeFilePath(b), Qt::CaseInsensitive) < 0;
     });
 
-    // A plugin's id is its file name, so two files with the same name in
-    // different folders collide (e.g. copies left in an old folder after the
-    // bundled plugins were reorganised). The most recently modified file
-    // wins; the others are reported.
+    // filenames are plugin IDs. the newest file wins collisions across folders
     std::map<std::string, QDateTime> chosenModified;
 
     for (const QString& candidatePath : fragPaths) {
@@ -37,8 +35,8 @@ void PluginManager::scanPluginsDir(const std::string& path) {
         QString fragPath = fileInfo.absoluteFilePath();
         QString baseName = fileInfo.baseName();
 
-        // Plugins replaced by better implementations (left behind in an
-        // installed plugins folder by older releases) are not listed.
+        // plugins replaced by better implementations (left behind in an
+        // installed plugins folder by older releases) are not listed
         if (BuiltinTransitions::isRetiredPluginId(baseName.toStdString())) {
             qInfo().noquote() << "[Plugins] Ignoring retired plugin" << dir.relativeFilePath(fragPath);
             continue;
@@ -65,6 +63,10 @@ void PluginManager::scanPluginsDir(const std::string& path) {
                     plugin.category = line.mid(13).trimmed().toStdString();
                 } else if (line.startsWith("// @desc ")) {
                     plugin.description = line.mid(9).trimmed().toStdString();
+                } else if (line.startsWith("// @passes ")) {
+                    plugin.passes = std::clamp(line.mid(11).trimmed().toInt(), 1, 8);
+                } else if (line == "// @lut") {
+                    plugin.usesLut = true;
                 } else if (line.startsWith("// @param ")) {
                     QStringList parts = line.mid(10).trimmed().split(" ", Qt::SkipEmptyParts);
                     bool isBool = (!parts.isEmpty() && parts.last() == "bool");
@@ -110,7 +112,7 @@ void PluginManager::scanPluginsDir(const std::string& path) {
         }
     }
 
-    // Codec-level transitions (no shader): listed like any other transition.
+    // codec-level transitions (no shader): listed like any other transition
     for (const auto& info : BuiltinTransitions::all()) {
         plugins.erase(std::remove_if(plugins.begin(), plugins.end(),
             [&](const ShaderPlugin& p) { return p.id == info.id; }), plugins.end());
@@ -134,6 +136,18 @@ void PluginManager::scanPluginsDir(const std::string& path) {
         }
         plugins.push_back(std::move(plugin));
     }
+}
+
+bool PluginManager::reload() {
+    const QFileInfo directory(QString::fromStdString(libraryDirectory));
+    if (!directory.isDir() || !directory.isReadable()) {
+        qWarning().noquote() << "[Plugins] Library unavailable:" << directory.filePath();
+        return false;
+    }
+    PluginManager refreshed;
+    refreshed.scanPluginsDir(libraryDirectory);
+    plugins.swap(refreshed.plugins);
+    return true;
 }
 
 ShaderPlugin* PluginManager::findPlugin(const std::string& id) {
@@ -166,11 +180,8 @@ void PluginManager::createDefaultPlugins(const std::string& path) {
         }
     };
 
-    // Transitions are bundled in plugins/Transitions/<Category>/ (and the
-    // codec-level datamosh transitions are built in, see builtintransitions.h);
-    // no fallback copies are generated here, so old versions never shadow them.
+    // generated fallback transitions would shadow bundled versions
 
-    // --- Retro Gaming / Xbox 360 ---
     writeFrag("Retro Gaming/Xbox 360/xbox360_blades", R"(#version 330 core
 // @name Xbox 360 Blades Dashboard
 // @desc Authentic 2005 Xbox 360 Xenon curved blades dashboard UI
@@ -272,7 +283,6 @@ void main() {
 }
 )");
 
-    // --- Retro Gaming / Rock Band ---
     writeFrag("Retro Gaming/Rock Band/rockband_highway", R"(#version 330 core
 // @name Rock Band Note Highway
 // @desc 3D perspective scrolling note track with 5 colorful lanes
@@ -710,7 +720,6 @@ void main() {
 }
 )");
 
-    // --- CRT & VHS ---
     writeFrag("CRT & VHS/crt", R"(#version 330 core
 // @name CRT Simulation
 // @desc Phosphor grid, bloom, and barrel curvature
@@ -793,7 +802,6 @@ void main() {
 }
 )");
 
-    // --- Glitch ---
     writeFrag("Glitch/pixel_sorter", R"(#version 330 core
 // @name Pixel Sorter
 // @desc Luma-based directional pixel sorting glitch
@@ -879,7 +887,13 @@ uniform float chromaShift;
 void main() {
     vec2 uv = TexCoord;
     vec4 color = texture(videoTexture, uv);
-    uvec3 iColor = uvec3(color.rgb * 255.0);
+    vec2 pos = uv + vec2(spatial, 0.0);
+    vec2 offset = vec2(chromaShift, 0.0);
+    vec3 channels = vec3(texture(videoTexture, pos + offset).r,
+                         texture(videoTexture, pos).g,
+                         texture(videoTexture, pos - offset).b);
+    color.rgb = mix(channels, texture(feedbackTexture, pos).rgb, clamp(temporal, 0.0, 1.0));
+    uvec3 iColor = uvec3(round(clamp(color.rgb, 0.0, 1.0) * 255.0));
     uvec3 mask = uvec3(uint(xorR), uint(xorG), uint(xorB));
     iColor = iColor ^ mask;
     FragColor = vec4(vec3(iColor) / 255.0, color.a);
@@ -916,7 +930,7 @@ void main() {
 }
 )");
 
-    // --- Color & FX, Motion & Audio, Stylize & Render ---
+    // color & fx, motion & audio, stylize & render
     writeFrag("Motion & Audio/temporal_echo", R"(#version 330 core
 // @name Temporal Echo
 // @desc Blends previous frames to create a ghosting trail
@@ -1247,13 +1261,13 @@ int glyphBits(int idx) {
     return 0;
 }
 
-// Ten density levels per symbol set, indexes into glyphBits above.
+// ten density levels per symbol set, indexes into glyphBits above
 const int SETS[50] = int[50](
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9,        // Classic
-    0, 1, 11, 11, 10, 10, 10, 11, 7, 19, // Binary
-    0, 17, 17, 18, 18, 18, 19, 19, 19, 19, // Blocks
-    0, 1, 3, 13, 14, 15, 12, 5, 7, 19,   // Lines
-    0, 1, 2, 20, 21, 11, 10, 12, 7, 9    // Matrix
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9,        // classic
+    0, 1, 11, 11, 10, 10, 10, 11, 7, 19, // binary
+    0, 17, 17, 18, 18, 18, 19, 19, 19, 19, // blocks
+    0, 1, 3, 13, 14, 15, 12, 5, 7, 19,   // lines
+    0, 1, 2, 20, 21, 11, 10, 12, 7, 9    // matrix
 );
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
@@ -1287,7 +1301,7 @@ void main() {
         glyph = SETS[setIdx * 10 + level];
     }
 
-    // 5x5 bitmap inside the cell with a one-subpixel gutter around it.
+    // 5x5 bitmap inside the cell with a one-subpixel gutter around it
     vec2 g = (local - 0.1) / 0.8;
     float on = 0.0;
     if (g.x >= 0.0 && g.x < 1.0 && g.y >= 0.0 && g.y < 1.0) {
@@ -1312,7 +1326,7 @@ void main() {
 }
 )");
 
-    // --- Bitwise Logic (modern GPU versions; the legacy CPU ones are built in) ---
+    // bitwise logic (modern gpu versions; the legacy cpu ones are built in)
     writeFrag("Bitwise Logic/gpu_and", R"(#version 330 core
 // @name AND (Modern GPU)
 // @desc Modern GPU logic: ANDs every pixel with a fixed RGB bitmask (no frame history)
@@ -1334,7 +1348,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 andMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 resultInt = intColor & andMask;
     vec3 resultRGB = vec3(resultInt) / 255.0;
@@ -1364,7 +1378,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 orMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 resultInt = intColor | orMask;
     vec3 resultRGB = vec3(resultInt) / 255.0;
@@ -1394,7 +1408,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 andMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 nandInt = (~(intColor & andMask)) & 255u;
     vec3 resultRGB = vec3(nandInt) / 255.0;
@@ -1424,7 +1438,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 xorMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 xnorInt = (~(intColor ^ xorMask)) & 255u;
     vec3 resultRGB = vec3(xnorInt) / 255.0;
@@ -1454,7 +1468,7 @@ uniform float active;
 void main() {
     vec4 baseColor = texture(videoTexture, TexCoord);
     if (active < 0.5) { FragColor = baseColor; return; }
-    uvec3 intColor = uvec3(clamp(baseColor.rgb * 255.0, 0.0, 255.0));
+    uvec3 intColor = uvec3(round(clamp(baseColor.rgb, 0.0, 1.0) * 255.0));
     uvec3 xorMask = uvec3(uint(maskR), uint(maskG), uint(maskB));
     uvec3 xorInt = intColor ^ xorMask;
     vec3 resultRGB = vec3(xorInt) / 255.0;
@@ -1463,7 +1477,6 @@ void main() {
 }
 )");
 
-    // --- Analog & FPV ---
     writeFrag("Analog & FPV/fpv_analog_feed", R"(#version 330 core
 // @name FPV Analog Video Feed
 // @desc 5.8GHz analog drone video feed simulation with RF multipath and motion smear
@@ -1509,66 +1522,66 @@ void main() {
         return;
     }
 
-    // 1. Camera lens barrel distortion (FPV wide-angle lens)
+    // camera lens barrel distortion (fpv wide-angle lens)
     vec2 centered = TexCoord - 0.5;
     float r2 = dot(centered, centered);
     vec2 lensUV = TexCoord + centered * (r2 * lensCurve * 2.0);
 
-    // 2. Multipath interference (RF signal cancellation behind obstacles)
+    // multipath interference (rf signal cancellation behind obstacles)
     float mpFlutter = sin(time * 37.0) * cos(time * 19.0 + TexCoord.y * 15.0);
     float mpBurst = step(0.85, hash11(floor(time * 14.0))) * (0.5 + 0.5 * sin(time * 50.0));
     float mpPenalty = multipath * clamp(mpFlutter * 0.35 + mpBurst * 0.65, 0.0, 1.0);
     float effSignal = clamp(signalStrength - mpPenalty, 0.0, 1.0);
     float loss = 1.0 - effSignal;
 
-    // 3. Horizontal tearing and sync loss
+    // horizontal tearing and sync loss
     float scanLine = floor(lensUV.y * 280.0);
     float lineRand = hash12(vec2(scanLine, floor(time * 60.0)));
     float lineTear = step(1.0 - smoothstep(0.2, 0.7, loss) * 0.45, lineRand) * (lineRand - 0.5) * smoothstep(0.2, 0.8, loss) * 0.08;
 
-    // Block breakup in low signal
+    // block breakup in low signal
     vec2 blockCoord = floor(lensUV * vec2(16.0, 9.0));
     float blockRand = hash12(blockCoord + floor(time * 15.0));
     float blockShift = step(1.0 - smoothstep(0.5, 0.9, loss) * 0.5, blockRand) * (blockRand - 0.5) * smoothstep(0.5, 0.9, loss) * 0.15;
 
     vec2 sampleUV = clamp(lensUV + vec2(lineTear + blockShift, 0.0), 0.0, 1.0);
 
-    // 4. Sample current frame and feedback texture for latency smear
+    // sample current frame and feedback texture for latency smear
     vec4 curFrame = texture(videoTexture, sampleUV);
     vec4 feedFrame = texture(feedbackTexture, sampleUV);
     vec3 videoCol = mix(curFrame.rgb, feedFrame.rgb, clamp(analogLatency, 0.0, 0.5));
 
-    // 5. Camera exposure pumping and highlight clipping (FPV CMOS sensor AGC)
+    // camera exposure pumping and highlight clipping (fpv cmos sensor agc)
     float pumpOsc = 1.0 + exposurePump * (sin(time * 2.5) * 0.2 + sin(time * 5.3) * 0.08);
     videoCol *= pumpOsc;
     videoCol = mix(videoCol, clamp(videoCol * 1.3 - 0.05, 0.0, 1.0), exposurePump * 0.35);
 
-    // 6. Rolling horizontal static bars (adjacent channel bleed)
+    // rolling horizontal static bars (adjacent channel bleed)
     float barPhase = fract(lensUV.y * 2.5 - time * 0.9);
-    float barMask = smoothstep(0.0, 0.12, barPhase) * smoothstep(0.4, 0.18, barPhase);
+    float barMask = smoothstep(0.0, 0.12, barPhase) * (1.0 - smoothstep(0.18, 0.4, barPhase));
     float barNoise = hash12(lensUV * 260.0 + fract(time * 43.0));
     float barStatic = barMask * channelNoise;
 
-    // 7. Progressive RF snow and static noise
+    // progressive rf snow and static noise
     float snowFine = hash12(lensUV * 500.0 + fract(time * 73.0));
     float hNoiseLines = (sin(lensUV.y * 600.0 + time * 45.0) * 0.5 + 0.5) * hash11(lensUV.y * 400.0 + floor(time * 60.0));
 
-    // Stage a: horizontal noise lines
+    // stage a: horizontal noise lines
     videoCol = mix(videoCol, videoCol + vec3(hNoiseLines * 0.25 - 0.12), smoothstep(0.05, 0.3, loss));
 
-    // Stage b: static snow mixed in
+    // stage b: static snow mixed in
     float snowBlend = smoothstep(0.18, 0.75, loss) * 0.75;
     videoCol = mix(videoCol, vec3(snowFine), snowBlend);
 
-    // Stage c: block snow replacement
+    // stage c: block snow replacement
     float blockSnow = step(0.35, blockRand) * smoothstep(0.55, 0.95, loss);
     videoCol = mix(videoCol, vec3(snowFine), blockSnow);
 
-    // Adjacent channel rolling bars overlay
+    // adjacent channel rolling bars overlay
     videoCol = mix(videoCol, vec3(barNoise), barStatic * 0.85);
 
-    // Stage d: failsafe territory (mostly snow, brief glimpses of video)
-    float failsafeGlimpse = step(0.92, hash11(floor(time * 9.0))) * smoothstep(0.98, 0.8, loss);
+    // stage d: failsafe territory (mostly snow, brief glimpses of video)
+    float failsafeGlimpse = step(0.92, hash11(floor(time * 9.0))) * (1.0 - smoothstep(0.8, 0.98, loss));
     float nearTotalLoss = smoothstep(0.8, 1.0, loss);
     videoCol = mix(videoCol, vec3(snowFine), nearTotalLoss * (1.0 - failsafeGlimpse * 0.35));
 
@@ -1613,24 +1626,24 @@ void main() {
         return;
     }
 
-    // 1. Sticky shed burst envelope
+    // sticky shed burst envelope
     float burstCycle = fract(time * 0.35);
     float burstEnv = smoothstep(0.65, 0.8, burstCycle) * (1.0 - smoothstep(0.85, 0.95, burstCycle));
     float activeSticky = stickyBurst * burstEnv;
 
-    // 2. Tape speed wobble (capstan flutter / wow and binder drag)
+    // tape speed wobble (capstan flutter / wow and binder drag)
     float totalWobble = speedWobble + activeSticky * 0.7;
     float flutterY = (sin(time * 30.0) * 0.0015 + sin(time * 6.0) * 0.004) * totalWobble;
     float stretchY = sin(TexCoord.y * 8.0 + time * 3.5) * 0.003 * totalWobble;
     float jitterX = sin(time * 48.0 + TexCoord.y * 110.0) * 0.0012 * totalWobble;
     vec2 uv = TexCoord + vec2(jitterX, flutterY + stretchY);
 
-    // 3. Head clog buildup & sudden dislodgement
+    // head clog buildup & sudden dislodgement
     float clogCycle = fract(time * 0.1);
     float clogRamp = smoothstep(0.0, 0.82, clogCycle) * (1.0 - step(0.88, clogCycle));
     float currentClog = headClog * clogRamp;
 
-    // Head clog high-frequency loss (horizontal blurring)
+    // head clog high-frequency loss (horizontal blurring)
     vec4 sampledColor = texture(videoTexture, uv);
     vec3 procCol = sampledColor.rgb;
     if (currentClog > 0.01) {
@@ -1642,11 +1655,11 @@ void main() {
         procCol = (procCol * 2.0 + b1 + b2 + (b3 + b4) * 0.5) / 5.0;
     }
 
-    // 4. Edge damage weighting (tape edges crinkling near top and bottom)
+    // edge damage weighting (tape edges crinkling near top and bottom)
     float distFromEdge = min(uv.y, 1.0 - uv.y);
     float edgeFactor = 1.0 + edgeDamage * 5.0 * exp(-distFromEdge * 14.0);
 
-    // 5. Helical scanline dropout generation
+    // helical scanline dropout generation
     float scanline = floor(uv.y * 480.0);
     float frameTick = floor(time * 29.97);
     float effDropRate = clamp(dropoutRate * edgeFactor + activeSticky * 0.45 + currentClog * 0.35, 0.0, 1.0);
@@ -1665,14 +1678,14 @@ void main() {
             inDropout = 1.0;
         }
 
-        // Chroma bleed: horizontal color smear trailing the dropout streak
+        // chroma bleed: horizontal color smear trailing the dropout streak
         float trail = uv.x - (startX + dLen);
         if (trail > 0.0 && trail < 0.08) {
             chromaBleed = 1.0 - trail / 0.08;
         }
     }
 
-    // Dropout clustering on nearby scanlines
+    // dropout clustering on nearby scanlines
     float clusterSeed = hash12(vec2(floor(scanline * 0.5), frameTick * 0.7));
     if (clusterSeed < effDropRate * 0.3) {
         float cStartX = hash12(vec2(scanline * 8.33, frameTick * 4.91));
@@ -1682,7 +1695,7 @@ void main() {
         }
     }
 
-    // Head clog dropout bands
+    // head clog dropout bands
     if (currentClog > 0.45) {
         float clogBandY = fract(time * 0.04 + 0.35);
         if (abs(uv.y - clogBandY) < 0.035 * currentClog) {
@@ -1693,7 +1706,7 @@ void main() {
         }
     }
 
-    // 6. Render dropout: replacement signal from DOC (previous line) or white/gray RF spike
+    // render dropout: replacement signal from doc (previous line) or white/gray rf spike
     if (inDropout > 0.5) {
         vec2 docUV = vec2(uv.x, uv.y - 1.0 / 480.0);
         vec3 docColor = texture(videoTexture, docUV).rgb;
@@ -1712,7 +1725,7 @@ void main() {
     writeFrag("Analog & FPV/signal_loss", R"(#version 330 core
 // @name Progressive Signal Loss
 // @desc Progressive analog signal degradation from subtle grain to total static loss
-// @param distance Signal Loss / Distance 0.0 1.0 0.0
+// @param distance Signal Loss / Distance 0.0 1.0 0.36
 // @param instability Signal Instability 0.0 1.0 0.3
 // @param colorFade Color Loss Speed 0.5 3.0 1.5
 // @param active Enable Signal Loss 0.0 1.0 1.0 bool
@@ -1740,28 +1753,28 @@ void main() {
         return;
     }
 
-    // 1. Distance fluctuation from signal instability
+    // distance fluctuation from signal instability
     float tFlux = sin(time * 2.8) * 0.45 + sin(time * 7.1) * 0.35 + sin(time * 19.4) * 0.2;
     float effDist = clamp(distance + instability * 0.12 * tFlux, 0.0, 1.0);
 
-    // 2. Horizontal jitter and tearing stages
+    // horizontal jitter and tearing stages
     float scanline = floor(TexCoord.y * 360.0);
     float frameTick = floor(time * 50.0);
 
-    // Subtle jitter (0.1 - 0.25)
+    // subtle jitter (0.1 - 0.25)
     float minorJitter = (hash12(vec2(scanline, frameTick)) - 0.5) * smoothstep(0.1, 0.25, effDist) * 0.005;
 
-    // Horizontal tearing & displacement (0.25 - 0.6)
+    // horizontal tearing & displacement (0.25 - 0.6)
     float tearLineSeed = hash12(vec2(scanline * 0.3, floor(time * 25.0)));
     float tearActive = step(1.0 - smoothstep(0.25, 0.6, effDist) * 0.35, tearLineSeed);
     float tearDisplace = (tearLineSeed - 0.5) * tearActive * smoothstep(0.25, 0.6, effDist) * 0.06;
 
-    // Heavy displacement (0.6 - 0.95)
+    // heavy displacement (0.6 - 0.95)
     float heavyDisplace = (hash12(vec2(floor(TexCoord.y * 25.0), floor(time * 18.0))) - 0.5) * smoothstep(0.6, 0.9, effDist) * 0.22;
 
     float totalDisplaceX = minorJitter + tearDisplace + heavyDisplace;
 
-    // 3. Vertical hold drift and vertical roll (0.4 - 0.8)
+    // vertical hold drift and vertical roll (0.4 - 0.8)
     float vDrift = sin(time * 2.0) * smoothstep(0.4, 0.6, effDist) * 0.06;
     float rollSpeed = smoothstep(0.6, 0.8, effDist) * (1.8 + sin(time * 0.6) * 0.4);
     float vRoll = fract(TexCoord.y + time * rollSpeed + vDrift);
@@ -1769,7 +1782,7 @@ void main() {
 
     vec2 sampleUV = fract(vec2(TexCoord.x + totalDisplaceX, uvY));
 
-    // 4. Sample video with ghost image RF multipath echoes (0.25 - 0.55)
+    // sample video with ghost image rf multipath echoes (0.25 - 0.55)
     vec4 sampledColor = texture(videoTexture, sampleUV);
     float ghostEnv = smoothstep(0.25, 0.38, effDist) * (1.0 - smoothstep(0.55, 0.75, effDist));
     if (ghostEnv > 0.01) {
@@ -1778,29 +1791,29 @@ void main() {
         sampledColor = mix(sampledColor, ghostColor, ghostEnv * 0.35);
     }
 
-    // 5. Color loss / desaturation (NTSC/PAL color burst threshold loss)
+    // color loss / desaturation (ntsc/pal color burst threshold loss)
     float sat = clamp(1.0 - pow(effDist, 1.0 / max(colorFade, 0.2)) * colorFade, 0.0, 1.0);
     float luma = dot(sampledColor.rgb, vec3(0.299, 0.587, 0.114));
     vec3 col = mix(vec3(luma), sampledColor.rgb, sat);
 
-    // 6. AGC brightness fluctuation (0.4 - 0.6)
+    // agc brightness fluctuation (0.4 - 0.6)
     float agcGain = 1.0 + (sin(time * 11.3) * 0.25 + cos(time * 17.1) * 0.15) * smoothstep(0.38, 0.65, effDist) * (1.0 - smoothstep(0.75, 0.9, effDist));
     col *= clamp(agcGain, 0.5, 1.5);
 
-    // 7. Static snow generation across stages
+    // static snow generation across stages
     float snowFine = hash12(TexCoord * 600.0 + fract(time * 59.3));
     float snowCoarse = hash12(floor(TexCoord * 200.0) + fract(time * 31.7));
     float snowPattern = mix(snowFine, snowCoarse, 0.35);
 
     float snowMix = smoothstep(0.08, 0.95, effDist);
 
-    // Brief flashes / glimpses of recognizable image at 0.6 - 0.95
+    // brief flashes / glimpses of recognizable image at 0.6 - 0.95
     float glimpseFlicker = step(0.9, hash12(vec2(floor(time * 9.0), 3.14))) * (1.0 - smoothstep(0.85, 0.96, effDist));
     snowMix = clamp(snowMix - glimpseFlicker * 0.35, 0.0, 1.0);
 
     vec3 result = mix(col, vec3(snowPattern), snowMix);
 
-    // 8. Complete signal loss (0.95 - 1.0)
+    // complete signal loss (0.95 - 1.0)
     float completeLoss = smoothstep(0.95, 1.0, effDist);
     float blackOrStatic = hash12(vec2(floor(time * 2.0), 7.0));
     vec3 finalLoss = mix(vec3(snowPattern * 0.7), vec3(0.02), step(0.5, blackOrStatic));
@@ -1867,7 +1880,7 @@ void main() {
 
     vec2 uv = TexCoord;
 
-    // 1. Vertical Hold Drift: rolls vertically and catches near frame boundary
+    // vertical hold drift: rolls vertically and catches near frame boundary
     float vbiMask = 0.0;
     if (vHoldDrift > 0.001) {
         float rollSpeed = vHoldDrift * 0.75;
@@ -1880,7 +1893,7 @@ void main() {
         vbiMask = 1.0 - bar;
     }
 
-    // 2. Horizontal Sync Instability (jitter & flag waving)
+    // horizontal sync instability (jitter & flag waving)
     float scanline = floor(uv.y * res.y);
     float frameTick = floor(time * 30.0);
     if (hSyncJitter > 0.001) {
@@ -1898,7 +1911,7 @@ void main() {
         if (vbiMask > 0.5 && uv.x > 0.3 && uv.x < 0.7) signal = vec3(0.0);
     }
 
-    // 3. Multipath Ghosting
+    // multipath ghosting
     if (ghostStrength > 0.001) {
         vec2 gUV1 = vec2(clamp(uv.x + ghostOffset, 0.0, 1.0), uv.y);
         vec2 gUV2 = vec2(clamp(uv.x + ghostOffset * 2.15, 0.0, 1.0), uv.y);
@@ -1907,14 +1920,14 @@ void main() {
         signal = signal + (ghost1 * 0.85 - ghost2 * 0.25) * ghostStrength;
     }
 
-    // 4. AGC Pumping
+    // agc pumping
     if (agcPump > 0.001) {
         float agcOsc = sin(time * 1.8) * 0.4 + sin(time * 0.6 + 1.7) * 0.35 + sin(time * 4.3) * 0.25;
         float agcGain = 1.0 + agcOsc * (agcPump * 0.4);
         signal = signal * agcGain + vec3(max(0.0, agcGain - 1.0) * 0.1 * agcPump);
     }
 
-    // 5. Impulse Noise
+    // impulse noise
     if (impulseNoise > 0.001) {
         float impRand = hash1(vec2(scanline, floor(time * 60.0)));
         if (impRand > (1.0 - impulseNoise * 0.04)) {
@@ -1927,7 +1940,7 @@ void main() {
         }
     }
 
-    // 6. Snow / Static Noise
+    // snow / static noise
     if (snow > 0.001) {
         vec2 pixelCoord = uv * res;
         vec2 seedFine = pixelCoord + vec2(time * 137.15, time * 269.83);
@@ -2009,7 +2022,7 @@ void main() {
     vec3 centerYiq = rgb2yiq(centerCol);
     float yCenter = centerYiq.x;
 
-    // 1. Chroma Bandwidth Limiting
+    // chroma bandwidth limiting
     float dx = (1.0 / res.x) * (1.0 + chromaBlur * 6.0);
     float chromaDelay = (1.0 / res.x) * 1.5 * chromaBlur;
     vec2 chromaAccum = vec2(0.0);
@@ -2024,7 +2037,7 @@ void main() {
     }
     vec2 filteredChroma = chromaAccum / totalW;
 
-    // 2. Edge Ringing
+    // edge ringing
     float ringDx = 1.0 / res.x;
     float yL2 = rgb2yiq(texture(videoTexture, TexCoord - vec2(ringDx * 2.0, 0.0)).rgb).x;
     float yL1 = rgb2yiq(texture(videoTexture, TexCoord - vec2(ringDx, 0.0)).rgb).x;
@@ -2032,20 +2045,20 @@ void main() {
     float yR2 = rgb2yiq(texture(videoTexture, TexCoord + vec2(ringDx * 2.0, 0.0)).rgb).x;
     float yRinging = yCenter + ((yCenter - yL1) * 0.35 - (yL1 - yL2) * 0.18 + (yCenter - yR1) * 0.35 - (yR1 - yR2) * 0.18) * edgeRinging;
 
-    // 3. Dot Crawl & Cross-Luminance
+    // dot crawl & Cross-Luminance
     vec2 chromaDiff = abs(filteredChroma - centerYiq.yz);
     float chromaEdge = length(chromaDiff) * 3.5 + length(filteredChroma) * 0.35;
     float crawlMod = sin(scPhase) * chromaEdge * dotCrawl * 0.55;
     yRinging += crawlMod;
 
-    // 4. Cross-Color Rainbow Banding
+    // Cross-Color rainbow banding
     float highFreqLuma = (2.0 * yCenter - yL1 - yR1);
     float falseI = highFreqLuma * cos(scPhase) * crossColor * 1.8;
     float falseQ = highFreqLuma * sin(scPhase) * crossColor * 1.8;
     filteredChroma.x += falseI;
     filteredChroma.y += falseQ;
 
-    // 5. Signal Noise Floor
+    // signal noise floor
     if (signalNoise > 0.001) {
         vec2 nSeed = TexCoord * res + vec2(time * 73.1, time * 37.9);
         float nLuma = (hash1(nSeed) - 0.5) * signalNoise * 0.5;
@@ -2064,8 +2077,8 @@ void main() {
     writeFrag("Analog & FPV/rf_interference", R"(#version 330 core
 // @name RF Interference
 // @desc Realistic radio frequency interference including herringbone patterns, power line hum bars, motor whine, and ignition noise
-// @param herringbone Herringbone Pattern 0.0 1.0 0.0
-// @param humbars Power Line Hum Bars 0.0 1.0 0.0
+// @param herringbone Herringbone Pattern 0.0 1.0 0.35
+// @param humbars Power Line Hum Bars 0.0 1.0 0.18
 // @param motorWhine Motor Whine Lines 0.0 1.0 0.0
 // @param ignitionNoise Ignition Noise 0.0 1.0 0.0
 // @param digitalBleed Digital Clock Bleed 0.0 1.0 0.0
@@ -2101,12 +2114,12 @@ void main() {
     vec2 res = (resolution.x > 1.0 && resolution.y > 1.0) ? resolution : vec2(textureSize(videoTexture, 0));
     if (res.x < 1.0) res = vec2(1920.0, 1080.0);
 
-    // 1. Signal Beating
+    // signal beating
     float beatEnv = 0.82 + 0.18 * sin(time * signalBeat * 6.2831853);
 
     vec2 uv = TexCoord;
 
-    // 2. Power Line Hum Bars
+    // power line hum bars
     float humLuma = 0.0;
     if (humbars > 0.001) {
         float humPhase = uv.y * 1.5 - time * 0.22;
@@ -2120,7 +2133,7 @@ void main() {
     signal *= (1.0 + (beatEnv - 1.0) * 0.15);
     signal += vec3(humLuma);
 
-    // 3. Herringbone Pattern
+    // herringbone pattern
     if (herringbone > 0.001) {
         float a1 = (uv.x * 125.0 + uv.y * 85.0) * 3.14159265 + time * 16.0;
         float a2 = (uv.x * 125.0 - uv.y * 85.0) * 3.14159265 - time * 13.0;
@@ -2129,7 +2142,7 @@ void main() {
         signal += vec3(chevron * herringbone * 0.28 * beatEnv);
     }
 
-    // 4. Motor Whine Lines
+    // motor whine lines
     if (motorWhine > 0.001) {
         float rpmFlutter = sin(time * 7.5) * 6.0;
         float whinePhase = (uv.x * 65.0 + uv.y * 290.0 + time * (130.0 + rpmFlutter));
@@ -2138,7 +2151,7 @@ void main() {
         signal += vec3((whine1 + whine2) * motorWhine * 0.45 * beatEnv);
     }
 
-    // 5. Ignition Noise
+    // ignition noise
     if (ignitionNoise > 0.001) {
         float scanline = floor(uv.y * res.y);
         float frameTick = floor(time * 60.0);
@@ -2154,10 +2167,10 @@ void main() {
         }
     }
 
-    // 6. Digital Clock Bleed
+    // digital clock bleed
     if (digitalBleed > 0.001) {
         float colPos = fract(uv.x * 45.0);
-        float clockLine = smoothstep(0.0, 0.08, colPos) * smoothstep(0.16, 0.08, colPos);
+        float clockLine = smoothstep(0.0, 0.08, colPos) * (1.0 - smoothstep(0.08, 0.16, colPos));
         float busNoise = hash1(vec2(floor(uv.x * 45.0), floor(time * 35.0) + floor(uv.y * 28.0)));
         float clockStripe = clockLine * (0.6 + 0.4 * busNoise);
         signal += vec3(clockStripe * digitalBleed * 0.35 * beatEnv);
@@ -2195,7 +2208,7 @@ uniform float fontScale;
 uniform float horizonTilt;
 uniform float active;
 
-// Pack 5x7 glyph: 25 bits in .x (rows 0-4), 10 bits in .y (rows 5-6)
+// pack 5x7 glyph: 25 bits in .x (rows 0-4), 10 bits in .y (rows 5-6)
 uvec2 fontGlyph(int ch) {
     switch (ch) {
         case 48: return uvec2(20637230u, 465u); // 0
@@ -2419,7 +2432,7 @@ void main() {
 
     vec4 osd = vec4(0.0);
 
-    // 1. Top-left: Battery voltage (with green/yellow/red color)
+    // top-left: battery voltage (with green/yellow/red color)
     int bv = int(clamp(batteryVoltage, 0.0, 99.9) * 10.0 + 0.5);
     int b1 = (bv / 100) % 10;
     int b2 = (bv / 10) % 10;
@@ -2434,7 +2447,7 @@ void main() {
     float marginY = res.y * 0.07;
     drawText8(osd, pix, vec2(marginX, marginY), cellSize, pixSize, battStr, 8, voltCol);
 
-    // 2. Top-center: Flight Mode
+    // top-center: flight mode
     uvec2 modeStr;
     int modeLen;
     if (flightMode < 0.5) {
@@ -2450,23 +2463,23 @@ void main() {
     float modeX = res.x * 0.5 - float(modeLen) * cellSize.x * 0.5;
     drawText8(osd, pix, vec2(modeX, marginY), cellSize, pixSize, modeStr, modeLen, vec3(1.0));
 
-    // 3. Top-right: RSSI Signal + Bars
+    // top-right: rssi signal + bars
     int rVal = int(clamp(rssi, 0.0, 99.0));
     uvec2 rssiStr = pack7(82, 83, 83, 73, 32, 48 + (rVal / 10), 48 + (rVal % 10)); // RSSI XX
     float rssiX = res.x - marginX - float(7) * cellSize.x - pixSize * 15.0;
     drawText8(osd, pix, vec2(rssiX, marginY), cellSize, pixSize, rssiStr, 7, vec3(1.0));
     drawRssiBars(osd, pix, vec2(rssiX + float(7) * cellSize.x + pixSize * 2.5, marginY + pixSize * 0.5), pixSize, rssi);
 
-    // 4. Artificial Horizon (Upper/top area)
+    // artificial horizon (upper/top area)
     vec2 hCenter = vec2(res.x * 0.5, res.y * 0.38);
     drawHorizon(osd, pix, hCenter, horizonTilt, pixSize, res.x);
 
-    // 5. Center Reticle
+    // center reticle
     if (showCrosshair > 0.5) {
         drawCrosshair(osd, pix, res * 0.5, pixSize);
     }
 
-    // 6. Bottom-left: Flight Timer (MM:SS)
+    // bottom-left: flight timer (mm:ss)
     int totalSec = int(max(time, 0.0));
     int tmMin = (totalSec / 60) % 100;
     int tmSec = totalSec % 60;
@@ -2474,7 +2487,7 @@ void main() {
     float botY = res.y - marginY - cellSize.y;
     drawText8(osd, pix, vec2(marginX, botY), cellSize, pixSize, timerStr, 5, vec3(1.0));
 
-    // 7. Bottom-center: Throttle %
+    // bottom-center: throttle %
     int thrVal = int(clamp(throttle, 0.0, 100.0));
     uvec2 thrStr;
     int thrLen;
@@ -2488,7 +2501,7 @@ void main() {
     float thrX = res.x * 0.5 - float(thrLen) * cellSize.x * 0.5;
     drawText8(osd, pix, vec2(thrX, botY), cellSize, pixSize, thrStr, thrLen, vec3(1.0));
 
-    // 8. Bottom-right: Altitude & Speed
+    // bottom-right: altitude & speed
     int altVal = int(clamp(25.0 + throttle * 0.4 + sin(time * 0.7) * 4.0, 0.0, 999.0));
     uvec2 altStr;
     int altLen;
@@ -2515,7 +2528,7 @@ void main() {
     drawText8(osd, pix, vec2(rightX, botY - cellSize.y * 1.3), cellSize, pixSize, altStr, altLen, vec3(1.0));
     drawText8(osd, pix, vec2(rightX, botY), cellSize, pixSize, spdStr, spdLen, vec3(1.0));
 
-    // Overlay onto base video with opacity preservation
+    // overlay onto base video with opacity preservation
     vec3 finalRGB = mix(baseColor.rgb, osd.rgb, osd.a * clamp(osdOpacity, 0.0, 1.0));
     FragColor = vec4(finalRGB, baseColor.a);
 }

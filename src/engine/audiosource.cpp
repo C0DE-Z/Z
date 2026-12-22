@@ -1,4 +1,5 @@
 #include "audiosource.h"
+#include "engine/ffmpeglock.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -47,6 +48,7 @@ bool AudioSourceReader::open(const std::string& path, int outputRate) {
     close();
     outRate = std::max(8000, outputRate);
     lastError.clear();
+    std::lock_guard<std::recursive_mutex> openLock(FFmpegLock::openMutex());
     if (avformat_open_input(&formatCtx, path.c_str(), nullptr, nullptr) < 0) {
         lastError = "cannot open file";
         formatCtx = nullptr;
@@ -98,7 +100,7 @@ bool AudioSourceReader::seek(double seconds) {
     if (!isOpen()) return false;
     seconds = std::max(0.0, seconds);
     const AVStream* stream = formatCtx->streams[streamIndex];
-    // Seek a little early: some demuxers land after the requested packet.
+    // seek a little early: some demuxers land after the requested packet
     const double seekSeconds = std::max(0.0, seconds - 0.05);
     const int64_t target = av_rescale_q(static_cast<int64_t>(seekSeconds * AV_TIME_BASE), AVRational{1, AV_TIME_BASE}, stream->time_base);
     if (av_seek_frame(formatCtx, streamIndex, target, AVSEEK_FLAG_BACKWARD) < 0) {
@@ -117,7 +119,7 @@ bool AudioSourceReader::seek(double seconds) {
 
 void AudioSourceReader::appendConverted(const AVFrame* decoded) {
     if (!fifoPositionKnown) {
-        // Anchor the output position on the first decoded frame after a seek.
+        // anchor the output position on the first decoded frame after a seek
         const AVStream* stream = formatCtx->streams[streamIndex];
         int64_t pts = decoded->best_effort_timestamp;
         if (pts == AV_NOPTS_VALUE) pts = decoded->pts;
@@ -133,7 +135,7 @@ void AudioSourceReader::appendConverted(const AVFrame* decoded) {
     if (capacity <= 0) return;
     const size_t pending = fifo.size() - fifoRead;
     if (fifoRead > 0 && fifoRead >= pending) {
-        // Compact before growing so the buffer stays small.
+        // compact before growing so the buffer stays small
         std::memmove(fifo.data(), fifo.data() + fifoRead, pending * sizeof(float));
         fifo.resize(pending);
         fifoRead = 0;
@@ -179,15 +181,15 @@ int AudioSourceReader::read(float* stereoOut, int frames) {
             if (!decodeMore()) break;
             continue;
         }
-        // Drop decoded audio that lies before the seek target.
+        // drop decoded audio that lies before the seek target
         if (fifoFrame < discardBefore) {
             const size_t drop = static_cast<size_t>(std::min<int64_t>(discardBefore - fifoFrame, static_cast<int64_t>(available)));
             fifoRead += drop * 2;
             fifoFrame += static_cast<int64_t>(drop);
             continue;
         }
-        // The first decoded frame after a seek can start after the target
-        // (packet boundaries): fill that gap with silence to stay in sync.
+        // the first decoded frame after a seek can start after the target
+        // (packet boundaries): fill that gap with silence to stay in sync
         if (fifoFrame > nextFrame) {
             const int gap = static_cast<int>(std::min<int64_t>(fifoFrame - nextFrame, frames - written));
             std::fill(stereoOut + written * 2, stereoOut + (written + gap) * 2, 0.0f);

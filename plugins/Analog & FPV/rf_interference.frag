@@ -1,8 +1,8 @@
 #version 330 core
 // @name RF Interference
 // @desc Realistic radio frequency interference including herringbone patterns, power line hum bars, motor whine, and ignition noise
-// @param herringbone Herringbone Pattern 0.0 1.0 0.0
-// @param humbars Power Line Hum Bars 0.0 1.0 0.0
+// @param herringbone Herringbone Pattern 0.0 1.0 0.35
+// @param humbars Power Line Hum Bars 0.0 1.0 0.18
 // @param motorWhine Motor Whine Lines 0.0 1.0 0.0
 // @param ignitionNoise Ignition Noise 0.0 1.0 0.0
 // @param digitalBleed Digital Clock Bleed 0.0 1.0 0.0
@@ -38,12 +38,12 @@ void main() {
     vec2 res = (resolution.x > 1.0 && resolution.y > 1.0) ? resolution : vec2(textureSize(videoTexture, 0));
     if (res.x < 1.0) res = vec2(1920.0, 1080.0);
 
-    // 1. Signal Beating
+    // signal beating
     float beatEnv = 0.82 + 0.18 * sin(time * signalBeat * 6.2831853);
 
     vec2 uv = TexCoord;
 
-    // 2. Power Line Hum Bars
+    // power line hum bars
     float humLuma = 0.0;
     if (humbars > 0.001) {
         float humPhase = uv.y * 1.5 - time * 0.22;
@@ -57,7 +57,7 @@ void main() {
     signal *= (1.0 + (beatEnv - 1.0) * 0.15);
     signal += vec3(humLuma);
 
-    // 3. Herringbone Pattern
+    // herringbone pattern
     if (herringbone > 0.001) {
         float a1 = (uv.x * 125.0 + uv.y * 85.0) * 3.14159265 + time * 16.0;
         float a2 = (uv.x * 125.0 - uv.y * 85.0) * 3.14159265 - time * 13.0;
@@ -66,7 +66,7 @@ void main() {
         signal += vec3(chevron * herringbone * 0.28 * beatEnv);
     }
 
-    // 4. Motor Whine Lines
+    // motor whine lines
     if (motorWhine > 0.001) {
         float rpmFlutter = sin(time * 7.5) * 6.0;
         float whinePhase = (uv.x * 65.0 + uv.y * 290.0 + time * (130.0 + rpmFlutter));
@@ -75,7 +75,7 @@ void main() {
         signal += vec3((whine1 + whine2) * motorWhine * 0.45 * beatEnv);
     }
 
-    // 5. Ignition Noise
+    // ignition noise
     if (ignitionNoise > 0.001) {
         float scanline = floor(uv.y * res.y);
         float frameTick = floor(time * 60.0);
@@ -91,10 +91,10 @@ void main() {
         }
     }
 
-    // 6. Digital Clock Bleed
+    // digital clock bleed
     if (digitalBleed > 0.001) {
         float colPos = fract(uv.x * 45.0);
-        float clockLine = smoothstep(0.0, 0.08, colPos) * smoothstep(0.16, 0.08, colPos);
+        float clockLine = smoothstep(0.0, 0.08, colPos) * (1.0 - smoothstep(0.08, 0.16, colPos));
         float busNoise = hash1(vec2(floor(uv.x * 45.0), floor(time * 35.0) + floor(uv.y * 28.0)));
         float clockStripe = clockLine * (0.6 + 0.4 * busNoise);
         signal += vec3(clockStripe * digitalBleed * 0.35 * beatEnv);
