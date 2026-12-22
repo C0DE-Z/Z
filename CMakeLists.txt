@@ -10,7 +10,7 @@ if(CMAKE_GENERATOR MATCHES "Ninja" AND CMAKE_MAKE_PROGRAM AND NOT EXISTS "${CMAK
     endif()
 endif()
 
-project(z VERSION 1.1.28 LANGUAGES CXX)
+project(z VERSION 1.1.29 LANGUAGES CXX)
 
 # single config generators build with no optimization at all unless a type is given
 get_property(Z_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
