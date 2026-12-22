@@ -83,6 +83,13 @@ void optimisedBitwise(Op op, std::vector<uint8_t>& current, const std::vector<ui
 } // namespace
 
 int main() {
+    {
+        std::vector<uint8_t> current(3, 127);
+        const std::vector<uint8_t> previous(3, 112);
+        CpuEffects::cpuXorWithPreviousFrame(current, previous, 0.0, 0.33);
+        assert(current == std::vector<uint8_t>(3, 127));
+    }
+
     std::mt19937 rng(1234);
     std::uniform_int_distribution<int> byte(0, 255);
     // Sizes: tiny (single-threaded path), odd pixel counts, and a 720p frame
