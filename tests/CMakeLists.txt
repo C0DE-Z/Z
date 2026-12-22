@@ -1,6 +1,12 @@
 
 enable_testing()
 
+# Match the application's CPU effects and the scalar test reference.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    set_property(SOURCE ../src/engine/cpueffects.cpp unit/test_cpueffects.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
+
 # The unit tests use assert(). Release flags define NDEBUG, which would turn
 # every check into a no-op and let broken tests pass, so remove it here.
 foreach(z_flag_var CMAKE_CXX_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
