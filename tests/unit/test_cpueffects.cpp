@@ -85,7 +85,7 @@ int main() {
         std::vector<uint8_t> current(3, 127);
         const std::vector<uint8_t> previous(3, 112);
         CpuEffects::cpuXorWithPreviousFrame(current, previous, 0.0, 0.33);
-        assert(current == std::vector<uint8_t>(3, 127));
+        Z_REQUIRE(current == std::vector<uint8_t>(3, 127));
     }
 
     std::mt19937 rng(1234);
