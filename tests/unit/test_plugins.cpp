@@ -1,6 +1,7 @@
 #include "engine/builtineffects.h"
 #include "engine/builtintransitions.h"
 #include "engine/pluginmanager.h"
+#include "engine/sandboxplugins.h"
 #include "ui/components/effectsbrowser.h"
 
 #include <QApplication>
@@ -20,9 +21,9 @@
 
 namespace {
 
-QStringList fragFiles(const QString& root) {
+QStringList fragFiles(const QString& root, const QStringList& patterns = {"*.frag"}) {
     QStringList files;
-    QDirIterator it(root, {"*.frag"}, QDir::Files, QDirIterator::Subdirectories);
+    QDirIterator it(root, patterns, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) files << QDir(root).relativeFilePath(it.next());
     files.sort();
     return files;
@@ -33,7 +34,7 @@ const ShaderPlugin* plugin(const std::string& id) {
 }
 
 void checkBundledLayout(const QString& pluginsDir) {
-    const QStringList files = fragFiles(pluginsDir);
+    const QStringList files = fragFiles(pluginsDir, {"*.frag", "*.wasm"});
     Z_REQUIRE(!files.isEmpty());
     std::map<QString, QStringList> byId;
     for (const QString& file : files) byId[QFileInfo(file).completeBaseName()] << file;
@@ -53,6 +54,18 @@ void checkBundledLayout(const QString& pluginsDir) {
         Z_REQUIRE(plugin(id) && plugin(id)->category == "Datamosh");
     }
     Z_REQUIRE(plugin("crt") && plugin("crt")->category == "CRT & VHS");
+    // the bundled c++ example, when this build can run it
+    if (SandboxPlugins::available()) {
+        const ShaderPlugin* sort = plugin("span_sort");
+        Z_REQUIRE(sort && sort->sandboxed && sort->category == "Glitch" && sort->name == "Span Sort");
+        Z_REQUIRE(sort->parameters.size() == 5 && sort->parameters[3].name == "vertical" && sort->parameters[3].isBool);
+        Z_REQUIRE(sort->description.find("sandbox") != std::string::npos);
+    } else {
+        Z_REQUIRE(!plugin("span_sort"));
+    }
+    for (const auto& p : PluginManager::instance().getPlugins()) {
+        Z_REQUIRE(p.sandboxed == QString::fromStdString(p.filePath).endsWith(".wasm"));
+    }
     for (const auto& p : PluginManager::instance().getPlugins()) {
         for (const char* retired : {"Glitch & Datamosh", "Legacy", "Legacy CPU", "Shit", "Concept", "Stylize & FX"}) {
             Z_REQUIRE(QString::fromStdString(p.category).section('/', 0, 0) != QString(retired));
@@ -113,6 +126,44 @@ void checkDuplicateIdsPreferNewest() {
     std::cout << "[PASS] Duplicate plugin ids: the most recently modified file wins\n";
 }
 
+// .wasm files: listed like shaders, never as transitions, broken ones skipped
+void checkSandboxedLibrary(const QString& pluginsDir) {
+    if (!SandboxPlugins::available()) {
+        std::cout << "[SKIP] Built without the WebAssembly runtime\n";
+        return;
+    }
+    QTemporaryDir temp;
+    Z_REQUIRE(temp.isValid());
+    const QString example = pluginsDir + "/Glitch/span_sort.wasm";
+    const QDateTime now = QDateTime::currentDateTime();
+    const auto copyTo = [&](const QString& relative, const QDateTime& modified) {
+        const QString path = temp.path() + "/" + relative;
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        Z_REQUIRE(QFile::copy(example, path));
+        QFile file(path);
+        Z_REQUIRE(file.open(QIODevice::ReadWrite));
+        Z_REQUIRE(file.setFileTime(modified, QFileDevice::FileModificationTime));
+    };
+    copyTo("Mine/my_sort.wasm", now.addSecs(-60));
+    copyTo("Transitions/sorted_wipe.wasm", now);
+    // a shader with the same id, older: the module wins
+    writeFrag(temp.path() + "/Other/my_sort.frag", "Shader copy", now.addDays(-1));
+    {
+        QDir().mkpath(temp.path() + "/Broken");
+        QFile broken(temp.path() + "/Broken/broken.wasm");
+        Z_REQUIRE(broken.open(QIODevice::WriteOnly));
+        broken.write("\0asm but not really");
+    }
+    PluginManager::instance().scanPluginsDir(temp.path().toStdString());
+    const ShaderPlugin* mine = plugin("my_sort");
+    Z_REQUIRE(mine && mine->sandboxed && mine->category == "Mine" && mine->name == "Span Sort");
+    Z_REQUIRE(!plugin("sorted_wipe") && !plugin("broken"));
+    // reloading compiles the module again
+    Z_REQUIRE(PluginManager::instance().reload());
+    Z_REQUIRE(plugin("my_sort") && plugin("my_sort")->sandboxed);
+    std::cout << "[PASS] Sandboxed plugins: listed by folder, kept out of transitions, broken modules skipped\n";
+}
+
 QTreeWidgetItem* childNamed(QTreeWidgetItem* parent, const QString& text) {
     for (int i = 0; i < parent->childCount(); ++i) {
         if (parent->child(i)->text(0) == text) return parent->child(i);
@@ -165,7 +216,7 @@ void checkBrowserTree(const QString& pluginsDir) {
     // every bundled transition shader declares a uniform for each parameter
     for (const auto& plugin : PluginManager::instance().getPlugins()) {
         if (!QString::fromStdString(plugin.category).startsWith("Transitions") || plugin.codecTransition) continue;
-        QFile file(QString::fromStdString(plugin.fragmentShaderPath));
+        QFile file(QString::fromStdString(plugin.filePath));
         Z_REQUIRE(file.open(QIODevice::ReadOnly));
         const QString source = QString::fromUtf8(file.readAll());
         for (const auto& param : plugin.parameters) {
@@ -177,6 +228,7 @@ void checkBrowserTree(const QString& pluginsDir) {
         Z_REQUIRE(plugin.description != "No description");
     }
     Z_REQUIRE(ids.count("object_mask") == 0);
+    if (SandboxPlugins::available()) Z_REQUIRE(where("span_sort") == "Effects/Glitch/Span Sort");
 
     // legacy and modern variants sit next to each other
     QTreeWidgetItem* logic = childNamed(effects, "Bitwise Logic");
@@ -210,7 +262,9 @@ int main(int argc, char** argv) {
     checkBundledLayout(pluginsDir);
     checkGeneratedDefaultsMatchBundle(pluginsDir);
     checkDuplicateIdsPreferNewest();
+    checkSandboxedLibrary(pluginsDir);
     checkBrowserTree(pluginsDir);
+    SandboxPlugins::shutdown();
     std::cout << "[PASS] Plugin tests\n";
     return 0;
 }

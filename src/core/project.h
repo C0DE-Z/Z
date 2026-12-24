@@ -322,6 +322,8 @@ struct MediaItem {
     int height = 0;
     bool hasVideo = true;
     bool hasAudio = false;
+    // a picture: duration is how long it runs when placed, not a length of the file
+    bool still = false;
     double markIn = -1.0;    // source monitor marks, media seconds (-1 = none)
     double markOut = -1.0;
     std::string label;       // "#RRGGBB"; empty = the default

@@ -14,6 +14,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
+#include <libavutil/display.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -39,6 +40,94 @@ constexpr int kMaxResampleFrameSamples = 262'144;
 int64_t steadyMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// how a still has to be turned to stand the right way up (its exif orientation)
+enum StillTurn {
+    kTurnNone,
+    kTurnClockwise,
+    kTurnCounterClockwise,
+    kTurnTranspose,
+    kTurnAntiTranspose,
+    kTurnMirror,
+    kTurnFlip,
+    kTurnHalf
+};
+
+bool turnSwapsSides(int turn) {
+    return turn == kTurnClockwise || turn == kTurnCounterClockwise || turn == kTurnTranspose || turn == kTurnAntiTranspose;
+}
+
+// ffmpeg reports exif orientation as a display matrix on the frame. read it the way its own autorotate does
+int stillTurnOf(const AVFrame* picture) {
+    const AVFrameSideData* side = av_frame_get_side_data(picture, AV_FRAME_DATA_DISPLAYMATRIX);
+    if (!side || side->size < 9 * sizeof(int32_t)) return kTurnNone;
+    const auto* matrix = reinterpret_cast<const int32_t*>(side->data);
+    double theta = -std::round(av_display_rotation_get(matrix));
+    if (!std::isfinite(theta)) return kTurnNone;
+    theta -= 360.0 * std::floor(theta / 360.0 + 0.9 / 360.0);
+    if (std::abs(theta - 90.0) < 1.0) return matrix[3] > 0 ? kTurnTranspose : kTurnClockwise;
+    if (std::abs(theta - 270.0) < 1.0) return matrix[3] < 0 ? kTurnAntiTranspose : kTurnCounterClockwise;
+    if (std::abs(theta - 180.0) < 1.0) {
+        const bool mirror = matrix[0] < 0;
+        const bool flip = matrix[4] < 0;
+        return mirror && flip ? kTurnHalf : mirror ? kTurnMirror : flip ? kTurnFlip : kTurnNone;
+    }
+    if (std::abs(theta) < 1.0 && matrix[4] < 0) return kTurnFlip;
+    return kTurnNone;
+}
+
+// rows are stored bottom up. the mapping is worked out top down and flipped on the way in and out
+std::vector<uint8_t> turnPlane(const std::vector<uint8_t>& source, int width, int height, int bytes, int turn) {
+    const bool swap = turnSwapsSides(turn);
+    const int outWidth = swap ? height : width;
+    const int outHeight = swap ? width : height;
+    std::vector<uint8_t> out(static_cast<size_t>(outWidth) * outHeight * bytes);
+    for (int y = 0; y < outHeight; ++y) {
+        uint8_t* row = out.data() + static_cast<size_t>(outHeight - 1 - y) * outWidth * bytes;
+        for (int x = 0; x < outWidth; ++x) {
+            int sx = x;
+            int sy = y;
+            switch (turn) {
+            case kTurnClockwise: sx = y; sy = height - 1 - x; break;
+            case kTurnCounterClockwise: sx = width - 1 - y; sy = x; break;
+            case kTurnTranspose: sx = y; sy = x; break;
+            case kTurnAntiTranspose: sx = width - 1 - y; sy = height - 1 - x; break;
+            case kTurnMirror: sx = width - 1 - x; break;
+            case kTurnFlip: sy = height - 1 - y; break;
+            case kTurnHalf: sx = width - 1 - x; sy = height - 1 - y; break;
+            default: break;
+            }
+            const uint8_t* from = source.data() + (static_cast<size_t>(height - 1 - sy) * width + sx) * bytes;
+            std::copy(from, from + bytes, row + static_cast<size_t>(x) * bytes);
+        }
+    }
+    return out;
+}
+
+// gif and apng headers often leave out the length, so count the frames
+double scanAnimation(const std::string& path, int streamIndex, int& frames) {
+    frames = 0;
+    AVFormatContext* context = nullptr;
+    if (avformat_open_input(&context, path.c_str(), nullptr, nullptr) != 0) return 0.0;
+    double end = 0.0;
+    if (avformat_find_stream_info(context, nullptr) >= 0 && streamIndex < static_cast<int>(context->nb_streams)) {
+        const AVStream* stream = context->streams[streamIndex];
+        const double base = av_q2d(stream->time_base);
+        const double start = stream->start_time != AV_NOPTS_VALUE ? stream->start_time * base : 0.0;
+        AVPacket* packet = av_packet_alloc();
+        while (packet && frames < 100000 && av_read_frame(context, packet) >= 0) {
+            if (packet->stream_index == streamIndex) {
+                ++frames;
+                const int64_t pts = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+                if (pts != AV_NOPTS_VALUE) end = std::max(end, (pts + std::max<int64_t>(0, packet->duration)) * base - start);
+            }
+            av_packet_unref(packet);
+        }
+        av_packet_free(&packet);
+    }
+    avformat_close_input(&context);
+    return end;
 }
 
 int logicalCores() {
@@ -187,12 +276,18 @@ bool VideoDecoder::openStreams(bool probeOnly) {
     }
 
     for (unsigned int i = 0; i < formatCtx->nb_streams; i++) {
-        if (formatCtx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+        // cover art in a music file is a video stream too, but not a picture to edit
+        const AVStream* candidate = formatCtx->streams[i];
+        if (candidate->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(candidate->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
             videoStreamIndex = i;
             break;
         }
     }
 
+    // other threads read these while a sleeping decoder wakes, so they only change once the open is done
+    bool still = false;
+    bool animated = false;
+    double animationLength = 0.0;
     if (videoStreamIndex == -1) {
         qWarning() << "FFmpeg: No video stream found. Treating as audio-only track.";
     } else {
@@ -202,6 +297,14 @@ bool VideoDecoder::openStreams(bool probeOnly) {
             ? QString::fromLatin1(formatCtx->iformat->name) : QString();
         packetEdits = demuxers.split(',', Qt::SkipEmptyParts).contains("mov") &&
             stream->codecpar->codec_id == AV_CODEC_ID_H264 && stream->codecpar->video_delay <= 0;
+        // png, jpeg, bmp, tiff and webp files open as image2 or one of the *_pipe demuxers
+        const bool pictureFile = demuxers == QLatin1String("image2") || demuxers.endsWith(QLatin1String("_pipe"));
+        animated = demuxers == QLatin1String("gif") || demuxers == QLatin1String("apng");
+        int animationFrames = stream->nb_frames > 0 ? static_cast<int>(stream->nb_frames) : 0;
+        if (animated && animationFrames == 0) animationLength = scanAnimation(openedPath, videoStreamIndex, animationFrames);
+        // a gif with one frame is a picture like any other
+        still = pictureFile || (animated && animationFrames == 1);
+        if (still) animated = false;
         const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
         if (!codec) {
             qWarning() << "FFmpeg: Unsupported video codec";
@@ -312,8 +415,25 @@ bool VideoDecoder::openStreams(bool probeOnly) {
             return false;
         }
 
-        width = codecCtx->width;
-        height = codecCtx->height;
+        int pictureWidth = codecCtx->width;
+        int pictureHeight = codecCtx->height;
+        if (still && pictureWidth >= 2 && pictureHeight >= 2) {
+            // photos can be bigger than any video frame. they get shrunk instead of refused
+            const double shrink = std::max({1.0, static_cast<double>(pictureWidth) / kMaxDecodedDimension,
+                                            static_cast<double>(pictureHeight) / kMaxDecodedDimension,
+                                            std::sqrt(static_cast<double>(pictureWidth) * pictureHeight / kMaxDecodedPixels)});
+            if (shrink > 1.0) {
+                pictureWidth = std::max(2, static_cast<int>(pictureWidth / shrink) & ~1);
+                pictureHeight = std::max(2, static_cast<int>(pictureHeight / shrink) & ~1);
+            }
+            if (!stillOriented) {
+                stillTransform = readStillTurnLocked();
+                stillOriented = true;
+            }
+            if (turnSwapsSides(stillTransform)) std::swap(pictureWidth, pictureHeight);
+        }
+        width = pictureWidth;
+        height = pictureHeight;
         const auto* format = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(stream->codecpar->format));
         alphaPossible = !format || (format->flags & (AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_HWACCEL));
         if (width < 2 || height < 2 || width > kMaxDecodedDimension || height > kMaxDecodedDimension ||
@@ -342,7 +462,12 @@ bool VideoDecoder::openStreams(bool probeOnly) {
         }
     }
 
-    duration = formatCtx->duration / (double)AV_TIME_BASE;
+    const double header = formatCtx->duration != AV_NOPTS_VALUE && formatCtx->duration > 0
+        ? formatCtx->duration / static_cast<double>(AV_TIME_BASE) : 0.0;
+    duration = still ? 0.0 : header > 0.0 ? header : animationLength;
+    stillImage = still;
+    rewindToStart = animated;
+    pictureStream = videoStreamIndex != -1;
 
     int audioIndex = -1;
     for (unsigned int i = 0; i < formatCtx->nb_streams; i++) {
@@ -377,6 +502,8 @@ void VideoDecoder::releaseStreamsLocked() {
     lastDecodedTime = -999.0;
     lastPacketTime = -999.0;
     clearReferenceLocked();
+    stillFrame = {};
+    stillScale = 0;
     awake.store(false, std::memory_order_release);
 }
 
@@ -444,6 +571,11 @@ std::shared_ptr<VideoDecoder> VideoDecoder::cloneAsleep(bool allowHardwareAccele
     clone->fps = fps;
     clone->variableRate = variableRate;
     clone->packetEdits = packetEdits;
+    clone->stillImage = stillImage.load();
+    clone->pictureStream = pictureStream.load();
+    clone->stillTransform = stillTransform;
+    clone->stillOriented = stillOriented;
+    clone->rewindToStart = rewindToStart.load();
     clone->timeBase = timeBase;
     clone->streamStartTime = streamStartTime;
     clone->requestedQualityScale.store(requestedQualityScale.load(std::memory_order_acquire), std::memory_order_release);
@@ -681,10 +813,95 @@ void VideoDecoder::close() {
     clearReferenceLocked();
     colourLogged = false;
     colourAppliedTo = nullptr;
+    stillImage = false;
+    pictureStream = false;
+    stillTransform = 0;
+    stillOriented = false;
+    stillFrame = {};
+    stillScale = 0;
+    rewindToStart = false;
+}
+
+bool VideoDecoder::rewindLocked() {
+    if (!formatCtx || !codecCtx || videoStreamIndex == -1) return false;
+    const AVStream* stream = formatCtx->streams[videoStreamIndex];
+    const int64_t first = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
+    if (av_seek_frame(formatCtx, videoStreamIndex, first, AVSEEK_FLAG_BACKWARD) >= 0 ||
+        avformat_seek_file(formatCtx, videoStreamIndex, INT64_MIN, first, first, 0) >= 0) {
+        avcodec_flush_buffers(codecCtx);
+        lastPacketTime = -999.0;
+        return true;
+    }
+    // some picture demuxers cant seek at all. opening the file again lands on the first frame too
+    releaseStreamsLocked();
+    return wakeLocked();
+}
+
+int VideoDecoder::readStillTurnLocked() {
+    // the orientation comes with the decoded frame, not the stream, so this reads the picture once
+    int turn = kTurnNone;
+    for (int packets = 0; packets < 256; ++packets) {
+        const int read = av_read_frame(formatCtx, packet);
+        if (read >= 0 && packet->stream_index != videoStreamIndex) {
+            av_packet_unref(packet);
+            continue;
+        }
+        avcodec_send_packet(codecCtx, read >= 0 ? packet : nullptr);
+        if (read >= 0) av_packet_unref(packet);
+        if (avcodec_receive_frame(codecCtx, frame) >= 0) {
+            turn = stillTurnOf(frame);
+            av_frame_unref(frame);
+            break;
+        }
+        if (read < 0) break;
+    }
+    avcodec_flush_buffers(codecCtx);
+    return turn;
+}
+
+void VideoDecoder::orientStill(DecodedVideoFrame& picture) const {
+    if (stillTransform == kTurnNone || picture.width <= 0 || picture.height <= 0) return;
+    picture.rgbData = turnPlane(picture.rgbData, picture.width, picture.height, 3, stillTransform);
+    if (!picture.alphaData.empty()) picture.alphaData = turnPlane(picture.alphaData, picture.width, picture.height, 1, stillTransform);
+    if (!picture.baseRgb.empty()) picture.baseRgb = turnPlane(picture.baseRgb, picture.width, picture.height, 3, stillTransform);
+    if (turnSwapsSides(stillTransform)) std::swap(picture.width, picture.height);
+}
+
+bool VideoDecoder::decodeStillLocked(DecodedVideoFrame& out) {
+    if (stillScale != playbackQualityScale || stillFrame.rgbData.empty()) {
+        // every decode starts from the top of the file: the probe or an earlier size already read it
+        if (!rewindLocked()) return false;
+        stillFrame = {};
+        stillScale = 0;
+        bool decoded = false;
+        for (int packets = 0; packets < 256 && !decoded; ++packets) {
+            const int read = av_read_frame(formatCtx, packet);
+            if (read >= 0 && packet->stream_index != videoStreamIndex) {
+                av_packet_unref(packet);
+                continue;
+            }
+            avcodec_send_packet(codecCtx, read >= 0 ? packet : nullptr);
+            if (read >= 0) av_packet_unref(packet);
+            if (avcodec_receive_frame(codecCtx, frame) >= 0) decoded = true;
+            else if (read < 0) break;
+        }
+        if (!decoded) return false;
+        const bool converted = convertFrame(frame, 0.0, stillFrame);
+        av_frame_unref(frame);
+        if (!converted) return false;
+        orientStill(stillFrame);
+        // one picture for every time from here on, so the frame cache never asks again
+        stillFrame.timestamp = 0.0;
+        stillFrame.presentationEnd = std::numeric_limits<double>::infinity();
+        stillScale = playbackQualityScale;
+    }
+    out = stillFrame;
+    return true;
 }
 
 bool VideoDecoder::seekTo(double timestamp) {
     if (!formatCtx || videoStreamIndex == -1) return false;
+    if (rewindToStart) return rewindLocked();
     if (timeBase <= 0.0) return false;
 
     const double seekSeconds = std::max(0.0, timestamp + streamStartTime);
@@ -715,6 +932,11 @@ bool VideoDecoder::indexFrames(double start, double end, std::vector<double>& ti
     std::lock_guard<std::mutex> lock(decodeMutex);
     times.clear();
     if (asleep && !wakeLocked()) return false;
+    if (stillImage) {
+        // the same picture all the way through
+        times.push_back(start);
+        return start < end;
+    }
     if (!codecCtx || !sequentialScan || videoStreamIndex < 0 || !seekTo(start)) return false;
     lastDecodedTime = -999.0;
     clearReferenceLocked();
@@ -750,6 +972,7 @@ bool VideoDecoder::indexFrames(double start, double end, std::vector<double>& ti
 }
 
 double VideoDecoder::frameBefore(double exclusiveEnd) const {
+    if (stillImage) return 0.0;
     // a reverse sample ends at this boundary, unlike a forward sample which
     // starts there. nominal-rate lookups must also clear the cache's pts slack
     if (!(exclusiveEnd > 0.0)) return 0.0;
@@ -760,6 +983,7 @@ double VideoDecoder::frameBefore(double exclusiveEnd) const {
 
 bool VideoDecoder::canDecodeWithoutSeek(double timestamp) const {
     std::lock_guard<std::mutex> lock(decodeMutex);
+    if (stillImage) return true;
     // mirrors the needSeek test in decodeFrameAt (the reference-frame
     // shortcut for cpu effects aside)
     const double frameDur = (fps > 0.0) ? (1.0 / fps) : 0.033333;
@@ -788,6 +1012,7 @@ bool VideoDecoder::decodeFrameAt(double timestamp, DecodedVideoFrame& outFrame,
     lastUsed.store(steadyMs(), std::memory_order_relaxed);
     if (asleep && !wakeLocked()) return false;
     if (!formatCtx || !codecCtx) return false;
+    if (stillImage) return decodeStillLocked(outFrame);
 
     if (variableRate && !indexedScan && !sequentialScan && !datamoshEnabled && canUseAsyncFrameCache()) {
         return decodeInterval(std::max(0.0, timestamp), outFrame, cancelled);
@@ -1096,8 +1321,12 @@ bool VideoDecoder::convertPixels(const AVFrame* source, uint8_t* pixels, int byt
 }
 
 bool VideoDecoder::convertFrame(AVFrame* activeFrame, double framePts, DecodedVideoFrame& outFrame) {
-    int outWidth = std::max(2, ((width / playbackQualityScale) / 2) * 2);
-    int outHeight = std::max(2, ((height / playbackQualityScale) / 2) * 2);
+    // a still that needs turning is converted the way it was stored and turned afterwards
+    const bool turned = stillImage && turnSwapsSides(stillTransform);
+    const int pictureWidth = turned ? height : width;
+    const int pictureHeight = turned ? width : height;
+    int outWidth = std::max(2, ((pictureWidth / playbackQualityScale) / 2) * 2);
+    int outHeight = std::max(2, ((pictureHeight / playbackQualityScale) / 2) * 2);
     if (static_cast<size_t>(outWidth) > kMaxDecodedPixels / static_cast<size_t>(outHeight)) {
         qWarning() << "FFmpeg: Scaled frame is too large to decode safely.";
         return false;

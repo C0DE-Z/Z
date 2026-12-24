@@ -5,6 +5,8 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QFile>
+#include <QJsonDocument>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSettings>
@@ -244,6 +246,11 @@ QString editDemoByKeyboard(EditorHarness& h, const QString& source, const QStrin
     h.pump(100);
     const auto before = Project::instance().toJson();
     if (!h.saveProjectTo(saveAs) || !h.openProject(saveAs) || Project::instance().toJson() != before) {
+        // both sides stay next to the project for a diff
+        QFile a(saveAs + ".before.json");
+        QFile b(saveAs + ".after.json");
+        if (a.open(QIODevice::WriteOnly)) a.write(QJsonDocument(before).toJson());
+        if (b.open(QIODevice::WriteOnly)) b.write(QJsonDocument(Project::instance().toJson()).toJson());
         return "save and reopen the cut with its effect";
     }
     h.scrub(0.0);

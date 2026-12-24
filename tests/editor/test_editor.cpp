@@ -6,6 +6,7 @@
 #include "core/effectmasks.h"
 #include "core/recovery.h"
 #include "core/shortcutmanager.h"
+#include "core/apppaths.h"
 #include "engine/audioengine.h"
 #include <QDoubleSpinBox>
 #include <QRadioButton>
@@ -16,6 +17,7 @@
 #include <QPushButton>
 #include "engine/glwidget.h"
 #include "engine/pluginmanager.h"
+#include "engine/sandboxplugins.h"
 #include "engine/videodecoder.h"
 #include "engine/videoengine.h"
 #include "engine/shutdown.h"
@@ -6554,6 +6556,262 @@ static void testDirectManipulation(EditorHarness& h, const QString& dir, const M
     pass("Direct manipulation: move, scale, rotate and anchor point in the Program Monitor");
 }
 
+// pictures, gifs and sound files on the timeline, and picking a clip with a double-click in the program monitor
+static void testPicturesAndDoubleClick(EditorHarness& h, const QString& dir) {
+    const QString png = dir + "/picture.png";
+    const QString gif = dir + "/moving.gif";
+    const QString wav = dir + "/voice.wav";
+    if (!ffmpeg({"-f", "lavfi", "-i", "color=c=0x2060E0:size=640x360", "-frames:v", "1", png}) ||
+        !ffmpeg({"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10", "-t", "2", gif}) ||
+        !ffmpeg({"-f", "lavfi", "-i", "sine=f=330:d=3", wav})) {
+        CHECK(false, "make a picture, a gif and a wav");
+        return;
+    }
+    QSettings settings;
+    const QVariant oldSeconds = settings.value("Timeline/StillImageSeconds");
+    settings.setValue("Timeline/StillImageSeconds", 4.0);
+    CHECK(h.openProject(writeProjectFile(dir + "/pictures.json", {})), "open an empty project");
+    const auto& tracks = Project::instance().getTracks();
+    for (const auto& path : {png, gif, wav}) {
+        h.importMedia(path);
+        CHECK(h.waitUntil([&] { return !h.importBusy(); }, 15000), "finish importing a picture, gif or wav");
+        h.pump(80);
+    }
+    CHECK(!h.dialogLog().join(' ').contains("Import Failed"), "pictures, gifs and sound files import");
+    const auto clipsOn = [&](TimelineTrackType type) {
+        std::vector<const ProjectClip*> found;
+        for (const auto& t : tracks) {
+            if (t.type != type) continue;
+            for (const auto& c : t.clips) found.push_back(&c);
+        }
+        return found;
+    };
+    const auto videos = clipsOn(TimelineTrackType::Video);
+    const auto sounds = clipsOn(TimelineTrackType::Audio);
+    CHECK(videos.size() == 2 && sounds.size() == 1, "the picture and the gif on video tracks, the wav on an audio track only");
+    const auto restoreSeconds = [&] {
+        if (oldSeconds.isValid()) settings.setValue("Timeline/StillImageSeconds", oldSeconds);
+        else settings.remove("Timeline/StillImageSeconds");
+    };
+    if (videos.size() != 2 || sounds.size() != 1) {
+        restoreSeconds();
+        return;
+    }
+    const ProjectClip* picture = videos[0]->filePath.ends_with("picture.png") ? videos[0] : videos[1];
+    const ProjectClip* moving = picture == videos[0] ? videos[1] : videos[0];
+    CHECK(std::abs(picture->sourceDuration - 4.0) < 1e-6, "a picture runs for the still image duration from preferences");
+    CHECK(std::abs(moving->sourceDuration - 2.0) < 0.05, "a gif runs for its own length");
+    CHECK(sounds[0]->linkId.empty() && sounds[0]->name.find("(Audio)") == std::string::npos &&
+          std::abs(sounds[0]->sourceDuration - 3.0) < 0.05, "a sound file is a plain audio clip");
+    const MediaItem* pictureItem = Project::instance().findMedia(picture->mediaId);
+    const MediaItem* soundItem = Project::instance().findMedia(sounds[0]->mediaId);
+    CHECK(pictureItem && pictureItem->still && pictureItem->hasVideo && soundItem && !soundItem->hasVideo && soundItem->hasAudio,
+          "the project knows which media are pictures and which are sound only");
+    CHECK(MainWindow::trimLength(*picture) == TimelineEdit::kStillMedia, "a picture trims without a media limit");
+    const std::string pictureId = picture->id;
+    const QString saved = dir + "/pictures-saved.json";
+    CHECK(h.saveProjectTo(saved) && h.openProject(saved), "save and reopen");
+    const ProjectClip* reopened = TimelineEdit::clipById(Project::instance().getTracks(), pictureId);
+    const MediaItem* reopenedItem = reopened ? Project::instance().findMedia(reopened->mediaId) : nullptr;
+    CHECK(reopened && std::abs(reopened->sourceDuration - 4.0) < 1e-6 && reopenedItem && reopenedItem->still,
+          "a picture keeps its length and kind after reopening");
+    h.scrub(3.0);
+    CHECK(h.waitUntil([&] { return !h.pendingPreview(); }, 4000), "the picture shows in the preview");
+    // under a loaded machine the decode can land a few paints later
+    QColor centre;
+    QElapsedTimer shownClock;
+    shownClock.start();
+    h.waitUntil([&] {
+        h.gl()->update();
+        const QImage shown = h.gl()->grabRenderedFrame();
+        centre = shown.isNull() ? QColor() : shown.pixelColor(shown.width() / 2, shown.height() / 2);
+        return centre.isValid() && centre.blue() > 150 && centre.red() < 80;
+    }, 6000);
+    std::printf("[PICTURES] picture on screen after %lld ms, centre %s\n", static_cast<long long>(shownClock.elapsed()),
+                qPrintable(centre.name()));
+    CHECK(centre.isValid() && centre.blue() > 150 && centre.red() < 80, "the program monitor shows the picture well into its clip");
+    const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    if (!shots.isEmpty()) {
+        QDir().mkpath(shots);
+        if (auto* pool = h.window().findChild<MediaPool*>()) {
+            if (auto* projectDock = h.window().findChild<QDockWidget*>("panelProject")) projectDock->raise();
+            h.pump(150);
+            pool->grab().save(shots + "/project_panel_kinds.png");
+        }
+        h.timeline()->grab().save(shots + "/timeline_pictures.png");
+    }
+    pass("Pictures, GIFs and sound files: import, lengths, kinds, save and reopen");
+
+    // a picture full frame on v1, the gif at half size on the right half on v2
+    TimelineTrack v1 = track(1);
+    TimelineTrack v2 = track(2);
+    v1.clips.push_back(clip(png, "background", 0.0, 4.0, 0.0));
+    ProjectClip small = clip(gif, "sticker", 0.0, 2.0, 0.0);
+    small.transform.values[ClipTransform::Scale] = 50.0;
+    small.transform.values[ClipTransform::PositionX] = 0.75;
+    v2.clips.push_back(small);
+    CHECK(h.openProject(writeProjectFile(dir + "/double-click.json", {v1, v2})), "open the layered pictures");
+    h.scrub(1.0);
+    h.pump(150);
+    auto* dock = h.window().findChild<QDockWidget*>("panelEffectControls");
+    if (dock) dock->close();
+    h.pump(60);
+    GLWidget* preview = h.gl();
+    TransformOverlay* overlay = h.transformOverlay();
+    const auto steps = AppState::instance().undoStepNames().size();
+    const auto selected = [&] { return h.timeline()->primaryClip(); };
+    const QPoint left(int(preview->width() * 0.25), preview->height() / 2);
+    const QPoint right(int(preview->width() * 0.75), preview->height() / 2);
+    h.doubleClick(overlay && overlay->isVisible() ? static_cast<QWidget*>(overlay) : preview, left);
+    h.pump(120);
+    CHECK(selected() == "background" && dock && dock->isVisible() && overlay && overlay->isActive(),
+          "double-clicking the picture selects it, opens Effect Controls and shows its box");
+    h.doubleClick(overlay && overlay->isVisible() ? static_cast<QWidget*>(overlay) : preview, right);
+    h.pump(120);
+    CHECK(selected() == "sticker" && overlay && overlay->isActive(), "double-clicking the smaller clip on top selects that one");
+    CHECK(AppState::instance().undoStepNames().size() == steps, "double-clicks select without adding undo steps");
+    if (overlay && overlay->isActive()) {
+        // grabbed away from the anchor point in the middle, which would move the anchor instead
+        const QPointF grab = overlay->pictureToScreen(0.3, 0.7);
+        h.drag(overlay, grab.toPoint(), (grab - QPointF(preview->width() * 0.25, 0)).toPoint());
+        h.pump(80);
+        const ProjectClip* sticker = TimelineEdit::clipById(Project::instance().getTracks(), "sticker");
+        CHECK(sticker && std::abs(sticker->transform.values[ClipTransform::PositionX] - 0.5) < 0.01 &&
+              std::abs(sticker->transform.values[ClipTransform::AnchorX] - 0.5) < 1e-6,
+              "and dragging it moves it");
+        if (!shots.isEmpty()) {
+            h.gl()->update();
+            h.pump(150);
+            preview->parentWidget()->grab().save(shots + "/double_click_box.png");
+        }
+    }
+    h.markSaved();
+    restoreSeconds();
+    pass("Double-click in the Program Monitor picks the clip there for moving and resizing");
+}
+
+// a c++ plugin from the plugins folder: listed, applied and drawn, and one that
+// never finishes a frame is switched off with a message instead of hanging the editor
+static void testSandboxedPlugin(EditorHarness& h, const QString& dir) {
+    if (!SandboxPlugins::available()) {
+        pass("Sandboxed plugins: skipped, this build has no WebAssembly runtime");
+        return;
+    }
+    const QString picture = dir + "/sort_source.png";
+    if (!ffmpeg({"-f", "lavfi", "-i", "testsrc2=size=640x360", "-frames:v", "1", picture})) {
+        CHECK(false, "make a test picture");
+        return;
+    }
+    // a private library: the bundled span sort plus a plugin stuck in a loop
+    const QString bundled = AppPaths::pluginsDirectory();
+    const QString library = dir + "/sandbox-plugins";
+    QDir().mkpath(library + "/Glitch");
+    QDir().mkpath(library + "/Test");
+    CHECK(QFile::copy(bundled + "/Glitch/span_sort.wasm", library + "/Glitch/span_sort.wasm"), "copy the bundled C++ plugin");
+    {
+        // built from plugins/sdk with render() spinning on a volatile flag
+        const QByteArray stuck = QByteArray::fromBase64(
+        "AGFzbQEAAAABGgVgAABgAAF/YAJ/fwF/YAJ/fQBgA39/fAF/AwkIAAABAQICAwQEBQFwAQEBBQMBABEGCQF/AUHgisAACwdZBwZt"
+        "ZW1vcnkCAAtfaW5pdGlhbGl6ZQABDXpfYWJpX3ZlcnNpb24AAgp6X2Rlc2NyaWJlAAMHel9mcmFtZQAEC3pfc2V0X3BhcmFtAAYJ"
+        "el9wcm9jZXNzAAcK+wQIAgALCAAQgICAgAALBABBAQsIAEGAiICAAAsMACAAIAEQhYCAgAAL4AMBB39BACECAkAgAEEBSA0AIAFB"
+        "AUgNACABIABsIgNBgID//wFLDQBBACgCxIiAgAAhAgJAIANBACgCyIiAgABNDQACQCACRQ0AIAJBdGpBADYCAAtB4IrAgABBD2pB"
+        "cHEhBCADQQJ0QQ9qQfD///8HcSEFAkACQAJAQQAoAsCIgIAAIgZFDQACQCAEIAZPDQADQCAEQRBqIQcgBCgCACECAkAgBCgCBA0A"
+        "IAIgB2oiCCAGTw0DAkADQCAIKAIEDQEgBCACIAgoAgBqQRBqIgI2AgAgAiAHaiIIIAZJDQAMBQsLIAIgBUkNAAJAIAIgBUEgakkN"
+        "ACAHIAVqIgggAiAFa0FwajYCACAIQQA2AgQgBCAFNgIACyAEQQE2AgQgBEEQaiECDAULIAIgB2oiBCAGSQ0ACwsgBiEEDAELQQAg"
+        "BDYCwIiAgAALQQAhAiAErSAFQRBqIgitfEKAgPz/D1YNAAJAIAQgCGoiCD8AQRB0IgZNDQAgCCAGa0H//wNqQRB2QABBf0YNAQsg"
+        "BEEBNgIEIAQgBTYCAEEAIAg2AsCIgIAAIARBEGohAgtBACACNgLEiICAAEEAIANBACACGzYCyIiAgAALQQAgATYC0IiAgABBACAA"
+        "NgLMiICAAAsgAgsaAAJAIABBP0sNACAAQQJ0IAE4AuCIgIAACwtVAQJ/I4CAgIAAQRBrIQNBASEEAkBBACgCxIiAgABFDQAgAEEA"
+        "KALMiICAAEcNACABQQAoAtCIgIAARw0AIANBATYCDANAIAMoAgwNAAtBACEECyAECws5AQBBgAgLMkBuYW1lIFN0dWNrIFBsdWdp"
+        "bgpAZGVzYyBOZXZlciBmaW5pc2hlcyBhIGZyYW1lLgoA");
+        QFile file(library + "/Test/stuck_plugin.wasm");
+        CHECK(file.open(QIODevice::WriteOnly) && file.write(stuck) == stuck.size(), "write the stuck plugin");
+    }
+    PluginManager::instance().scanPluginsDir(library.toStdString());
+    h.gl()->invalidatePluginShaders();
+    h.refreshEffects();
+    const auto restoreLibrary = [&] {
+        PluginManager::instance().scanPluginsDir(bundled.toStdString());
+        h.gl()->invalidatePluginShaders();
+        h.refreshEffects();
+    };
+    const ShaderPlugin* sort = PluginManager::instance().findPlugin("span_sort");
+    const ShaderPlugin* stuckPlugin = PluginManager::instance().findPlugin("stuck_plugin");
+    CHECK(sort && sort->sandboxed && stuckPlugin && stuckPlugin->sandboxed, "both modules are in the effect library");
+    if (!sort || !stuckPlugin) {
+        restoreLibrary();
+        return;
+    }
+
+    auto layer = track(1);
+    layer.clips.push_back(clip(picture, "sorted", 0.0, 4.0, 0.0));
+    CHECK(h.openProject(writeProjectFile(dir + "/sandbox.json", {layer})), "open a picture project");
+    const auto sortedClip = []() -> ProjectClip& { return Project::instance().getTracks().front().clips.front(); };
+    const auto frameAt = [&](double time) {
+        h.scrub(time);
+        h.waitUntil([&] { return !h.pendingPreview(); }, 8000);
+        h.pump(60);
+        return h.gl()->grabRenderedFrame();
+    };
+    // share of the picture that moved by more than a little. the test card is
+    // mostly flat bars, which a sort leaves alone
+    const auto difference = [](const QImage& a, const QImage& b) {
+        if (a.isNull() || a.size() != b.size()) return 1.0;
+        int moved = 0;
+        int count = 0;
+        for (int y = 0; y < a.height(); y += 2) {
+            for (int x = 0; x < a.width(); x += 2) {
+                moved += std::abs(qGray(a.pixel(x, y)) - qGray(b.pixel(x, y))) > 12;
+                ++count;
+            }
+        }
+        return double(moved) / std::max(1, count);
+    };
+    const QImage before = frameAt(1.0);
+    h.selectClip(0, 0);
+    h.applyEffect("span_sort");
+    CHECK(!sortedClip().effects.empty() && sortedClip().effects.back().pluginId == "span_sort" &&
+          sortedClip().effects.back().parameters.size() == 5, "Span Sort applies to the clip with its five controls");
+    const QImage sorted = frameAt(1.5);
+    const double changed = difference(before, sorted);
+    std::printf("[SANDBOX] span sort moved %.1f%% of the picture\n", changed * 100.0);
+    CHECK(!sorted.isNull() && changed > 0.015, "the Program Monitor shows the sorted picture");
+    const QString shots = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    if (!shots.isEmpty()) {
+        QDir().mkpath(shots);
+        if (auto* dock = h.window().findChild<QDockWidget*>("panelEffectControls")) {
+            dock->show();
+            dock->raise();
+        }
+        h.pump(200);
+        before.save(shots + "/sandbox_before.png");
+        sorted.save(shots + "/sandbox_span_sort.png");
+        h.window().grab().save(shots + "/sandbox_editor.png");
+    }
+
+    // the stuck one gets about a second, then the frame goes on without it
+    h.applyEffect("stuck_plugin");
+    QElapsedTimer clock;
+    clock.start();
+    const QImage afterStuck = frameAt(2.0);
+    const qint64 firstFrameMs = clock.elapsed();
+    const QString message = h.window().statusBar()->currentMessage();
+    std::printf("[SANDBOX] stuck plugin frame took %lld ms, status: %s\n", static_cast<long long>(firstFrameMs),
+                qPrintable(message));
+    CHECK(message.contains("Stuck Plugin") && message.contains("switched off") && message.contains("took longer"),
+          "a stuck plugin is switched off with a message in the status bar");
+    CHECK(firstFrameMs < 6000, "the editor waits about a second for it, not forever");
+    CHECK(difference(afterStuck, sorted) < 0.002, "the picture still shows everything else in the stack");
+    clock.restart();
+    frameAt(2.5);
+    CHECK(clock.elapsed() < 1500, "later frames skip the stuck plugin right away");
+    CHECK(SandboxPlugins::failure(sort->filePath).empty(), "the other plugin keeps running");
+
+    // reload gives it another go (and it gets switched off again)
+    restoreLibrary();
+    h.markSaved();
+    pass("Sandboxed C++ plugins: listed, applied, drawn, and a stuck one is switched off with a message");
+}
+
 // lumetri scopes: waveform, parade, vectorscope and histogram of the output
 static void testScopes(EditorHarness& h, const QString& dir) {
     CHECK(h.openProject(writeProjectFile(dir + "/scopes.json", {track(1)})), "open an empty sequence");
@@ -9066,7 +9324,7 @@ static void testEditingWorkflow(EditorHarness& h, const QString& dir, const Medi
     h.clearDialogLog();
     start->click();
     open->click();
-    CHECK(h.dialogLog().join(' ').contains("Import Video Clip") && h.dialogLog().join(' ').contains("Open Project") &&
+    CHECK(h.dialogLog().join(' ').contains("Import Media") && h.dialogLog().join(' ').contains("Open Project") &&
               surface->isVisible() && !h.importBusy(), "cancelling both real pickers keeps the empty project");
 
     const auto drop = [&](const QList<QUrl>& urls) {
@@ -10293,6 +10551,8 @@ int main(int argc, char** argv) {
         if (wants("generators")) testGenerators(h, dir, media);
         if (wants("source")) testSourceMonitor(h, dir, media);
         if (wants("direct")) testDirectManipulation(h, dir, media);
+        if (wants("pictures")) testPicturesAndDoubleClick(h, dir);
+    if (wants("sandbox")) testSandboxedPlugin(h, dir);
         if (wants("scopes")) testScopes(h, dir);
         if (wants("scenes")) testSceneDetection(h, dir, media);
         if (wants("stabilize")) testStabilizer(h, dir);

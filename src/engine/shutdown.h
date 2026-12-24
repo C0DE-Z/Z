@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/detector.h"
+#include "engine/sandboxplugins.h"
 #include "engine/thumbnailcache.h"
 #include "engine/videoengine.h"
 #include "engine/waveformcache.h"
@@ -14,4 +15,5 @@ inline void shutdownEngines() {
     WaveformCache::instance().shutdown();
     VideoEngine::instance().shutdown();
     Detector::instance().unloadModel();
+    SandboxPlugins::shutdown();
 }

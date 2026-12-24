@@ -59,7 +59,12 @@ public:
     // codec, including delayed frames, then arms strict indexed lookup
     bool indexFrames(double start, double end, std::vector<double>& pts,
                      const std::function<bool()>& cancelled);
+    // 0 for a still picture: it has no length of its own and shows the same frame at any time
     double getDuration() const { return duration; }
+    bool isStill() const { return stillImage; }
+    // a gif or apng that moves. like stills, pictures like these dont set the sequence size
+    bool isAnimatedPicture() const { return rewindToStart; }
+    bool hasVideoStream() const { return pictureStream.load(std::memory_order_acquire); }
     int getWidth() const { return width; }
     int getHeight() const { return height; }
     bool mayHaveAlpha() const { return alphaPossible.load(std::memory_order_relaxed); }
@@ -102,6 +107,21 @@ private:
     std::atomic<int64_t> lastUsed{0};
     bool allocateWorkingBuffers();
     bool openStreams(bool probeOnly);
+    // stills are decoded once per preview size and handed out for every time after that.
+    // these three are read without the decode lock, so a wake only ever stores the final values
+    std::atomic<bool> stillImage{false};
+    std::atomic<bool> pictureStream{false};
+    // exif orientation of a still (QImageIOHandler::Transformations)
+    int stillTransform = 0;
+    bool stillOriented = false;
+    int readStillTurnLocked();
+    int stillScale = 0;
+    DecodedVideoFrame stillFrame;
+    bool decodeStillLocked(DecodedVideoFrame& out);
+    void orientStill(DecodedVideoFrame& picture) const;
+    // gif and apng frames usually only carry what changed, so they always decode forward from the first one
+    std::atomic<bool> rewindToStart{false};
+    bool rewindLocked();
     void releaseStreamsLocked();
     bool wakeLocked();
     AVFormatContext* formatCtx = nullptr;

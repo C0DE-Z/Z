@@ -78,6 +78,7 @@ void VideoEngine::requestFrameAsync(const std::string& clipId, double timestamp)
         if (!decoder || !decoder->canUseAsyncFrameCache()) {
             return;
         }
+        if (decoder->isStill()) timestamp = 0.0;
     }
 
     std::lock_guard<std::mutex> lock(workerMutex);
@@ -135,6 +136,7 @@ std::shared_ptr<const DecodedVideoFrame> VideoEngine::tryGetCachedFramePtr(const
         const auto decoder = decoderForClipLocked(clipId, false);
         if (decoder && !decoder->canUseAsyncFrameCache()) return nullptr;
         frameDuration = decoder && decoder->getFps() > 0.0 ? 1.0 / decoder->getFps() : 1.0 / 30.0;
+        if (decoder && decoder->isStill()) timestamp = 0.0;
     }
     std::lock_guard<std::mutex> lock(cacheMutex);
     for (const auto& entry : frameCache) {
@@ -150,6 +152,7 @@ std::shared_ptr<const DecodedVideoFrame> VideoEngine::tryGetCachedFrameAtOrBefor
         std::lock_guard<std::mutex> lock(engineMutex);
         const auto decoder = decoderForClipLocked(clipId, false);
         if (decoder && !decoder->canUseAsyncFrameCache()) return nullptr;
+        if (decoder && decoder->isStill()) timestamp = 0.0;
     }
     std::lock_guard<std::mutex> lock(cacheMutex);
     std::shared_ptr<const DecodedVideoFrame> best;
@@ -315,6 +318,7 @@ std::shared_ptr<const DecodedVideoFrame> VideoEngine::getFramePtr(const std::str
             return nullptr;
         }
     }
+    if (decoder->isStill()) timestamp = 0.0;
 
     if (auto cached = tryGetCachedFramePtr(clipId, timestamp)) return cached;
     auto frame = std::make_shared<DecodedVideoFrame>();
@@ -333,6 +337,7 @@ std::shared_ptr<const DecodedVideoFrame> VideoEngine::waitForFrame(const std::st
         std::lock_guard<std::mutex> lock(engineMutex);
         const auto decoder = decoderForClipLocked(clipId, true);
         if (!decoder || !decoder->canUseAsyncFrameCache()) return nullptr;
+        if (decoder->isStill()) timestamp = 0.0;
         if (decoder->getFps() > 0.0) frameDuration = 1.0 / decoder->getFps();
         // the worker stops at the duration in the header, which can be short of the last frames
         const double duration = decoder->getDuration();
@@ -398,6 +403,29 @@ double VideoEngine::frameBefore(const std::string& clipId, double exclusiveEnd) 
     std::lock_guard lock(engineMutex);
     const auto decoder = decoderForClipLocked(clipId, false);
     return decoder ? decoder->frameBefore(exclusiveEnd) : std::max(0.0, exclusiveEnd);
+}
+
+bool VideoEngine::isLoaded(const std::string& clipId) const {
+    std::lock_guard<std::mutex> lock(engineMutex);
+    return decoders.contains(clipId);
+}
+
+bool VideoEngine::hasVideoStream(const std::string& clipId) const {
+    std::lock_guard<std::mutex> lock(engineMutex);
+    const auto it = decoders.find(clipId);
+    return it != decoders.end() && it->second->hasVideoStream();
+}
+
+bool VideoEngine::isStill(const std::string& clipId) const {
+    std::lock_guard<std::mutex> lock(engineMutex);
+    const auto it = decoders.find(clipId);
+    return it != decoders.end() && it->second->isStill();
+}
+
+bool VideoEngine::isPicture(const std::string& clipId) const {
+    std::lock_guard<std::mutex> lock(engineMutex);
+    const auto it = decoders.find(clipId);
+    return it != decoders.end() && (it->second->isStill() || it->second->isAnimatedPicture());
 }
 
 double VideoEngine::getFps(const std::string& clipId) {

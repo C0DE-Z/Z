@@ -4,7 +4,8 @@
 #include "engine/audioengine.h"
 #include "engine/thumbnailcache.h"
 #include "engine/waveformcache.h"
-#include "media/mediaimporter.h"
+#include "media/mediatypes.h"
+#include "ui/preferencesdialog.h"
 
 #include <QApplication>
 #include <QDir>
@@ -25,7 +26,9 @@ struct ImportItem {
     VideoEngine::PreparedVideo source;
     std::string proxy;
     double length = 0;
+    bool video = false;
     bool audio = false;
+    bool still = false;
     std::string id;
 };
 
@@ -36,6 +39,8 @@ struct ImportBatch {
     bool insert = false;
     std::optional<int> destination;
     bool audioOnly = false;
+    // how long a picture runs when it lands on the timeline (preferences)
+    double stillSeconds = 5.0;
     double position = -1;
     double initialPlayhead = 0;
     quint64 revision = 0;
@@ -55,8 +60,8 @@ void prepare(ImportBatch& batch, const QStringList& paths, const std::function<v
             batch.order.push_back(pending.value(path));
             continue;
         }
-        if (!file.isFile() || !MediaImporter::isUsableVideoFile(path)) {
-            batch.failure = QString("Cannot read “%1”. Check that the file is available and contains video.").arg(file.fileName());
+        if (!file.isFile()) {
+            batch.failure = QString("Cannot read “%1”. Check that the file is still there.").arg(file.fileName());
             return;
         }
         ImportItem item;
@@ -71,15 +76,22 @@ void prepare(ImportBatch& batch, const QStringList& paths, const std::function<v
         }
         item.source = VideoEngine::prepareVideo(path.toStdString(), item.proxy);
         if (!item.source.main) {
-            batch.failure = QString("Cannot decode “%1”. Try exporting an H.264 copy from the original source.").arg(file.fileName());
+            batch.failure = QString("Cannot open “%1”. Z reads most videos, pictures, GIFs and audio files; "
+                                    "this one may be damaged or in a format FFmpeg does not know.").arg(file.fileName());
             return;
         }
+        item.video = item.source.main->hasVideoStream();
         item.audio = item.source.main->hasAudioStream();
-        if (batch.audioOnly && !item.audio) {
-            batch.failure = QString("“%1” has no audio. Drop the videos on a video track instead.").arg(file.fileName());
+        if (!item.video && !item.audio) {
+            batch.failure = QString("“%1” has no picture or sound in it.").arg(file.fileName());
             return;
         }
-        item.length = item.source.main->getDuration();
+        if (batch.audioOnly && !item.audio) {
+            batch.failure = QString("“%1” has no sound. Drop it on a video track instead.").arg(file.fileName());
+            return;
+        }
+        item.still = item.source.main->isStill();
+        item.length = item.still ? batch.stillSeconds : item.source.main->getDuration();
         if (!std::isfinite(item.length) || item.length <= 0) {
             batch.failure = QString("“%1” has no readable duration. Check that the download finished.").arg(file.fileName());
             return;
@@ -112,9 +124,8 @@ void registerItems(Project& project, std::vector<ImportItem>& items, std::set<st
             item.id = base;
             for (int n = 2; used.count(item.id); ++n) item.id = base + "_" + std::to_string(n);
         }
-        int width, height;
         const auto sourcePath = item.path.toStdString();
-        if (!used.count(item.id) || offline.contains(sourcePath) || !engine.getVideoSize(item.id, width, height)) {
+        if (!used.count(item.id) || offline.contains(sourcePath) || !engine.isLoaded(item.id)) {
             engine.installVideo(item.id, std::move(item.source));
             if (offline.erase(sourcePath)) {
                 ThumbnailCache::instance().invalidate(item.path);
@@ -129,6 +140,10 @@ void registerItems(Project& project, std::vector<ImportItem>& items, std::set<st
             media.name = base;
             media.filePath = sourcePath;
             media.datamoshProxyPath = item.proxy;
+            media.hasVideo = item.video;
+            media.hasAudio = item.audio;
+            media.still = item.still;
+            if (item.still) media.duration = item.length;
         }
     }
     if (restored) AudioEngine::instance().invalidateSources();
@@ -151,13 +166,18 @@ struct Placement {
     std::string first;
 };
 
+bool anyVideo(const ImportBatch& batch) {
+    return std::any_of(batch.items.begin(), batch.items.end(), [](const ImportItem& item) { return item.video; });
+}
+
 Placement placeItems(ImportBatch& batch, int row, double start) {
     auto& tracks = Project::instance().getTracks();
     Placement placed;
     if (batch.audioOnly) {
         placed.audio = row;
     } else {
-        placed.video = row >= 0 ? row : TrackLayout::add(tracks, TimelineTrackType::Video);
+        // a drop of sound files on a video track still lands on an audio track
+        if (anyVideo(batch)) placed.video = row >= 0 ? row : TrackLayout::add(tracks, TimelineTrackType::Video);
         double end = start;
         for (const auto index : batch.order) end += batch.items[index].length;
         if (std::any_of(batch.items.begin(), batch.items.end(), [](const auto& item) { return item.audio; })) {
@@ -174,14 +194,17 @@ Placement placeItems(ImportBatch& batch, int row, double start) {
         clip.filePath = item.path.toStdString();
         clip.timelineStart = start;
         clip.sourceDuration = item.length;
-        if (placed.video >= 0) {
+        const bool picture = placed.video >= 0 && item.video;
+        if (picture) {
             if (item.audio) clip.linkId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
             tracks[placed.video].clips.push_back(clip);
             if (placed.first.empty()) placed.first = clip.id;
         }
-        if (item.audio) {
-            clip.id = TimelineEdit::uniqueClipId(tracks, clip.id + "_audio");
-            clip.name += " (Audio)";
+        if (item.audio && placed.audio >= 0) {
+            if (picture) {
+                clip.id = TimelineEdit::uniqueClipId(tracks, clip.id + "_audio");
+                clip.name += " (Audio)";
+            }
             if (placed.first.empty()) placed.first = clip.id;
             tracks[placed.audio].clips.push_back(std::move(clip));
         }
@@ -198,8 +221,7 @@ void MainWindow::importVideo() {
     }
     const QString folder = activeFilePath.isEmpty() ? QSettings().value("Media/LastFolder", QDir::homePath()).toString()
                                                    : QFileInfo(activeFilePath).absolutePath();
-    const auto paths = QFileDialog::getOpenFileNames(this, "Import Video Clips", folder,
-        "Video files (*.mp4 *.m4v *.mov *.mkv *.avi *.webm *.flv *.ts);;All files (*)");
+    const auto paths = QFileDialog::getOpenFileNames(this, "Import Media", folder, MediaTypes::dialogFilter());
     if (!paths.isEmpty()) importMediaFiles(paths);
 }
 
@@ -214,9 +236,8 @@ void MainWindow::pasteClipboard(bool insert) {
         const auto& clip = entry.clip;
         if (!clip.generator.empty()) continue;
         const auto* media = project.findMedia(clip.mediaId);
-        int width, height;
         if (media && media->filePath == clip.filePath && media->datamoshProxyPath == clip.datamoshProxyPath &&
-            VideoEngine::instance().getVideoSize(clip.mediaId, width, height)) continue;
+            VideoEngine::instance().isLoaded(clip.mediaId)) continue;
         if (clip.filePath.empty()) {
             statusBar()->showMessage("A copied clip has no source. Relink it before copying.", 4500);
             return;
@@ -273,6 +294,7 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
         batch->audioOnly = tracks[targetTrack].type == TimelineTrackType::Audio;
     }
     batch->position = targetTime;
+    batch->stillSeconds = PreferencesDialog::getStillImageSeconds();
     batch->initialPlayhead = currentPlayhead;
     batch->revision = editCounter;
     batch->selection = timelinePanel->primaryClip();
@@ -280,8 +302,8 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
     importAct->setEnabled(false);
     auto* progress = new QToolButton(this);
     progress->setObjectName("importProgress");
-    progress->setText("Preparing videos…  Cancel");
-    progress->setAccessibleName("Cancel video import");
+    progress->setText("Preparing media…  Cancel");
+    progress->setAccessibleName("Cancel import");
     progress->setToolTip("Cancel import. No clips will be added.");
     // short probes finish without shifting the status bar
     progress->hide();
@@ -307,7 +329,7 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
             });
         } catch (const std::exception& error) {
             qWarning() << "Import failed:" << error.what();
-            batch->failure = "Could not open the selected videos. Check the files or try a smaller batch.";
+            batch->failure = "Could not open the selected files. Check them or try a smaller batch.";
         }
         QMetaObject::invokeMethod(this, [this, batch, progress] {
             auto* ready = new QTimer(this);
@@ -364,7 +386,8 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
                 const bool follow = !isPlaying && editCounter == batch->revision && currentPlayhead == batch->initialPlayhead &&
                                     timelinePanel->primaryClip() == batch->selection;
                 const auto count = batch->order.size();
-                if (row >= 0) {
+                // sound files dropped on a video track go to an audio track, so only the room there counts
+                if (row >= 0 && (batch->audioOnly || anyVideo(*batch))) {
                     double end = start;
                     for (auto i : batch->order) end += batch->items[i].length;
                     const auto& clips = tracks[row].clips;
@@ -375,7 +398,7 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
                         return;
                     }
                 }
-                AppState::instance().pushUndoState(count == 1 ? "Import media" : QString("Import %1 videos").arg(count));
+                AppState::instance().pushUndoState(count == 1 ? "Import media" : QString("Import %1 files").arg(count));
                 registerItems(project, batch->items, offlineMedia);
                 const auto placed = placeItems(*batch, row, start);
                 if (placed.video >= 0) sortTrackClips(tracks[placed.video]);
@@ -386,14 +409,14 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
                 if (first && follow) timelinePanel->fitSequence();
                 if (follow) {
                     applySelection(TimelineEdit::expandLinked(tracks, {placed.first}), placed.first);
-                    timelinePanel->revealTrack(batch->audioOnly ? placed.audio : placed.video);
+                    timelinePanel->revealTrack(placed.video >= 0 ? placed.video : placed.audio);
                 }
                 onTimelineScrubbed(follow ? start : currentPlayhead);
                 refreshActiveEffectsList();
                 updateStatusBar();
                 QSettings().setValue("Media/LastFolder", QFileInfo(batch->items.front().path).absolutePath());
                 statusBar()->showMessage(count == 1 ? "Imported: " + QFileInfo(batch->items.front().path).fileName()
-                                                  : QString("Added %1 videos in order. Undo removes the batch.").arg(count), 5000);
+                                                  : QString("Added %1 clips in order. Undo removes the batch.").arg(count), 5000);
             });
             ready->start(20);
         }, Qt::QueuedConnection);

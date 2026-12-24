@@ -178,6 +178,12 @@ double MainWindow::frameDuration() const {
     return Timecode::FrameGrid::fromRate(sequenceFrameRate()).seconds(1);
 }
 
+double MainWindow::trimLength(const ProjectClip& clip) {
+    const auto& id = clip.mediaId.empty() ? clip.id : clip.mediaId;
+    auto& engine = VideoEngine::instance();
+    return engine.isStill(id) ? TimelineEdit::kStillMedia : engine.getDuration(id);
+}
+
 void MainWindow::stepFrames(int frames) {
     const auto grid = Timecode::FrameGrid::fromRate(sequenceFrameRate());
     const double end = std::max(0.0, Project::instance().getDuration());
@@ -632,9 +638,7 @@ void MainWindow::extendSelectedEdit() {
         return;
     }
     std::vector<TimelineTrack> trimmed = tracks;
-    const auto media = [](const ProjectClip& clip) {
-        return VideoEngine::instance().getDuration(clip.mediaId.empty() ? clip.id : clip.mediaId);
-    };
+    const auto media = &MainWindow::trimLength;
     const auto result = TimelineEdit::trimClips(trimmed, selection, left ? TimelineEdit::TrimEdge::Left : TimelineEdit::TrimEdge::Right,
                                                 delta, media, frameDuration());
     if (!result.ok || std::abs(result.appliedDelta) < 1e-9) {

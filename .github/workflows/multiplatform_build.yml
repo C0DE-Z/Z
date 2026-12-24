@@ -48,8 +48,9 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
+          # lld lets the sandboxed plugin test rebuild the c++ sdk example
           sudo apt-get install -y \
-            build-essential clang cmake ninja-build pkg-config \
+            build-essential clang lld cmake ninja-build pkg-config \
             qt6-base-dev qt6-declarative-dev libgl1-mesa-dev \
             libavformat-dev libavcodec-dev libavutil-dev \
             libswscale-dev libswresample-dev ffmpeg \
@@ -76,18 +77,24 @@ jobs:
             mingw-w64-ucrt-x86_64-opencv
             mingw-w64-ucrt-x86_64-portaudio
             mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libwasmtime
+
+      # the runtime for sandboxed c++ plugins, pinned and checked, linked statically
+      - name: Fetch wasmtime (Linux / macOS)
+        if: matrix.platform != 'windows'
+        run: echo "WASMTIME_CMAKE_ARGS=$(bash installer/fetch-wasmtime.sh "$RUNNER_TEMP/wasmtime")" >> "$GITHUB_ENV"
 
       - name: Configure and Build (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DZ_REQUIRE_SANDBOX_PLUGINS=ON $WASMTIME_CMAKE_ARGS
           cmake --build build
 
       - name: Configure and Build (Windows MSYS2)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_REQUIRE_SANDBOX_PLUGINS=ON
           cmake --build build
 
       # the gpu label covers the suites that need a real OpenGL 3.3 context
@@ -107,9 +114,13 @@ jobs:
           if [[ "${{ matrix.platform }}" == "macos" ]]; then
             app=staged/z.app/Contents
             test -x "$app/MacOS/z" && test -d "$app/Resources/plugins"
+            test -f "$app/Resources/licenses/wasmtime-LICENSE"
+            test -n "$(find "$app/Resources/plugins" -name '*.wasm')"
             "$app/MacOS/z" --package-smoke-test
           else
             test -x staged/bin/z && test -d staged/share/z/plugins
+            test -f staged/share/licenses/z/wasmtime-LICENSE
+            test -n "$(find staged/share/z/plugins -name '*.wasm')"
             staged/bin/z --package-smoke-test
           fi
 

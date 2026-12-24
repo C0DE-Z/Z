@@ -20,7 +20,7 @@ public:
     static constexpr const char* kMediaMime = "application/x-z-media";
 
     // project bin, empty monitor and timeline accept the same video formats
-    static QStringList droppedVideos(const QMimeData* data);
+    static QStringList droppedMedia(const QMimeData* data);
 
     struct Entry {
         QString id;
@@ -31,6 +31,7 @@ public:
         double thumbnailTime = 0.0;
         bool used = true;     // a clip in the sequence uses it
         bool offline = false;
+        bool audioOnly = false; // drawn as a waveform glyph, there is no picture
     };
 
     explicit MediaPool(QWidget* parent = nullptr);

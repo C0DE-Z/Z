@@ -22,8 +22,10 @@ struct ShaderPlugin {
     std::string name;
     std::string category;
     std::string description;
-    std::string fragmentShaderPath;
+    std::string filePath;
     std::vector<ShaderParameter> parameters;
+    // a .wasm module run by SandboxPlugins on the cpu, never compiled as glsl
+    bool sandboxed = false;
     // built-in transition rendered at the codec level (no fragment shader);
     // see builtintransitions.h
     bool codecTransition = false;

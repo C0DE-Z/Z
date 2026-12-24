@@ -494,7 +494,7 @@ ClipIdSet pasteClips(std::vector<TimelineTrack>& tracks, const Clipboard& clipbo
 
 namespace {
 
-// reverse swaps the source limits. a frame hold has no media limit
+// reverse swaps the source limits. a frame hold or a still has no media limit
 void edgeLimits(const ProjectClip& clip, TrimEdge edge, double media, double minDuration, bool keepStart,
                 double& low, double& high) {
     const ClipTimeMap map = clip.timeMap();
@@ -502,7 +502,7 @@ void edgeLimits(const ProjectClip& clip, TrimEdge edge, double media, double min
     if (edge == TrimEdge::Left) {
         if (!keepStart) low = std::max(low, -clip.timelineStart);
         high = std::min(high, duration - minDuration);
-        if (map.hold()) return;
+        if (map.hold() || media < 0.0) return;
         if (!map.reversed()) {
             low = std::max(low, map.forwardOffset(0.0));          // in-point >= 0
         } else if (media > 0.0) {
@@ -510,7 +510,7 @@ void edgeLimits(const ProjectClip& clip, TrimEdge edge, double media, double min
         }
     } else {
         low = std::max(low, minDuration - duration);
-        if (map.hold()) return;
+        if (map.hold() || media < 0.0) return;
         if (!map.reversed()) {
             if (media > 0.0) high = std::min(high, map.forwardOffset(media) - duration);
         } else {
@@ -1566,6 +1566,7 @@ TrimResult slipClips(std::vector<TimelineTrack>& tracks, const ClipIdSet& ids, d
             const double r = rate(clip);
             const double span = clip.sourceSpan();
             const double media = mediaOf(mediaDuration, clip);
+            if (media < 0.0) continue;
             // sourceStart + r d >= 0 and (when known) sourceStart + span + r d <= media
             const double toStart = -clip.sourceStart / r;
             if (r < 0.0) high = std::min(high, toStart);

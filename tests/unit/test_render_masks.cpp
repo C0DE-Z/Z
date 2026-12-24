@@ -1,6 +1,7 @@
 #include "engine/glwidget.h"
 #include "engine/compositing.h"
 #include "engine/pluginmanager.h"
+#include "engine/sandboxplugins.h"
 #include "engine/videoengine.h"
 #include <QApplication>
 #include <QElapsedTimer>
@@ -287,6 +288,30 @@ void testExportFramesComeFromTheWorker() {
     std::cout << "[PASS] Export frames come from the decode-ahead worker and match a direct decode\n";
 }
 
+// a picture is one frame for the whole timeline: every time gets the same cached frame
+void testPictureThroughEngine() {
+    QTemporaryDir dir;
+    Z_REQUIRE(dir.isValid());
+    const QString path = dir.filePath("picture.png");
+    QProcess ffmpeg;
+    ffmpeg.start("ffmpeg", {"-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180", "-frames:v", "1", path});
+    if (!ffmpeg.waitForStarted(5000) || !ffmpeg.waitForFinished(30000) || ffmpeg.exitCode() != 0) {
+        std::cout << "[SKIP] Pictures through the engine (ffmpeg CLI unavailable)\n";
+        return;
+    }
+    auto& engine = VideoEngine::instance();
+    Z_REQUIRE(engine.loadVideo("picture", path.toStdString()));
+    Z_REQUIRE(engine.isStill("picture") && engine.isPicture("picture") && engine.hasVideoStream("picture"));
+    Z_REQUIRE(engine.getDuration("picture") == 0.0);
+    const auto first = engine.getFramePtr("picture", 0.0);
+    const auto later = engine.getFramePtr("picture", 42.0);
+    const auto before = engine.getFramePtr("picture", -1.5);
+    Z_REQUIRE(first && first == later && first == before && first->width == 320);
+    Z_REQUIRE(engine.tryGetCachedFramePtr("picture", 1000.0) == first);
+    engine.clear();
+    std::cout << "[PASS] A picture is one cached frame for every time\n";
+}
+
 // a small project has its sources open before the first frame is asked for. a big one leaves the rest asleep
 void testFirstSourcesWarmUp() {
     QTemporaryDir dir;
@@ -320,6 +345,87 @@ void testFirstSourcesWarmUp() {
     std::cout << "[PASS] The first sources warm up in the background, the rest sleep until used\n";
 }
 } // namespace
+
+// a sandboxed c++ plugin sees row 0 at the top, runs at its own place in the
+// stack and goes through effect masks like a shader
+static void testSandboxedEffect(GLWidget& widget) {
+    if (!SandboxPlugins::available()) {
+        std::cout << "[SKIP] Built without the WebAssembly runtime\n";
+        return;
+    }
+    const ShaderPlugin* sort = PluginManager::instance().findPlugin("span_sort");
+    const ShaderPlugin* invertPlugin = PluginManager::instance().findPlugin("invert");
+    Z_REQUIRE(sort && sort->sandboxed && invertPlugin && !invertPlugin->sandboxed);
+    widget.setClipMasks({}, 0.0);
+    // one half bright, one half dark, both inside the default sort band
+    DecodedVideoFrame halves = greyFrame();
+    const auto fillHalves = [&](bool brightFirstRows) {
+        for (int y = 0; y < kSourceH; ++y) {
+            const bool bright = (y < kSourceH / 2) == brightFirstRows;
+            std::fill_n(&halves.rgbData[static_cast<size_t>(y) * kSourceW * 3], kSourceW * 3, bright ? 180 : 90);
+        }
+    };
+    fillHalves(true);
+    const auto draw = [&](std::vector<AppliedEffect> effects) {
+        widget.setActiveEffects(effects);
+        widget.updateFrame(halves);
+        return render(widget, kSourceW, kSourceH);
+    };
+    const auto rowLevel = [](const std::vector<uint8_t>& rgba, int y) {
+        int sum = 0;
+        for (int x = 40; x < kSourceW - 40; ++x) sum += rgba[(static_cast<size_t>(y) * kSourceW + x) * 4 + 1];
+        return sum / (kSourceW - 80);
+    };
+    const int top = 4, bottom = kSourceH - 5;
+    auto plain = draw({});
+    // whichever way frames are stored, the bright half has to be at the top of the picture
+    if (rowLevel(plain, top) < rowLevel(plain, bottom)) {
+        fillHalves(false);
+        plain = draw({});
+    }
+    Z_REQUIRE(rowLevel(plain, top) > rowLevel(plain, bottom) + 60);
+
+    AppliedEffect columns;
+    columns.instanceId = "fx-span-sort";
+    columns.pluginId = "span_sort";
+    columns.parameters = sort->parameters;
+    for (auto& param : columns.parameters) {
+        if (param.name == "vertical") param.currentVal = 1.0;
+    }
+    AppliedEffect invert;
+    invert.instanceId = "fx-invert-bundled";
+    invert.pluginId = "invert";
+    invert.parameters = invertPlugin->parameters;
+
+    // columns sorted dark first put the dark half at the top of the picture
+    const auto sorted = draw({columns});
+    Z_REQUIRE(rowLevel(sorted, top) + 60 < rowLevel(sorted, bottom));
+    // the stack order holds: inverting first leaves dark on top, inverting after flips it
+    const auto invertThenSort = draw({invert, columns});
+    const auto sortThenInvert = draw({columns, invert});
+    Z_REQUIRE(rowLevel(invertThenSort, top) + 60 < rowLevel(invertThenSort, bottom));
+    Z_REQUIRE(rowLevel(sortThenInvert, top) > rowLevel(sortThenInvert, bottom) + 60);
+
+    // the default rectangle mask keeps the corners untouched
+    AppliedEffect masked = columns;
+    masked.instanceId = "fx-span-sort-masked";
+    masked.maskRefs = {{"rect", false}};
+    ClipMask rect = MaskGenerator::createRectangleMask("rect");
+    rect.feather = 0.0;
+    widget.setClipMasks({rect}, 0.0);
+    const auto inside = draw({masked});
+    widget.setClipMasks({}, 0.0);
+    const auto at = [](const std::vector<uint8_t>& rgba, int x, int y) {
+        return int(rgba[(static_cast<size_t>(y) * kSourceW + x) * 4 + 1]);
+    };
+    const int nearMiddle = kSourceH / 2 - 12;
+    Z_REQUIRE(std::abs(at(inside, 3, 3) - at(plain, 3, 3)) <= 2);
+    Z_REQUIRE(std::abs(at(inside, kSourceW / 2, nearMiddle) - at(sorted, kSourceW / 2, nearMiddle)) <= 2);
+    Z_REQUIRE(std::abs(at(sorted, kSourceW / 2, nearMiddle) - at(plain, kSourceW / 2, nearMiddle)) > 60);
+    widget.setActiveEffects({});
+    Z_REQUIRE(SandboxPlugins::failure(sort->filePath).empty());
+    std::cout << "[PASS] Sandboxed plugin: orientation, stack order and masks\n";
+}
 
 static void testMaskedLogic(GLWidget& widget) {
     const auto logic = [](const std::string& id) {
@@ -812,6 +918,7 @@ int main(int argc, char** argv) {
     testSequentialFrameSelection();
     testExportFramesComeFromTheWorker();
     testFirstSourcesWarmUp();
+    testPictureThroughEngine();
 
     {
         widget.setClipMasks({}, 0.0);
@@ -843,6 +950,7 @@ int main(int argc, char** argv) {
         std::printf("[PASS] All %d bundled effect shaders compile and render\n", compiled);
     }
 
+    testSandboxedEffect(widget);
     testMaskedLogic(widget);
 
     // compare premultiplied pixels so changes in alpha count
@@ -920,7 +1028,7 @@ int main(int argc, char** argv) {
         }
         Z_REQUIRE(analogCount == 7);
         for (const auto& plugin : PluginManager::instance().getPlugins()) {
-            QFile file(QString::fromStdString(plugin.fragmentShaderPath));
+            QFile file(QString::fromStdString(plugin.filePath));
             if (!file.open(QIODevice::ReadOnly)) continue;
             const QByteArray source = file.readAll();
             if (!source.contains("// @strict")) continue;
@@ -1050,7 +1158,7 @@ int main(int argc, char** argv) {
                                                           : std::vector<double>{p.minVal, p.maxVal, 0.5 * (p.minVal + p.maxVal)};
                 double effect = 0.0;
                 const bool temporal = [&] {
-                    QFile f(QString::fromStdString(plugin.fragmentShaderPath));
+                    QFile f(QString::fromStdString(plugin.filePath));
                     return f.open(QIODevice::ReadOnly) && f.readAll().contains("feedbackTexture");
                 }();
                 // temporal transitions depend on history: compare after a run of frames
@@ -1076,6 +1184,7 @@ int main(int argc, char** argv) {
         Z_REQUIRE(problems.empty() && checked >= 20);
         std::printf("[PASS] All %d bundled transitions: endpoints, motion and every parameter verified\n", checked);
     }
+    SandboxPlugins::shutdown();
     std::cout << "[PASS] Render mask tests\n";
     return 0;
 }

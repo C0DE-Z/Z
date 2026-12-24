@@ -72,6 +72,8 @@ public:
     MainWindow(QWidget *parent = nullptr);
     ~MainWindow();
     void checkForUpdates(bool interactive);
+    // the source length trims and slips are held to: TimelineEdit::kStillMedia for a still
+    static double trimLength(const ProjectClip& clip);
 
 private slots:
     void importVideo();
@@ -332,6 +334,9 @@ private:
     TransformOverlay* transformOverlay = nullptr;
     QDockWidget* effectControlsDock = nullptr;
     void updateTransformOverlay();
+    TransformOverlay::State overlayStateOf(const ProjectClip& clip) const;
+    // double-click in the program monitor: select the front clip there and show its box
+    void selectClipInProgramMonitor(const QPointF& position);
     void onDirectEditStarted(const QString& what);
     void onDirectEdited(const TransformOverlay::State& state);
     // effect controls: motion and opacity of the selected video clip

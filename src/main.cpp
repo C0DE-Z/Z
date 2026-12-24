@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QDirIterator>
 #include <QMessageBox>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
@@ -6,8 +7,12 @@
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QDebug>
+#include <algorithm>
 #include <memory>
+#include "core/apppaths.h"
 #include "core/logging.h"
+#include "engine/pluginmanager.h"
+#include "engine/sandboxplugins.h"
 #include "engine/shutdown.h"
 #include "ui/dialoglayout.h"
 #include "ui/mainwindow.h"
@@ -42,6 +47,23 @@ bool supportsOpenGL() {
     if (!surface.isValid() || !context.makeCurrent(&surface)) return false;
     context.doneCurrent();
     return true;
+}
+
+// a package that ships c++ plugins it can't run is broken (missing runtime
+// pieces, a jit the system refuses). builds without the runtime skip them on purpose
+bool sandboxedPluginsLoaded() {
+    if (!SandboxPlugins::available()) return true;
+    int modules = 0;
+    QDirIterator it(AppPaths::pluginsDirectory(), {QStringLiteral("*.wasm")}, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        ++modules;
+    }
+    const auto& plugins = PluginManager::instance().getPlugins();
+    const auto loaded = std::count_if(plugins.begin(), plugins.end(), [](const ShaderPlugin& p) { return p.sandboxed; });
+    if (loaded >= modules) return true;
+    qCritical().noquote() << "Only" << loaded << "of" << modules << "sandboxed plugins loaded";
+    return false;
 }
 }
 
@@ -106,6 +128,7 @@ int main(int argc, char *argv[]) {
             QTimer::singleShot(1500, &mainWin, [&mainWin] { mainWin.checkForUpdates(false); });
         }
         exitCode = app.exec();
+        if (packageSmokeTest && exitCode == 0 && !sandboxedPluginsLoaded()) exitCode = 2;
     }
     shutdownEngines();
     return exitCode;

@@ -660,7 +660,7 @@ void MainWindow::openPreferences(const QString& initialTab) {
 }
 
 void MainWindow::createActions() {
-    importAct = new QAction("&Import Videos…", this);
+    importAct = new QAction("&Import Media…", this);
     importAct->setIcon(VectorIcon::create(VectorIcon::Type::Import));
     connect(importAct, &QAction::triggered, this, &MainWindow::importVideo);
 
@@ -964,7 +964,7 @@ void MainWindow::refreshShortcutHints() {
         action->setProperty("toolHelp", text);
     }
     commandSearchAct->setToolTip(sm.withShortcut("Find commands, effects, panels and workspaces", "view.commands"));
-    importAct->setToolTip(sm.withShortcut("Import videos in order on the timeline", "file.import"));
+    importAct->setToolTip(sm.withShortcut("Import videos, pictures, GIFs or audio in order on the timeline", "file.import"));
     saveAct->setToolTip(sm.withShortcut("Save project", "file.save_project"));
     exportAct->setToolTip(sm.withShortcut("Export video", "file.export_video"));
     cutAct->setToolTip(sm.withShortcut("Split the clip at the playhead", "edit.cut_clip"));
@@ -3756,6 +3756,7 @@ bool MainWindow::addTransitionAtCut(int trackIndex, double time, const QString& 
         if (!clip.generator.empty()) return false;
         const double source = clip.sourceAtTimeline(at);
         const auto& mediaId = clip.mediaId.empty() ? clip.id : clip.mediaId;
+        if (VideoEngine::instance().isStill(mediaId)) return false;
         const double duration = VideoEngine::instance().getDuration(mediaId);
         return source < -1e-6 || (duration > 0 && source > duration + 1e-6);
     };

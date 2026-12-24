@@ -12,6 +12,10 @@ namespace TimelineEdit {
 
 using ClipIdSet = std::set<std::string>;
 
+// what a media length function returns for a still picture. every source time shows it,
+// so its edges trim and its content slips without a limit either way
+constexpr double kStillMedia = -1.0;
+
 struct ClipLocation {
     int track = -1;
     int clip = -1;

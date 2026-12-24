@@ -237,8 +237,50 @@ if(TARGET PkgConfig::STACK_ZSTD)
     target_link_libraries(z_stack_preview PRIVATE PkgConfig::STACK_ZSTD)
 endif()
 
+# c++ plugins compiled to webassembly run inside wasmtime when it's installed.
+# without it the editor still builds and just skips .wasm plugins
+option(Z_SANDBOX_PLUGINS "Run sandboxed C++ (WebAssembly) plugins with wasmtime when it is found" ON)
+option(Z_REQUIRE_SANDBOX_PLUGINS "Stop when wasmtime is missing instead of building without it (releases)" OFF)
+add_library(z_sandbox_plugins STATIC src/engine/sandboxplugins.cpp src/engine/sandboxplugins.h)
+target_include_directories(z_sandbox_plugins PUBLIC src)
+target_link_libraries(z_sandbox_plugins PUBLIC Qt6::Core)
+set(Z_WASMTIME_FOUND OFF)
+if(Z_SANDBOX_PLUGINS)
+    find_path(WASMTIME_INCLUDE_DIR wasmtime.h)
+    find_library(WASMTIME_LIBRARY NAMES wasmtime)
+    if(WASMTIME_INCLUDE_DIR AND WASMTIME_LIBRARY)
+        set(Z_WASMTIME_FOUND ON)
+        add_library(z_wasmtime INTERFACE)
+        target_include_directories(z_wasmtime INTERFACE ${WASMTIME_INCLUDE_DIR})
+        target_link_libraries(z_wasmtime INTERFACE ${WASMTIME_LIBRARY})
+        # the static library from the official c api archives brings no
+        # system libraries along
+        if(WASMTIME_LIBRARY MATCHES "\\.(a|lib)$" AND NOT WASMTIME_LIBRARY MATCHES "\\.dll\\.(a|lib)$")
+            find_package(Threads REQUIRED)
+            target_link_libraries(z_wasmtime INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
+            if(WIN32)
+                target_compile_definitions(z_wasmtime INTERFACE WASM_API_EXTERN= WASI_API_EXTERN=)
+                target_link_libraries(z_wasmtime INTERFACE ws2_32 advapi32 userenv ntdll shell32 ole32 bcrypt)
+            elseif(APPLE)
+                target_link_libraries(z_wasmtime INTERFACE "-framework CoreFoundation")
+            else()
+                target_link_libraries(z_wasmtime INTERFACE m)
+            endif()
+        endif()
+        target_compile_definitions(z_sandbox_plugins PRIVATE Z_SANDBOX_PLUGINS=1)
+        target_link_libraries(z_sandbox_plugins PRIVATE z_wasmtime)
+        message(STATUS "Sandboxed plugins: on (${WASMTIME_LIBRARY})")
+    elseif(Z_REQUIRE_SANDBOX_PLUGINS)
+        message(FATAL_ERROR "wasmtime was not found. Install the wasmtime C API (MSYS2: libwasmtime, "
+                            "elsewhere: installer/fetch-wasmtime.sh) or turn off Z_REQUIRE_SANDBOX_PLUGINS")
+    else()
+        message(STATUS "Sandboxed plugins: off, wasmtime was not found")
+    endif()
+endif()
+
 target_link_libraries(z PRIVATE
     z_stack_preview
+    z_sandbox_plugins
     Qt6::Core
     Qt6::Widgets
     Qt6::Gui
@@ -311,6 +353,19 @@ else()
     install(DIRECTORY plugins/ DESTINATION ${CMAKE_INSTALL_DATADIR}/z/plugins)
     install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/z)
     install(FILES installer/z.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+endif()
+
+# wasmtime is linked into the app on linux and macos (see installer/fetch-wasmtime.sh),
+# so its license goes along. on windows the package script collects it from msys2
+if(Z_WASMTIME_FOUND AND NOT WIN32)
+    get_filename_component(z_wasmtime_root "${WASMTIME_INCLUDE_DIR}" DIRECTORY)
+    if(EXISTS "${z_wasmtime_root}/LICENSE")
+        if(APPLE)
+            install(FILES "${z_wasmtime_root}/LICENSE" DESTINATION z.app/Contents/Resources/licenses RENAME wasmtime-LICENSE)
+        else()
+            install(FILES "${z_wasmtime_root}/LICENSE" DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/z RENAME wasmtime-LICENSE)
+        endif()
+    endif()
 endif()
 
 # packaging builds disable test and benchmark targets

@@ -225,6 +225,7 @@ function(z_add_editor_executable target_name)
     set_target_properties(${target_name} PROPERTIES AUTOMOC ON)
     target_link_libraries(${target_name} PRIVATE
         z_stack_preview
+        z_sandbox_plugins
         Qt6::Core Qt6::Widgets Qt6::Gui Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets OpenGL::GL
         PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE
         PkgConfig::PORTAUDIO ${Z_SQLITE_TARGET})
@@ -365,6 +366,31 @@ if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
     set_tests_properties(PluginTests PROPERTIES ENVIRONMENT
         "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
 endif()
+
+# everything that reads the plugin library may meet sandboxed plugins
+foreach(z_target test_appstate test_project test_render_masks bench_export test_timelineedit
+        test_cliptime test_audio test_plugins)
+    target_link_libraries(${z_target} PRIVATE z_sandbox_plugins)
+endforeach()
+
+# sandboxed plugins: the bundled example, hostile modules and the sdk itself.
+# wasmtime is linked directly too, for wat2wasm
+add_executable(test_sandboxplugins unit/test_sandboxplugins.cpp)
+target_include_directories(test_sandboxplugins PRIVATE ../src)
+target_link_libraries(test_sandboxplugins PRIVATE z_sandbox_plugins Qt6::Core)
+target_compile_definitions(test_sandboxplugins PRIVATE Z_SOURCE_PLUGINS_DIR="${CMAKE_SOURCE_DIR}/plugins"
+    Z_SANDBOX_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/unit/sandbox")
+if(Z_WASMTIME_FOUND)
+    target_compile_definitions(test_sandboxplugins PRIVATE Z_SANDBOX_PLUGINS=1)
+    target_link_libraries(test_sandboxplugins PRIVATE z_wasmtime)
+endif()
+# rebuilds the sdk example when a clang with the wasm32 target is around
+find_program(Z_WASM_CLANG NAMES clang++ clang)
+if(Z_WASM_CLANG)
+    target_compile_definitions(test_sandboxplugins PRIVATE Z_WASM_CLANG="${Z_WASM_CLANG}")
+endif()
+add_test(NAME SandboxPluginTests COMMAND test_sandboxplugins)
+set_tests_properties(SandboxPluginTests PROPERTIES TIMEOUT 300)
 
 get_property(z_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 list(FILTER z_test_targets INCLUDE REGEX "^test_")

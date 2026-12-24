@@ -22,6 +22,8 @@ public:
     static bool getDefaultFpsOverlay();
     static int getSnappingDistancePx();
     static int getTimecodeFormat();
+    // how long a picture runs when it is imported or placed
+    static double getStillImageSeconds();
     static QString getDefaultExportResolution();
     static int getDefaultExportCrf();
     // minutes between autosave snapshots; 0 turns autosave off
@@ -68,6 +70,7 @@ private:
     QSpinBox* autosaveSpin = nullptr;
     QCheckBox* reducedMotion = nullptr;
     QSpinBox* snapDistanceSpin = nullptr;
+    QDoubleSpinBox* stillSecondsSpin = nullptr;
     QComboBox* timecodeFormatCombo = nullptr;
 
     QComboBox* exportResCombo = nullptr;

@@ -221,6 +221,24 @@ Effects list, and the cause is not isolated.
 | optical smear | 1.59 → 1.41 | 2.37 → 2.39 | 8.16 → 8.79 | 8.17 → 8.10 |
 | optical smear, full res | 1.64 → 1.63 | 2.59 → 2.52 | 8.72 → 8.64 | 8.37 → 8.52 |
 
+### Sandboxed C++ plugins (new)
+
+`test_sandboxplugins` (`tests/unit/test_sandboxplugins.cpp`), 1920×1080 RGBA frames, 10 runs each, wasmtime 38.0.2,
+modules built by `plugins/sdk/build.sh` (clang 21, `-O2`).
+
+| | ms per frame |
+|---|---:|
+| host overhead: copy in and out, flip, the calls (a plugin that does nothing) | 3.9 |
+| span sort rows, noise / gradient | 56.2 / 43.3 |
+| span sort columns, noise / gradient | 79.8 / 56.7 |
+| the same span sort source built natively with g++ -O2, rows / columns, gradient | 24.8 / 34.2 |
+
+In the editor a plugin adds one GL readback and one upload of the render size to those numbers. The first version
+of span sort took 357 ms on noise: counting sort cleared 512 buckets for every run of two or three pixels. Short
+runs now use insertion sort, and the hot loops work through local pointers (pixels are bytes, so every store made
+the compiler reload the globals). The timeout watchdog originally overshot a 200 ms budget by 3x because Windows
+sleeps in about 15 ms steps; it now follows the clock (643 ms → about 215 ms for a 200 ms budget).
+
 ## What was optimised
 
 - **Colour conversion.** The YUV to RGBA step ran on one thread and was the largest single cost of a decoded 4K
@@ -273,4 +291,6 @@ returns (`src/engine/shutdown.h`). The new build did not hang in any run.
 - Quick Sync, AMF and VideoToolbox exports are unmeasured. AMF and VideoToolbox are untested.
 - Split takes about 3 ms longer on the UI thread than before (6 ms → 9 ms). Not yet explained.
 - The editor level numbers are one or two runs each, so small differences there are noise.
+- Sandboxed plugins run on one thread on the CPU, at roughly half native speed, and stall the GL thread for
+  their readback. Fine for glitch effects at preview size, not for heavy per-pixel work at 4K.
 - All of this is one machine, Windows, MINGW64.

@@ -3,6 +3,7 @@
 #include "ui/thememanager.h"
 
 #include "engine/thumbnailcache.h"
+#include "media/mediatypes.h"
 
 #include <QContextMenuEvent>
 #include <QDragEnterEvent>
@@ -109,10 +110,10 @@ MediaPool::MediaPool(QWidget* parent) : QWidget(parent) {
 
     mediaList = new MediaList(this);
     mediaList->setToolTip("Media in this project. Double-click to open in the Source Monitor; drag to the timeline "
-                          "(Ctrl inserts). Drop video files here to import them.");
+                          "(Ctrl inserts). Drop videos, pictures or audio here to import them.");
     layout->addWidget(mediaList, 1);
 
-    emptyLabel = new QLabel("No media yet.\nDrop video files here or click + Import", this);
+    emptyLabel = new QLabel("No media yet.\nDrop videos, pictures or audio here or click + Import", this);
     emptyLabel->setObjectName("mediaEmpty");
     emptyLabel->setAlignment(Qt::AlignCenter);
     emptyLabel->setWordWrap(true);
@@ -143,7 +144,8 @@ void MediaPool::setEntries(const std::vector<Entry>& newEntries) {
     // refreshed after every timeline edit: nothing to do when nothing changed
     const auto same = [](const Entry& a, const Entry& b) {
         return a.id == b.id && a.name == b.name && a.details == b.details && a.tooltip == b.tooltip &&
-               a.filePath == b.filePath && a.used == b.used && a.offline == b.offline && a.thumbnailTime == b.thumbnailTime;
+               a.filePath == b.filePath && a.used == b.used && a.offline == b.offline && a.thumbnailTime == b.thumbnailTime &&
+               a.audioOnly == b.audioOnly;
     };
     if (newEntries.size() == entries.size() &&
         std::equal(newEntries.begin(), newEntries.end(), entries.begin(), same) && mediaList->count() == static_cast<int>(entries.size())) {
@@ -173,14 +175,26 @@ void MediaPool::refreshThumbnails(const QString& path) {
         const Entry& entry = entries[static_cast<size_t>(i)];
         if (!path.isEmpty() && entry.filePath != path) continue;
         QListWidgetItem* item = mediaList->item(i);
-        const QImage thumb = entry.offline || entry.filePath.isEmpty() ? QImage()
-                                                      : ThumbnailCache::instance().thumbnail(entry.filePath, entry.thumbnailTime, 36);
+        const QImage thumb = entry.offline || entry.filePath.isEmpty() || entry.audioOnly
+            ? QImage() : ThumbnailCache::instance().thumbnail(entry.filePath, entry.thumbnailTime, 36);
         QPixmap icon(64, 36);
         icon.fill(QColor(12, 12, 14));
         if (!thumb.isNull()) {
             QPainter painter(&icon);
             const QImage fitted = thumb.scaled(icon.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
             painter.drawImage((icon.width() - fitted.width()) / 2, (icon.height() - fitted.height()) / 2, fitted);
+        } else if (entry.audioOnly && !entry.offline) {
+            // a few bars of waveform in the audio colour
+            QPainter painter(&icon);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(54, 178, 178));
+            static constexpr int heights[] = {6, 12, 20, 14, 24, 10, 18, 26, 16, 8, 14, 22, 12, 6};
+            int x = 6;
+            for (const int h : heights) {
+                painter.drawRoundedRect(QRectF(x, (icon.height() - h) / 2.0, 2.5, h), 1.0, 1.0);
+                x += 4;
+            }
         }
         item->setIcon(QIcon(icon));
     }
@@ -222,7 +236,7 @@ void MediaPool::updateEmptyState() {
         hasVisibleItems = !mediaList->isRowHidden(i);
     }
     emptyLabel->setText(populated ? "No matching media.\nClear the search or try a shorter name."
-                                  : "Drop videos here or choose Import.");
+                                  : "Drop media here or choose Import.");
     emptyLabel->setVisible(!hasVisibleItems);
     mediaList->setVisible(hasVisibleItems);
 }
@@ -238,29 +252,28 @@ void MediaPool::clearSelection() {
     mediaList->setCurrentRow(-1);
 }
 
-QStringList MediaPool::droppedVideos(const QMimeData* data) {
+QStringList MediaPool::droppedMedia(const QMimeData* data) {
     if (!data || !data->hasUrls()) return {};
-    static const QStringList extensions{"mp4", "m4v", "mov", "avi", "mkv", "webm", "flv", "ts"};
     QStringList paths;
     for (const QUrl& url : data->urls()) {
         if (!url.isLocalFile()) return {};
         const QString path = url.toLocalFile();
-        if (!extensions.contains(QFileInfo(path).suffix().toLower())) return {};
+        if (!MediaTypes::isImportable(path)) return {};
         paths.append(path);
     }
     return paths;
 }
 
 void MediaPool::dragEnterEvent(QDragEnterEvent* event) {
-    if (!droppedVideos(event->mimeData()).isEmpty()) event->acceptProposedAction();
+    if (!droppedMedia(event->mimeData()).isEmpty()) event->acceptProposedAction();
 }
 
 void MediaPool::dragMoveEvent(QDragMoveEvent* event) {
-    if (!droppedVideos(event->mimeData()).isEmpty()) event->acceptProposedAction();
+    if (!droppedMedia(event->mimeData()).isEmpty()) event->acceptProposedAction();
 }
 
 void MediaPool::dropEvent(QDropEvent* event) {
-    const auto paths = droppedVideos(event->mimeData());
+    const auto paths = droppedMedia(event->mimeData());
     if (paths.isEmpty()) return;
     event->acceptProposedAction();
     emit filesDropped(paths);
