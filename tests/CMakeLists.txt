@@ -9,6 +9,17 @@ endforeach()
 
 find_package(Qt6 REQUIRED COMPONENTS Test)
 
+# same as the app (see the top level CMakeLists), for the test's own reference too
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(../src/engine/cpueffects.cpp unit/test_cpueffects.cpp
+        PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
+
+# sanitizer builds run several times slower, a speed check there only measures that
+if(Z_SANITIZE)
+    add_compile_definitions(Z_TEST_SANITIZED=1)
+endif()
+
 add_executable(test_keyframe
     unit/test_keyframe.cpp
     ../src/core/keyframe.cpp

@@ -37,6 +37,12 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(Platform)
 
+# the cpu effects promise the plain double result byte for byte, and a fused
+# multiply-add (any -march with fma) rounds differently
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(src/engine/cpueffects.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
+
 include(Dependencies)
 
 # keep region detection available without OpenCV dnn

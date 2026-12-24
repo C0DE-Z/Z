@@ -1098,7 +1098,8 @@ void testDeNoise(const std::string& dir) {
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - clock).count();
         std::printf("      DeNoise CPU: 60 s of stereo in %.0f ms (%.0fx real time), latency %d frames, warm-up %d frames\n",
                     elapsed * 1000.0, 60.0 / elapsed, processor->latency(), processor->warmup());
-        check(60.0 / elapsed > 20.0 && processor->latency() == 2048, "DeNoise runs far faster than real time (one 2048-frame window of latency)");
+        check(processor->latency() == 2048, "DeNoise latency is one 2048-frame window");
+        ZTest::speedCheck(60.0 / elapsed > 20.0, "DeNoise runs far faster than real time");
     }
 
     std::vector<TimelineTrack> saved{audioTrack({makeClip("dn", file, 0.0, 0.0, seconds)})};
@@ -1348,8 +1349,8 @@ void testTimeStretch(const std::string& dir) {
                 "varispeed 2x %.3f s (%.0fx), time-stretch 0.5x %.3f s (%.0fx), time-stretch 2x %.3f s (%.0fx)\n",
                 normal, 60.0 / normal, vari, 60.0 / vari, variFast, 60.0 / variFast, stretch, 60.0 / stretch,
                 stretchFast, 60.0 / stretchFast);
-    check(60.0 / stretch > 20.0 && 60.0 / vari > 20.0 && 60.0 / variFast > 10.0 && 60.0 / stretchFast > 10.0,
-          "speed processing runs well above real time (>10x per clip)");
+    ZTest::speedCheck(60.0 / stretch > 20.0 && 60.0 / vari > 20.0 && 60.0 / variFast > 10.0 && 60.0 / stretchFast > 10.0,
+                      "speed processing runs well above real time (>10x per clip)");
 }
 
 // copy/paste and duplicate carry the clip's whole audio state: the pasted
