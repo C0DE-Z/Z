@@ -596,11 +596,40 @@ struct ExportRequest {
     double fps = 0.0;
 };
 
+// cancels from the progress bar itself. the dialog watcher only runs when the
+// exporter lets events through (every 66 ms), and a short export on a busy
+// machine can finish between two of its ticks
+class ProgressCancelHook : public QObject {
+public:
+    explicit ProgressCancelHook(int frames) : frames(frames) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        auto* progress = event->type() == QEvent::Show ? qobject_cast<QProgressDialog*>(watched) : nullptr;
+        if (!progress || progress->property("zTestCancelHook").toBool()) return false;
+        progress->setProperty("zTestCancelHook", true);
+        if (auto* bar = progress->findChild<QProgressBar*>()) {
+            const int target = frames;
+            QObject::connect(bar, &QProgressBar::valueChanged, progress, [progress, target](int value) {
+                if (progress->labelText().startsWith("Rendering") && value >= target && !progress->wasCanceled()) {
+                    progress->cancel();
+                }
+            }, Qt::QueuedConnection);
+        }
+        return false;
+    }
+
+private:
+    int frames;
+};
+
 QStringList runExport(EditorHarness& h, const ExportRequest& request) {
     const auto returnTime = h.playhead();
     QElapsedTimer progressClock;
     int configs = 0;
     int destinations = 0;
+    ProgressCancelHook cancelHook(request.cancelAfterFrames);
+    if (request.cancelAfterFrames >= 0) qApp->installEventFilter(&cancelHook);
     h.setDialogHandler([&](QWidget* modal) {
         if (auto* fileDialog = qobject_cast<QFileDialog*>(modal)) {
             ++destinations;
