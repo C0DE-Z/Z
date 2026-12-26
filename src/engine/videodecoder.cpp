@@ -426,10 +426,8 @@ bool VideoDecoder::openStreams(bool probeOnly) {
                 pictureWidth = std::max(2, static_cast<int>(pictureWidth / shrink) & ~1);
                 pictureHeight = std::max(2, static_cast<int>(pictureHeight / shrink) & ~1);
             }
-            if (!stillOriented) {
-                stillTransform = readStillTurnLocked();
-                stillOriented = true;
-            }
+            stillTransform = readStillTurnLocked();
+            stillOriented = true;
             if (turnSwapsSides(stillTransform)) std::swap(pictureWidth, pictureHeight);
         }
         width = pictureWidth;
