@@ -177,7 +177,12 @@ Placement placeItems(ImportBatch& batch, int row, double start) {
         placed.audio = row;
     } else {
         // a drop of sound files on a video track still lands on an audio track
-        if (anyVideo(batch)) placed.video = row >= 0 ? row : TrackLayout::add(tracks, TimelineTrackType::Video);
+if (anyVideo(batch)) {
+            placed.video = row >= 0 && row < static_cast<int>(tracks.size()) &&
+                                   tracks[static_cast<size_t>(row)].type == TimelineTrackType::Video
+                               ? row
+                               : TrackLayout::add(tracks, TimelineTrackType::Video);
+        }
         double end = start;
         for (const auto index : batch.order) end += batch.items[index].length;
         if (std::any_of(batch.items.begin(), batch.items.end(), [](const auto& item) { return item.audio; })) {
