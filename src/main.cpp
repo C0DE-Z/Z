@@ -8,7 +8,10 @@
 #include <QTimer>
 #include <QDebug>
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <memory>
+#include <thread>
 #include "core/apppaths.h"
 #include "core/logging.h"
 #include "engine/pluginmanager.h"
@@ -20,6 +23,10 @@
 #include "ui/launchscreen.h"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 // hybrid gpu drivers look for these exports to prefer the dedicated gpu
 extern "C" {
 __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
@@ -65,6 +72,25 @@ bool sandboxedPluginsLoaded() {
     qCritical().noquote() << "Only" << loaded << "of" << modules << "sandboxed plugins loaded";
     return false;
 }
+
+// a smoke test that hung after the window closed once sat on a ci runner for
+// six hours. give up loudly and say which step it got stuck on
+constexpr int kSmokeTestLimitSeconds = 90;
+
+void startSmokeTestWatchdog() {
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(kSmokeTestLimitSeconds));
+        const QByteArray message = QByteArray("Smoke test did not finish in ")
+            + QByteArray::number(kSmokeTestLimitSeconds) + " s, stuck while "
+            + AppLogging::lastStep() + '\n';
+        AppLogging::writeStderr(message.constData(), static_cast<size_t>(message.size()));
+#ifdef _WIN32
+        // even _Exit detaches every dll and runs qt's static destructors and those can hang too
+        TerminateProcess(GetCurrentProcess(), 124);
+#endif
+        std::_Exit(124);
+    }).detach();
+}
 }
 
 int main(int argc, char *argv[]) {
@@ -81,6 +107,7 @@ int main(int argc, char *argv[]) {
         // keep startup probes out of an open editor's settings, logs and recovery directory
         app.setApplicationName(QStringLiteral("Z-SmokeTest"));
         QSettings::setDefaultFormat(QSettings::IniFormat);
+        startSmokeTestWatchdog();
     }
 
     AppLogging::install();
@@ -101,6 +128,7 @@ int main(int argc, char *argv[]) {
     }
 
     StartupProgress::report(QStringLiteral("Checking graphics…"), 5);
+    AppLogging::markStep("checking opengl");
     if (!packageSmokeTest && !supportsOpenGL()) {
         const QString message = QStringLiteral(
             "Z requires desktop OpenGL 3.3 or newer. Update your graphics driver "
@@ -116,6 +144,7 @@ int main(int argc, char *argv[]) {
 
     int exitCode = 0;
     {
+        AppLogging::markStep("building the editor");
         MainWindow mainWin;
         mainWin.resize(QSize(1600, 900).boundedTo(DialogLayout::workArea(&mainWin).size()));
         StartupProgress::report(QStringLiteral("Ready"), 100);
@@ -127,9 +156,13 @@ int main(int argc, char *argv[]) {
         } else if (!developerBuild) {
             QTimer::singleShot(1500, &mainWin, [&mainWin] { mainWin.checkForUpdates(false); });
         }
+        AppLogging::markStep("running the event loop");
         exitCode = app.exec();
         if (packageSmokeTest && exitCode == 0 && !sandboxedPluginsLoaded()) exitCode = 2;
+        AppLogging::markStep("closing the editor");
     }
     shutdownEngines();
+    // whatever is left happens in static destructors after main returns
+    AppLogging::markStep("exiting");
     return exitCode;
 }

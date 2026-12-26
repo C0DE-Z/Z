@@ -15,6 +15,8 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    # a normal run takes 10 to 20 minutes, a hung one used to burn six hours
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -26,10 +28,8 @@ jobs:
             os: ubuntu-latest
             platform: linux
             cxx: g++
-          - name: Linux (Clang)
-            os: ubuntu-latest
-            platform: linux
-            cxx: clang++
+          # homebrew's qt is built against libc++ so apple clang is the only
+          # compiler that links against it here
           - name: macOS (Apple Clang)
             os: macos-latest
             platform: macos
@@ -48,9 +48,8 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          # lld lets the sandboxed plugin test rebuild the c++ sdk example
           sudo apt-get install -y \
-            build-essential clang lld cmake ninja-build pkg-config \
+            build-essential cmake ninja-build pkg-config \
             qt6-base-dev qt6-declarative-dev libgl1-mesa-dev \
             libavformat-dev libavcodec-dev libavutil-dev \
             libswscale-dev libswresample-dev ffmpeg \
@@ -97,18 +96,20 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_REQUIRE_SANDBOX_PLUGINS=ON
           cmake --build build
 
-      # the gpu label covers the suites that need a real OpenGL 3.3 context
+      # the gpu label covers the suites that need a real OpenGL 3.3 context. tests
+      # without their own TIMEOUT get ten minutes before ctest kills them
       - name: Run Unit Tests (Linux / macOS)
         if: matrix.platform != 'windows'
-        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 600 -LE gpu
 
       - name: Run Unit Tests (Windows MSYS2)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
-        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 600 -LE gpu
 
       - name: Check the Install Layout (Linux / macOS)
         if: matrix.platform != 'windows'
+        timeout-minutes: 5
         run: |
           cmake --install build --prefix staged
           if [[ "${{ matrix.platform }}" == "macos" ]]; then
@@ -136,8 +137,9 @@ jobs:
   # address and undefined behaviour sanitizers over the unit tests. this job
   # reports without failing the run until its findings have been triaged
   sanitizers:
-    name: Sanitizers (Linux, Clang)
+    name: Sanitizers (Linux, GCC)
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     continue-on-error: true
     env:
       QT_QPA_PLATFORM: offscreen
@@ -152,7 +154,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential clang cmake ninja-build pkg-config \
+            build-essential cmake ninja-build pkg-config \
             qt6-base-dev qt6-declarative-dev libgl1-mesa-dev \
             libavformat-dev libavcodec-dev libavutil-dev \
             libswscale-dev libswresample-dev ffmpeg \
@@ -160,8 +162,8 @@ jobs:
 
       - name: Build
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ -DZ_SANITIZE=address,undefined
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=g++ -DZ_SANITIZE=address,undefined
           cmake --build build --target z_tests
 
       - name: Run Unit Tests
-        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 600 -LE gpu

@@ -26,6 +26,21 @@ inline void setEnabled(bool value) {
     enabledFlag().store(value, std::memory_order_relaxed);
 }
 
+// last step startup or shutdown reached, so a hang can say where it is.
+// only pass string literals, the pointer outlives everything
+inline std::atomic<const char*>& stepFlag() {
+    static std::atomic<const char*> step{"starting"};
+    return step;
+}
+
+inline void markStep(const char* step) {
+    stepFlag().store(step, std::memory_order_relaxed);
+}
+
+inline const char* lastStep() {
+    return stepFlag().load(std::memory_order_relaxed);
+}
+
 // platform stderr writer (logging_platform.cpp)
 void writeStderr(const char* data, size_t size);
 

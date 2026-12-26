@@ -5,6 +5,7 @@
 #include <QAbstractItemView>
 #include "ui/launchscreen.h"
 #include "core/apppaths.h"
+#include "core/logging.h"
 #include "core/project.h"
 #include "core/effectmasks.h"
 #include "core/labels.h"
@@ -286,27 +287,34 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 MainWindow::~MainWindow() {
     // stop worker callbacks before members go away (blocks until a callback
     // in progress has returned)
+    AppLogging::markStep("detaching engine callbacks");
     VideoEngine::instance().setFrameReadyListener({});
     ThumbnailCache::instance().invalidate();
     WaveformCache::instance().invalidate();
     // finish any autosave write before the recovery manager goes away
+    AppLogging::markStep("finishing the autosave");
     if (backgroundIo) backgroundIo->waitForDone();
     if (modelDownloadReply) modelDownloadReply->abort();
     modelDownloadFile.reset();
+    AppLogging::markStep("stopping detection");
     if (detectionWorker) {
         detectionWorker->cancelScan();
         detectionWorker->stop();
     }
+    AppLogging::markStep("joining the import thread");
     if (importThread.joinable()) {
         importThread.join();
     }
+    AppLogging::markStep("cancelling transition renders");
     cancelDatamoshProxy();
     for (auto& [key, state] : codecTransitions) {
         if (state.cancel) state.cancel->store(true);
     }
     codecTransitionPool.waitForDone();
+    AppLogging::markStep("stopping audio");
     AudioEngine::instance().shutdown();
     VideoEngine::instance().clear();
+    AppLogging::markStep("destroying the editor widgets");
 }
 
 namespace {

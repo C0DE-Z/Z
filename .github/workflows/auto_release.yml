@@ -71,6 +71,7 @@ jobs:
     name: Build Binary for ${{ matrix.platform }}
     needs: version
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -160,6 +161,7 @@ jobs:
 
       - name: Verify startup without OpenGL
         if: matrix.platform == 'windows'
+        timeout-minutes: 5
         shell: msys2 {0}
         run: |
           exe="$PWD/build/bin/z.exe"
@@ -186,6 +188,7 @@ jobs:
 
       - name: Verify extracted Windows ZIP without MSYS2 on PATH
         if: matrix.platform == 'windows'
+        timeout-minutes: 5
         shell: powershell
         run: |
           $package = Join-Path $env:RUNNER_TEMP 'z-zip-package'
@@ -208,6 +211,7 @@ jobs:
 
       - name: Verify installed Windows package
         if: matrix.platform == 'windows'
+        timeout-minutes: 10
         shell: powershell
         run: |
           $package = Join-Path $env:RUNNER_TEMP 'z-installed'
@@ -237,6 +241,7 @@ jobs:
 
       - name: Verify extracted Linux package
         if: matrix.platform == 'linux'
+        timeout-minutes: 5
         run: |
           package="$RUNNER_TEMP/z-linux-package"
           mkdir -p "$package"
@@ -265,6 +270,7 @@ jobs:
 
       - name: Verify extracted macOS package
         if: matrix.platform == 'macos'
+        timeout-minutes: 5
         run: |
           package="$RUNNER_TEMP/z-macos-package"
           mkdir -p "$package"
