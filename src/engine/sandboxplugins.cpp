@@ -161,7 +161,7 @@ int32_t writeToLog(Stub& stub, wasmtime_caller_t* caller, const wasmtime_val_t* 
         }
     }
     const uint64_t written = uint32_t(args[3].of.i32);
-    if (written + 4 > size) return kFault;
+if (uint64_t(written) + 4 > size) return kFault;
     const uint32_t claimed = uint32_t(std::min<uint64_t>(total, UINT32_MAX));
     std::memcpy(data + written, &claimed, 4);
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
