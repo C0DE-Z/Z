@@ -32,6 +32,10 @@ public:
     bool isActive() const { return active; }
     bool isDragging() const { return drag != Handle::None; }
 
+    // where `point` (view pixels) falls on the picture, in picture fractions. 0..1 on both axes is inside.
+    // the main window uses it to find which clip a double-click in the program monitor landed on
+    static QPointF pictureAt(const State& state, const QSizeF& view, const QPointF& point);
+
     // geometry in overlay pixels (tests and hit testing)
     QSizeF fittedSize() const;
     // a picture point (fractions, y down) on screen
@@ -51,12 +55,15 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
 
 private:
     State current;
     State pressed;
     bool active = false;
     Handle drag = Handle::None;
+    // the undo step starts with the first movement, so a click that moves nothing leaves no trace
+    bool editing = false;
     QPointF handleUv;          // the dragged scale handle, picture fractions
     QPointF pressPoint;
 

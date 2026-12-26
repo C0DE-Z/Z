@@ -371,5 +371,124 @@ int main(int argc, char** argv) {
             std::cout << "[SKIP] Sleeping decoders (could not encode test clip)\n";
         }
     }
+
+    // pictures: one frame for every time, no length of their own, gif and apng as animations
+    {
+        const QString png = dir.filePath("still.png");
+        const QString alpha = dir.filePath("alpha.png");
+        const QString jpeg = dir.filePath("plain.jpg");
+        const QString gif = dir.filePath("anim.gif");
+        const QString oneFrameGif = dir.filePath("single.gif");
+        const QString apng = dir.filePath("anim.apng");
+        const QString wide = dir.filePath("wide.png");
+        const QString tone = dir.filePath("tone.mp3");
+        const QString cover = dir.filePath("cover.mp3");
+        const bool made =
+            ffmpeg({"-f", "lavfi", "-i", "testsrc2=size=640x360", "-frames:v", "1", png}) &&
+            ffmpeg({"-f", "lavfi", "-i", "color=c=red@0.5:size=320x240,format=rgba", "-frames:v", "1", alpha}) &&
+            ffmpeg({"-f", "lavfi", "-i", "color=c=red:size=400x200,drawbox=x=0:y=0:w=100:h=50:color=green:t=fill",
+                    "-frames:v", "1", "-q:v", "2", jpeg}) &&
+            ffmpeg({"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10", "-t", "2", gif}) &&
+            ffmpeg({"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10", "-frames:v", "1", oneFrameGif}) &&
+            ffmpeg({"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10", "-t", "2", "-f", "apng", apng}) &&
+            ffmpeg({"-f", "lavfi", "-i", "color=c=blue:size=9000x100", "-frames:v", "1", wide}) &&
+            ffmpeg({"-f", "lavfi", "-i", "sine=f=440:d=2", tone}) &&
+            ffmpeg({"-i", tone, "-i", png, "-map", "0", "-map", "1", "-c", "copy", "-id3v2_version", "3",
+                    "-disposition:v:0", "attached_pic", cover});
+        if (made) {
+            const auto decodeAt = [](VideoDecoder& decoder, double time) {
+                DecodedVideoFrame frame;
+                Z_REQUIRE(decoder.decodeFrameAt(time, frame));
+                return frame;
+            };
+
+            VideoDecoder still;
+            Z_REQUIRE(still.probeFile(png.toStdString(), false) && still.isStill() && still.hasVideoStream());
+            Z_REQUIRE(still.getDuration() == 0.0 && still.getWidth() == 640 && still.getHeight() == 360);
+            const auto early = decodeAt(still, 0.0);
+            const auto late = decodeAt(still, 123.4);
+            const auto before = decodeAt(still, -3.0);
+            Z_REQUIRE(early.width == 640 && early.rgbData == late.rgbData && early.rgbData == before.rgbData);
+            Z_REQUIRE(early.timestamp == 0.0 && std::isinf(early.presentationEnd));
+            // another preview size reads the file again from the top
+            still.setPlaybackQuality(2);
+            const auto half = decodeAt(still, 5.0);
+            Z_REQUIRE(half.width == 320 && half.height == 180);
+            still.setPlaybackQuality(1);
+            Z_REQUIRE(decodeAt(still, 9.0).rgbData == early.rgbData);
+            // a clone and a sleep wake to the same picture
+            const auto clone = still.cloneAsleep(false);
+            Z_REQUIRE(clone && clone->isStill() && decodeAt(*clone, 2.0).rgbData == early.rgbData);
+            still.sleep();
+            Z_REQUIRE(decodeAt(still, 7.0).rgbData == early.rgbData);
+
+            VideoDecoder seeThrough;
+            Z_REQUIRE(seeThrough.probeFile(alpha.toStdString(), false) && seeThrough.isStill() && seeThrough.mayHaveAlpha());
+            const auto glass = decodeAt(seeThrough, 1.0);
+            Z_REQUIRE(glass.hasAlpha && !glass.alphaData.empty() && std::abs(int(glass.alphaData[0]) - 128) <= 2);
+
+            // exif orientation 6: stored 400x200 with green at the top left, shown 200x400 with green at the top right
+            QFile file(jpeg);
+            Z_REQUIRE(file.open(QIODevice::ReadOnly));
+            QByteArray bytes = file.readAll();
+            file.close();
+            const char exif[] = {'\xFF', '\xE1', 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0,
+                                 'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+                                 0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+                                 0x00, 0x00, 0x00, 0x00};
+            bytes.insert(2, QByteArray(exif, sizeof(exif)));
+            const QString turnedPath = dir.filePath("turned.jpg");
+            QFile turnedFile(turnedPath);
+            Z_REQUIRE(turnedFile.open(QIODevice::WriteOnly) && turnedFile.write(bytes) == bytes.size());
+            turnedFile.close();
+            VideoDecoder plain;
+            Z_REQUIRE(plain.probeFile(jpeg.toStdString(), false) && plain.isStill() && plain.getWidth() == 400);
+            VideoDecoder turned;
+            Z_REQUIRE(turned.probeFile(turnedPath.toStdString(), false) && turned.getWidth() == 200 && turned.getHeight() == 400);
+            const auto upright = decodeAt(turned, 0.0);
+            const auto pixel = [](const DecodedVideoFrame& frame, int x, int topDownY) {
+                const size_t at = (static_cast<size_t>(frame.height - 1 - topDownY) * frame.width + x) * 3;
+                return std::array<int, 3>{frame.rgbData[at], frame.rgbData[at + 1], frame.rgbData[at + 2]};
+            };
+            Z_REQUIRE(upright.width == 200 && upright.height == 400);
+            const auto corner = pixel(upright, 190, 10);
+            const auto other = pixel(upright, 10, 10);
+            Z_REQUIRE(corner[1] > corner[0] + 40 && other[0] > other[1] + 80);
+            std::cout << "[PASS] Stills: one picture at any time, alpha, preview sizes and exif orientation\n";
+
+            // bigger than any video frame: shrunk instead of refused
+            VideoDecoder panorama;
+            Z_REQUIRE(panorama.probeFile(wide.toStdString(), false) && panorama.isStill());
+            Z_REQUIRE(panorama.getWidth() <= 8192 && panorama.getWidth() >= 8000 && decodeAt(panorama, 0.0).width == panorama.getWidth());
+
+            VideoDecoder single;
+            Z_REQUIRE(single.probeFile(oneFrameGif.toStdString(), false) && single.isStill());
+
+            // an animated gif plays: any order of requests gives the frames a straight run gives
+            VideoDecoder straight;
+            Z_REQUIRE(straight.probeFile(gif.toStdString(), false) && !straight.isStill() && straight.isAnimatedPicture());
+            Z_REQUIRE(std::abs(straight.getDuration() - 2.0) < 0.05);
+            std::vector<std::vector<uint8_t>> frames;
+            for (int i = 0; i < 20; ++i) frames.push_back(decodeAt(straight, i * 0.1 + 0.02).rgbData);
+            Z_REQUIRE(frames[0] != frames[10]);
+            VideoDecoder jumping;
+            Z_REQUIRE(jumping.probeFile(gif.toStdString(), false));
+            for (const int i : {15, 3, 19, 0, 7, 12, 12, 2}) Z_REQUIRE(decodeAt(jumping, i * 0.1 + 0.02).rgbData == frames[i]);
+
+            VideoDecoder animatedPng;
+            Z_REQUIRE(animatedPng.probeFile(apng.toStdString(), false) && !animatedPng.isStill() && animatedPng.isAnimatedPicture());
+            Z_REQUIRE(std::abs(animatedPng.getDuration() - 2.0) < 0.15);
+            Z_REQUIRE(decodeAt(animatedPng, 1.5).width == 320);
+            std::cout << "[PASS] Animated gif and apng: length from the file, frames match in any order\n";
+
+            // cover art in a music file is not a picture to edit
+            VideoDecoder music;
+            Z_REQUIRE(music.probeFile(cover.toStdString(), false) && !music.hasVideoStream() && music.hasAudioStream());
+            Z_REQUIRE(std::abs(music.getDuration() - 2.0) < 0.1);
+            std::cout << "[PASS] Sound files with cover art open as sound only\n";
+        } else {
+            std::cout << "[SKIP] Pictures and animations (could not make the test files)\n";
+        }
+    }
     return 0;
 }

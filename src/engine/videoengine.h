@@ -89,6 +89,13 @@ public:
     double getFps(const std::string& clipId);
     double frameBefore(const std::string& clipId, double exclusiveEnd) const;
     bool hasAudioStream(const std::string& clipId);
+    // a decoder is installed for this id, whether it has a picture, sound or both
+    bool isLoaded(const std::string& clipId) const;
+    bool hasVideoStream(const std::string& clipId) const;
+    // a still picture: every source time shows it, and it has no length of its own
+    bool isStill(const std::string& clipId) const;
+    // a still or an animated gif/apng rather than camera footage
+    bool isPicture(const std::string& clipId) const;
 
     size_t getCacheFrameCount() const;
     size_t getCacheByteSize() const;

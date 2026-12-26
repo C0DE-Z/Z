@@ -1,5 +1,6 @@
 #include "pluginmanager.h"
 #include "builtintransitions.h"
+#include "sandboxplugins.h"
 #include <algorithm>
 #include <map>
 #include <QDir>
@@ -11,8 +12,53 @@
 #include <QJsonArray>
 #include <QDebug>
 
+namespace {
+// one header line of a shader ("// @name Blur") or a sandboxed plugin ("@name Blur")
+void readHeaderLine(ShaderPlugin& plugin, QString line) {
+    line = line.trimmed();
+    if (line.startsWith("//")) line = line.mid(2).trimmed();
+    if (!line.startsWith('@')) return;
+    if (line.startsWith("@name ")) {
+        plugin.name = line.mid(6).trimmed().toStdString();
+    } else if (line.startsWith("@category ")) {
+        plugin.category = line.mid(10).trimmed().toStdString();
+    } else if (line.startsWith("@desc ")) {
+        plugin.description = line.mid(6).trimmed().toStdString();
+    } else if (line.startsWith("@passes ")) {
+        plugin.passes = std::clamp(line.mid(8).trimmed().toInt(), 1, 8);
+    } else if (line == "@lut") {
+        plugin.usesLut = true;
+    } else if (line.startsWith("@param ")) {
+        QStringList parts = line.mid(7).trimmed().split(" ", Qt::SkipEmptyParts);
+        bool isBool = (!parts.isEmpty() && parts.last() == "bool");
+        int numOffset = isBool ? 1 : 0;
+        int n = parts.size();
+        if (n >= 4 + numOffset) {
+            ShaderParameter param;
+            param.name = parts[0].toStdString();
+            param.defaultVal = parts[n - 1 - numOffset].toDouble();
+            param.maxVal = parts[n - 2 - numOffset].toDouble();
+            param.minVal = parts[n - 3 - numOffset].toDouble();
+            param.currentVal = param.defaultVal;
+            param.curve = AnimationCurve(param.defaultVal);
+            param.isBool = isBool;
+            QString label;
+            for (int i = 1; i < n - 3 - numOffset; ++i) {
+                if (i > 1) label += " ";
+                label += parts[i];
+            }
+            if (label.isEmpty()) label = parts[0];
+            param.label = label.toStdString();
+            plugin.parameters.push_back(param);
+        }
+    }
+}
+} // namespace
+
 void PluginManager::scanPluginsDir(const std::string& path) {
     plugins.clear();
+    // modules compiled for the old library may be stale
+    SandboxPlugins::unloadAll();
     QDir dir(QString::fromStdString(path));
     libraryDirectory = dir.absolutePath().toStdString();
     if (!dir.exists()) {
@@ -20,96 +66,89 @@ void PluginManager::scanPluginsDir(const std::string& path) {
     }
 
     // directory iteration order is not defined; sort so results are stable
-    QStringList fragPaths;
-    QDirIterator it(QString::fromStdString(path), QStringList() << "*.frag", QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) fragPaths << it.next();
-    std::sort(fragPaths.begin(), fragPaths.end(), [&dir](const QString& a, const QString& b) {
+    QStringList pluginPaths;
+    QDirIterator it(QString::fromStdString(path), QStringList() << "*.frag" << "*.wasm", QDir::Files,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) pluginPaths << it.next();
+    std::sort(pluginPaths.begin(), pluginPaths.end(), [&dir](const QString& a, const QString& b) {
         return dir.relativeFilePath(a).compare(dir.relativeFilePath(b), Qt::CaseInsensitive) < 0;
     });
 
     // filenames are plugin IDs. the newest file wins collisions across folders
     std::map<std::string, QDateTime> chosenModified;
+    int sandboxedWithoutRuntime = 0;
 
-    for (const QString& candidatePath : fragPaths) {
+    for (const QString& candidatePath : pluginPaths) {
         QFileInfo fileInfo(candidatePath);
-        QString fragPath = fileInfo.absoluteFilePath();
+        QString pluginPath = fileInfo.absoluteFilePath();
         QString baseName = fileInfo.baseName();
+        const bool sandboxed = fileInfo.suffix().compare("wasm", Qt::CaseInsensitive) == 0;
 
         // plugins replaced by better implementations (left behind in an
         // installed plugins folder by older releases) are not listed
         if (BuiltinTransitions::isRetiredPluginId(baseName.toStdString())) {
-            qInfo().noquote() << "[Plugins] Ignoring retired plugin" << dir.relativeFilePath(fragPath);
+            qInfo().noquote() << "[Plugins] Ignoring retired plugin" << dir.relativeFilePath(pluginPath);
             continue;
         }
-        QFile fragFile(fragPath);
-        if (fragFile.open(QIODevice::ReadOnly)) {
-            QTextStream in(&fragFile);
-            ShaderPlugin plugin;
-            plugin.id = baseName.toStdString();
-            plugin.name = baseName.toStdString();
-            plugin.description = "No description";
-            plugin.fragmentShaderPath = fragPath.toStdString();
+        ShaderPlugin plugin;
+        plugin.id = baseName.toStdString();
+        plugin.name = baseName.toStdString();
+        plugin.description = "No description";
+        plugin.filePath = pluginPath.toStdString();
 
-            QString relDir = dir.relativeFilePath(fileInfo.absolutePath());
-            if (relDir != "." && !relDir.isEmpty()) {
-                plugin.category = relDir.toStdString();
-            }
-
-            while (!in.atEnd()) {
-                QString line = in.readLine().trimmed();
-                if (line.startsWith("// @name ")) {
-                    plugin.name = line.mid(9).trimmed().toStdString();
-                } else if (line.startsWith("// @category ")) {
-                    plugin.category = line.mid(13).trimmed().toStdString();
-                } else if (line.startsWith("// @desc ")) {
-                    plugin.description = line.mid(9).trimmed().toStdString();
-                } else if (line.startsWith("// @passes ")) {
-                    plugin.passes = std::clamp(line.mid(11).trimmed().toInt(), 1, 8);
-                } else if (line == "// @lut") {
-                    plugin.usesLut = true;
-                } else if (line.startsWith("// @param ")) {
-                    QStringList parts = line.mid(10).trimmed().split(" ", Qt::SkipEmptyParts);
-                    bool isBool = (!parts.isEmpty() && parts.last() == "bool");
-                    int numOffset = isBool ? 1 : 0;
-                    int n = parts.size();
-                    if (n >= 4 + numOffset) {
-                        ShaderParameter param;
-                        param.name = parts[0].toStdString();
-                        param.defaultVal = parts[n - 1 - numOffset].toDouble();
-                        param.maxVal = parts[n - 2 - numOffset].toDouble();
-                        param.minVal = parts[n - 3 - numOffset].toDouble();
-                        param.currentVal = param.defaultVal;
-                        param.curve = AnimationCurve(param.defaultVal);
-                        param.isBool = isBool;
-                        QString label;
-                        for (int i = 1; i < n - 3 - numOffset; ++i) {
-                            if (i > 1) label += " ";
-                            label += parts[i];
-                        }
-                        if (label.isEmpty()) label = parts[0];
-                        param.label = label.toStdString();
-                        plugin.parameters.push_back(param);
-                    }
-                }
-            }
-            const QDateTime modified = fileInfo.lastModified();
-            auto existing = std::find_if(plugins.begin(), plugins.end(),
-                [&](const ShaderPlugin& p) { return p.id == plugin.id; });
-            if (existing == plugins.end()) {
-                chosenModified[plugin.id] = modified;
-                plugins.push_back(plugin);
-            } else if (modified > chosenModified[plugin.id]) {
-                qInfo().noquote() << "[Plugins] Duplicate plugin id" << QString::fromStdString(plugin.id)
-                                  << "- using" << dir.relativeFilePath(fragPath) << "(newer), ignoring"
-                                  << dir.relativeFilePath(QString::fromStdString(existing->fragmentShaderPath));
-                chosenModified[plugin.id] = modified;
-                *existing = plugin;
-            } else {
-                qInfo().noquote() << "[Plugins] Duplicate plugin id" << QString::fromStdString(plugin.id)
-                                  << "- using" << dir.relativeFilePath(QString::fromStdString(existing->fragmentShaderPath))
-                                  << ", ignoring" << dir.relativeFilePath(fragPath);
-            }
+        QString relDir = dir.relativeFilePath(fileInfo.absolutePath());
+        if (relDir != "." && !relDir.isEmpty()) {
+            plugin.category = relDir.toStdString();
         }
+
+        if (sandboxed) {
+            if (!SandboxPlugins::available()) {
+                ++sandboxedWithoutRuntime;
+                continue;
+            }
+            std::string header, error;
+            if (!SandboxPlugins::describe(plugin.filePath, header, error)) {
+                qWarning().noquote() << "[Plugins] Skipping" << dir.relativeFilePath(pluginPath) << "-"
+                                     << QString::fromStdString(error);
+                continue;
+            }
+            for (const QString& line : QString::fromStdString(header).split('\n')) readHeaderLine(plugin, line);
+            if (QString::fromStdString(plugin.category).startsWith("Transitions", Qt::CaseInsensitive)) {
+                qInfo().noquote() << "[Plugins] Ignoring" << dir.relativeFilePath(pluginPath)
+                                  << "- sandboxed plugins can only be effects";
+                continue;
+            }
+            plugin.sandboxed = true;
+            plugin.passes = 1;
+            plugin.usesLut = false;
+        } else {
+            QFile fragFile(pluginPath);
+            if (!fragFile.open(QIODevice::ReadOnly)) continue;
+            QTextStream in(&fragFile);
+            while (!in.atEnd()) readHeaderLine(plugin, in.readLine());
+        }
+
+        const QDateTime modified = fileInfo.lastModified();
+        auto existing = std::find_if(plugins.begin(), plugins.end(),
+            [&](const ShaderPlugin& p) { return p.id == plugin.id; });
+        if (existing == plugins.end()) {
+            chosenModified[plugin.id] = modified;
+            plugins.push_back(plugin);
+        } else if (modified > chosenModified[plugin.id]) {
+            qInfo().noquote() << "[Plugins] Duplicate plugin id" << QString::fromStdString(plugin.id)
+                              << "- using" << dir.relativeFilePath(pluginPath) << "(newer), ignoring"
+                              << dir.relativeFilePath(QString::fromStdString(existing->filePath));
+            chosenModified[plugin.id] = modified;
+            *existing = plugin;
+        } else {
+            qInfo().noquote() << "[Plugins] Duplicate plugin id" << QString::fromStdString(plugin.id)
+                              << "- using" << dir.relativeFilePath(QString::fromStdString(existing->filePath))
+                              << ", ignoring" << dir.relativeFilePath(pluginPath);
+        }
+    }
+    if (sandboxedWithoutRuntime > 0) {
+        qInfo().noquote() << "[Plugins] Skipping" << sandboxedWithoutRuntime
+                          << "sandboxed plugin(s): this build of Z has no WebAssembly runtime";
     }
 
     // codec-level transitions (no shader): listed like any other transition

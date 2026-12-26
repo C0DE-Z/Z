@@ -24,6 +24,37 @@ double distance(const QPointF& a, const QPointF& b) {
     return std::hypot(a.x() - b.x(), a.y() - b.y());
 }
 
+QSizeF fitted(const TransformOverlay::State& state, const QSizeF& view) {
+    const double w = std::max(1.0, view.width());
+    const double h = std::max(1.0, view.height());
+    double fitW = w;
+    double fitH = h;
+    // as the compositor: fitted keeping the picture's aspect, unless it is
+    // within 1% of the frame's
+    if (state.sourceAspect > 0.0) {
+        const double canvasAspect = w / h;
+        if (std::abs(state.sourceAspect - canvasAspect) > 0.01 * canvasAspect) {
+            if (state.sourceAspect > canvasAspect) {
+                fitH = w / state.sourceAspect;
+            } else {
+                fitW = h * state.sourceAspect;
+            }
+        }
+    }
+    return {fitW, fitH};
+}
+
+const char* dragName(TransformOverlay::Handle handle) {
+    switch (handle) {
+    case TransformOverlay::Handle::Move: return "Move clip";
+    case TransformOverlay::Handle::Scale: return "Scale clip";
+    case TransformOverlay::Handle::Rotate: return "Rotate clip";
+    case TransformOverlay::Handle::Anchor: return "Move anchor point";
+    case TransformOverlay::Handle::None: break;
+    }
+    return "";
+}
+
 } // namespace
 
 TransformOverlay::TransformOverlay(QWidget* preview) : QWidget(preview) {
@@ -59,7 +90,8 @@ void TransformOverlay::setActive(bool on) {
     if (!active) {
         if (drag != Handle::None) {
             drag = Handle::None;
-            emit editFinished();
+            if (editing) emit editFinished();
+            editing = false;
         }
         unsetCursor();
     }
@@ -68,23 +100,7 @@ void TransformOverlay::setActive(bool on) {
 }
 
 QSizeF TransformOverlay::fittedSize(const State& state) const {
-    const double w = std::max(1, width());
-    const double h = std::max(1, height());
-    double fitW = w;
-    double fitH = h;
-    // as the compositor: fitted keeping the picture's aspect, unless it is
-    // within 1% of the frame's
-    if (state.sourceAspect > 0.0) {
-        const double canvasAspect = w / h;
-        if (std::abs(state.sourceAspect - canvasAspect) > 0.01 * canvasAspect) {
-            if (state.sourceAspect > canvasAspect) {
-                fitH = w / state.sourceAspect;
-            } else {
-                fitW = h * state.sourceAspect;
-            }
-        }
-    }
-    return {fitW, fitH};
+    return fitted(state, QSizeF(width(), height()));
 }
 
 QSizeF TransformOverlay::fittedSize() const {
@@ -106,9 +122,13 @@ QPointF TransformOverlay::pictureToScreen(double u, double v) const {
 }
 
 QPointF TransformOverlay::screenToPicture(const QPointF& point, const State& state) const {
-    const QSizeF fit = fittedSize(state);
-    const double dx = point.x() - state.positionX * width();
-    const double dy = point.y() - state.positionY * height();
+    return pictureAt(state, QSizeF(width(), height()), point);
+}
+
+QPointF TransformOverlay::pictureAt(const State& state, const QSizeF& view, const QPointF& point) {
+    const QSizeF fit = fitted(state, view);
+    const double dx = point.x() - state.positionX * view.width();
+    const double dy = point.y() - state.positionY * view.height();
     const double angle = state.rotation * kPi / 180.0;
     const double c = std::cos(angle);
     const double s = std::sin(angle);
@@ -222,11 +242,10 @@ void TransformOverlay::mousePressEvent(QMouseEvent* event) {
         return;
     }
     drag = hit;
+    editing = false;
     handleUv = uv;
     pressPoint = event->position();
     pressed = current;
-    const char* names[] = {"", "Move clip", "Scale clip", "Rotate clip", "Move anchor point"};
-    emit editStarted(QString::fromLatin1(names[static_cast<int>(hit)]));
     event->accept();
 }
 
@@ -237,6 +256,14 @@ void TransformOverlay::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
     const QPointF m = event->position();
+    if (!editing) {
+        if (m == pressPoint) {
+            event->accept();
+            return;
+        }
+        editing = true;
+        emit editStarted(QString::fromLatin1(dragName(drag)));
+    }
     State next = pressed;
     const double w = std::max(1, width());
     const double h = std::max(1, height());
@@ -314,6 +341,20 @@ void TransformOverlay::mouseReleaseEvent(QMouseEvent* event) {
     }
     drag = Handle::None;
     updateCursor(event->position());
-    emit editFinished();
+    if (editing) emit editFinished();
+    editing = false;
+    event->accept();
+}
+
+void TransformOverlay::mouseDoubleClickEvent(QMouseEvent* event) {
+    // inside the box the preview underneath picks the clip, which may be a smaller one on top of this one
+    QPointF uv;
+    const Handle hit = event->button() == Qt::LeftButton ? hitTest(event->position(), &uv) : Handle::None;
+    if (hit == Handle::None || hit == Handle::Move) {
+        drag = Handle::None;
+        editing = false;
+        event->ignore();
+        return;
+    }
     event->accept();
 }

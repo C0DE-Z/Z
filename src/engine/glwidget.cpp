@@ -2,6 +2,7 @@
 #include "core/parallel.h"
 #include "engine/builtineffects.h"
 #include "engine/cpueffects.h"
+#include "engine/sandboxplugins.h"
 #include <QRegularExpression>
 #include "engine/lut.h"
 #include <QFileInfo>
@@ -2136,6 +2137,11 @@ void GLWidget::mouseDoubleClickEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
+    if (!m_editMask && event->button() == Qt::LeftButton && width() > 0 && height() > 0) {
+        emit pictureDoubleClicked(event->position());
+        event->accept();
+        return;
+    }
     if (!m_editMask || event->button() != Qt::LeftButton || width() <= 0 || height() <= 0) {
         QOpenGLWidget::mouseDoubleClickEvent(event);
         return;
@@ -2232,6 +2238,11 @@ void GLWidget::keyPressEvent(QKeyEvent* event) {
 void GLWidget::compileCustomPluginShader(ShaderPlugin& plugin) {
     if (plugin.compileAttempted) return;
     plugin.compileAttempted = true;
+    if (plugin.sandboxed) {
+        // nothing to compile here, the library already loaded the module
+        plugin.isCompiled = SandboxPlugins::failure(plugin.filePath).empty();
+        return;
+    }
 
     auto program = std::make_unique<QOpenGLShaderProgram>();
     if (!program->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource)) {
@@ -2239,7 +2250,7 @@ void GLWidget::compileCustomPluginShader(ShaderPlugin& plugin) {
                    << program->log();
         return;
     }
-    QFile file(QString::fromStdString(plugin.fragmentShaderPath));
+    QFile file(QString::fromStdString(plugin.filePath));
     if (file.open(QIODevice::ReadOnly)) {
         QString fragSource = file.readAll();
         // keep saved parameter names while avoiding a reserved glsl identifier
@@ -2252,7 +2263,7 @@ void GLWidget::compileCustomPluginShader(ShaderPlugin& plugin) {
             return;
         }
     } else {
-        qWarning() << "Failed to open developer plugin fragment shader:" << QString::fromStdString(plugin.fragmentShaderPath);
+        qWarning() << "Failed to open developer plugin fragment shader:" << QString::fromStdString(plugin.filePath);
         return;
     }
     if (program->link()) {
@@ -2264,6 +2275,71 @@ void GLWidget::compileCustomPluginShader(ShaderPlugin& plugin) {
         qWarning() << "Failed to link developer plugin shader:" << QString::fromStdString(plugin.name)
                    << program->log();
     }
+}
+
+// the picture so far goes through a sandboxed plugin on the cpu and comes back
+// as a texture. same place in the stack as a shader, masks apply afterwards
+GLuint GLWidget::runSandboxEffect(const AppliedEffect& effect, const ShaderPlugin& plugin, GLuint sourceTex,
+                                  QOpenGLFramebufferObject* target, int w, int h) {
+    if (!target || !passthroughShader || !passthroughShader->isLinked() || w <= 0 || h <= 0) return sourceTex;
+    target->bind();
+    glViewport(0, 0, w, h);
+    passthroughShader->bind();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, sourceTex);
+    passthroughShader->setUniformValue("videoTexture", 0);
+    renderQuad();
+    passthroughShader->release();
+
+    m_sandboxPixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    GLint packBuffer = 0;
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, m_sandboxPixels.data());
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(packBuffer));
+
+    // parameters go by their order in the plugin's header
+    std::vector<float> values;
+    values.reserve(plugin.parameters.size());
+    for (const auto& declared : plugin.parameters) {
+        double value = declared.defaultVal;
+        for (const auto& param : effect.parameters) {
+            if (param.name != declared.name) continue;
+            value = param.curve.getKeyframes().empty() ? param.currentVal : param.curve.evaluate(m_time);
+            break;
+        }
+        values.push_back(static_cast<float>(value));
+    }
+    SandboxPlugins::Frame frame;
+    frame.rgba = m_sandboxPixels.data();
+    frame.width = w;
+    frame.height = h;
+    frame.bottomUp = true;
+    // preview and export each keep their own copy of a plugin's state
+    const std::string key = (effect.instanceId.empty() ? effect.pluginId : effect.instanceId) +
+                            (exportTargetsActive ? "/export" : "/preview");
+    std::string error;
+    const bool changed = SandboxPlugins::process(plugin.filePath, key, frame, values, m_time,
+                                                 exportTargetsActive ? 15000 : 1000, &error);
+    if (!changed) {
+        target->release();
+        if (!error.empty()) {
+            emit sandboxPluginStopped(QStringLiteral("%1 was switched off: it %2. Effects > Reload Plugins tries it again.")
+                .arg(QString::fromStdString(plugin.name), QString::fromStdString(error)));
+        }
+        return sourceTex;
+    }
+    GLint unpackBuffer = 0;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuffer);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glBindTexture(GL_TEXTURE_2D, target->texture());
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, m_sandboxPixels.data());
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpackBuffer));
+    target->release();
+    return target->texture();
 }
 
 GLint GLWidget::uniformLocation(GLuint program, const char* name) {
@@ -2675,7 +2751,7 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
         ShaderPlugin* plugin = PluginManager::instance().findPlugin(eff.pluginId);
         if (plugin) {
             compileCustomPluginShader(*plugin);
-            if (plugin->isCompiled && plugin->shaderProgram > 0) {
+            if (plugin->isCompiled && (plugin->shaderProgram > 0 || plugin->sandboxed)) {
                 // layer masks use timeline time; clip masks use content time
                 const bool layerEffect = static_cast<size_t>(&eff - activeEffects.data()) >= m_layerEffectStart;
                 const auto effectMaskUses = MaskGenerator::effectUses(layerEffect ? m_layerMasks : m_clipMasks,
@@ -2706,8 +2782,11 @@ GLuint GLWidget::renderLayerChain(int w, int h) {
 
                 const GLuint sourceTex = currentTex;
                 // videoTexture is the previous pass; originalTexture stays fixed across passes
-                const int passes = std::clamp(plugin->passes, 1, 8);
+                const int passes = plugin->sandboxed ? 0 : std::clamp(plugin->passes, 1, 8);
                 bool pluginAppliesMask = false;
+                if (plugin->sandboxed) {
+                    currentTex = runSandboxEffect(eff, *plugin, sourceTex, pickScratchFbo(sourceTex), w, h);
+                }
                 for (int pass = 0; pass < passes; ++pass) {
                 writeFbo = pickScratchFbo(sourceTex, pass > 0 ? currentTex : 0);
                 writeFbo->bind();

@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "ui/dialoglayout.h"
+#include "ui/preferencesdialog.h"
 #include "media/mediaimporter.h"
 #include "core/appstate.h"
 #include "core/shortcutmanager.h"
@@ -145,20 +146,26 @@ bool MainWindow::refreshMediaMetadata() {
     bool changed = false;
     auto& engine = VideoEngine::instance();
     for (auto& item : Project::instance().media()) {
+        if (!engine.isLoaded(item.id) || offlineMedia.contains(item.filePath)) continue;
         int width = 0;
         int height = 0;
-        if (!engine.getVideoSize(item.id, width, height)) continue; // not loaded
-        if (offlineMedia.contains(item.filePath)) continue;
-        const double duration = engine.getDuration(item.id);
-        const double fps = engine.getFps(item.id);
+        engine.getVideoSize(item.id, width, height);
+        const bool video = engine.hasVideoStream(item.id);
+        const bool still = engine.isStill(item.id);
+        // a picture keeps the length it was placed with; the file itself has none
+        const double duration = still ? (item.still && item.duration > 0.0 ? item.duration : PreferencesDialog::getStillImageSeconds())
+                                      : engine.getDuration(item.id);
+        const double fps = video && !still ? engine.getFps(item.id) : 0.0;
         const bool audio = engine.hasAudioStream(item.id);
         if (std::abs(item.duration - duration) > 1e-6 || item.width != width || item.height != height ||
-            std::abs(item.fps - fps) > 1e-6 || item.hasAudio != audio) {
+            std::abs(item.fps - fps) > 1e-6 || item.hasAudio != audio || item.hasVideo != video || item.still != still) {
             item.duration = std::max(0.0, duration);
             item.width = width;
             item.height = height;
             item.fps = std::max(0.0, fps);
             item.hasAudio = audio;
+            item.hasVideo = video;
+            item.still = still;
             changed = true;
         }
     }
@@ -295,13 +302,15 @@ void MainWindow::refreshProjectPanel() {
         QStringList details;
         if (entry.offline) details << "Offline";
         const double fps = item.fps > 0.0 ? item.fps : 30.0;
-        if (item.duration > 0.0) details << Timecode::format(item.duration, fps, timecodeFormat);
+        if (item.still) details << "Still";
+        else if (item.duration > 0.0) details << Timecode::format(item.duration, fps, timecodeFormat);
         if (item.width > 0) details << QString("%1x%2").arg(item.width).arg(item.height);
         if (item.fps > 0.0) details << QString("%1 fps").arg(item.fps, 0, 'g', 4);
-        details << (item.hasAudio ? "A+V" : "V");
+        details << (!item.hasVideo ? "Audio" : item.hasAudio ? "A+V" : "V");
         if (!entry.used) details << "unused";
         entry.details = details.join(QStringLiteral(" · "));
-        entry.thumbnailTime = item.duration > 0.0 ? std::min(item.duration * 0.25, 2.0) : 0.0;
+        entry.audioOnly = !item.hasVideo;
+        entry.thumbnailTime = item.still ? 0.0 : item.duration > 0.0 ? std::min(item.duration * 0.25, 2.0) : 0.0;
         entry.tooltip = QString("%1\n%2\n%3").arg(entry.name, QDir::toNativeSeparators(entry.filePath), entry.details);
         if (entry.offline) entry.tooltip += "\nRestore the original file, then double-click to retry.";
         entries.push_back(std::move(entry));
@@ -331,16 +340,13 @@ bool MainWindow::ensureMediaLoaded(const std::string& id) {
     if (!item || item->filePath.empty()) return false;
     const QFileInfo source(QString::fromStdString(item->filePath));
     auto& engine = VideoEngine::instance();
-    int width = 0;
-    int height = 0;
     bool available = false;
     if (source.isFile() && source.isReadable()) {
-        if (!offlineMedia.contains(item->filePath) && engine.getVideoSize(id, width, height)) return true;
+        if (!offlineMedia.contains(item->filePath) && engine.isLoaded(id)) return true;
         QApplication::setOverrideCursor(Qt::WaitCursor);
         const auto resetCursor = qScopeGuard([] { QApplication::restoreOverrideCursor(); });
         try {
-            available = engine.loadVideo(id, item->filePath, item->datamoshProxyPath) &&
-                        engine.getVideoSize(id, width, height);
+            available = engine.loadVideo(id, item->filePath, item->datamoshProxyPath) && engine.isLoaded(id);
         } catch (const std::exception& error) {
             qWarning() << "Could not load source" << source.filePath() << error.what();
         }
@@ -494,7 +500,8 @@ bool MainWindow::placeMedia(const std::string& mediaId, double in, double out, i
     }
     if (refreshMediaMetadata()) refreshProjectPanel();
     item = Project::instance().findMedia(mediaId);
-    const double duration = item->duration > 0.0 ? item->duration : std::max(out, 0.0);
+    const double duration = item->duration > 0.0 ? item->duration
+                          : item->still ? PreferencesDialog::getStillImageSeconds() : std::max(out, 0.0);
     if (out < 0.0) out = duration; // to the end of the media
     in = std::clamp(in, 0.0, duration);
     out = std::clamp(out, 0.0, duration);

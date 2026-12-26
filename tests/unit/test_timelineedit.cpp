@@ -817,6 +817,22 @@ int main(int argc, char** argv) {
         check(r.ok && near(clipById(tracks, "v2")->sourceStart, 8.0), "slip stops at the end of the media");
     }
     {
+        // a still has no media limit either way: its edges trim past the in-point and the 5 s it was placed with
+        const auto still = [](const ProjectClip&) { return kStillMedia; };
+        auto tracks = sample(); // v2 [5,7) shows the picture from source 0
+        auto r = trimClips(tracks, {"v2"}, TrimEdge::Left, -3.0, still);
+        const ProjectClip* v2 = clipById(tracks, "v2");
+        check(r.ok && near(r.appliedDelta, -3.0) && near(v2->timelineStart, 2.0) && near(v2->sourceDuration, 5.0) &&
+              near(v2->sourceStart, -3.0), "a still's left edge extends past its in-point");
+        r = trimClips(tracks, {"v2"}, TrimEdge::Right, 40.0, still);
+        check(r.ok && near(clipById(tracks, "v2")->sourceDuration, 45.0), "a still's right edge extends without a limit");
+        r = slipClips(tracks, {"v2"}, -25.0, still);
+        check(r.ok && near(r.appliedDelta, -25.0), "a still slips freely");
+        auto video = sample();
+        r = trimClips(video, {"v2"}, TrimEdge::Left, -3.0, media10);
+        check(r.ok && near(clipById(video, "v2")->sourceStart, 0.0), "footage still stops at its first frame");
+    }
+    {
         // slide: v2 moves between v1 and v3; they absorb the change
         auto tracks = sample();
         tracks[0].clips[1].timelineStart = 4.0;               // v1 [0,4) | v2 [4,6) | v3 [6,9)

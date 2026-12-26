@@ -40,6 +40,7 @@ command -v windeployqt6.exe > /dev/null || fail "windeployqt6.exe is not on PATH
 [[ -d "$repo/plugins" ]] || fail "the shader library is missing from $repo/plugins"
 shaders=$(find "$repo/plugins" -type f -name '*.frag' | wc -l)
 (( shaders > 0 )) || fail "no shaders found under $repo/plugins"
+modules=$(find "$repo/plugins" -type f -name '*.wasm' | wc -l)
 
 cp "$exe" "$out/z.exe"
 runtime_dir=$(dirname "$exe")
@@ -109,5 +110,7 @@ for item in z.exe ffmpeg.exe LICENSE.txt platforms/qwindows.dll; do
 done
 staged=$(find "$out/plugins" -type f -name '*.frag' | wc -l)
 (( staged == shaders )) || fail "staged $staged of $shaders shaders"
+staged_modules=$(find "$out/plugins" -type f -name '*.wasm' | wc -l)
+(( staged_modules == modules )) || fail "staged $staged_modules of $modules sandboxed plugins"
 
-echo "Windows package staged in $out ($staged shaders, $bundled bundled libraries)"
+echo "Windows package staged in $out ($staged shaders, $staged_modules sandboxed plugins, $bundled bundled libraries)"

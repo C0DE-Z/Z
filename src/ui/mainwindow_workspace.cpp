@@ -69,7 +69,7 @@ public:
         auto* layout = new QVBoxLayout(card);
         layout->setContentsMargins(18, 20, 18, 20);
         layout->setSpacing(6);
-        title = new QLabel("Drop videos here", card);
+        title = new QLabel("Drop media here", card);
         title->setProperty("zRole", "welcome");
         layout->addWidget(title, 0, Qt::AlignHCenter);
         detail = new QLabel("Clips are added in order on the timeline.", card);
@@ -80,7 +80,7 @@ public:
         auto* buttons = new QHBoxLayout();
         buttons->setSpacing(8);
         buttons->addStretch();
-        importVideo = new QPushButton("Import videos", card);
+        importVideo = new QPushButton("Import media", card);
         importVideo->setObjectName("startImport");
         importVideo->setProperty("zRole", "primary");
         buttons->addWidget(importVideo);
@@ -111,7 +111,7 @@ protected:
 
     void dragEnterEvent(QDragEnterEvent* event) override {
         const QMimeData* data = event->mimeData();
-        if (!data->hasFormat(MediaPool::kMediaMime) && MediaPool::droppedVideos(data).isEmpty()) return;
+        if (!data->hasFormat(MediaPool::kMediaMime) && MediaPool::droppedMedia(data).isEmpty()) return;
         highlight(true);
         event->acceptProposedAction();
     }
@@ -129,7 +129,7 @@ protected:
             event->acceptProposedAction();
             placeItem(id);
         } else {
-            const auto paths = MediaPool::droppedVideos(data);
+            const auto paths = MediaPool::droppedMedia(data);
             if (paths.isEmpty()) return;
             event->acceptProposedAction();
             importFiles(paths);
@@ -142,7 +142,7 @@ private:
     QLabel* detail;
 
     void highlight(bool on) {
-        title->setText(on ? "Release to add to timeline" : "Drop videos here");
+        title->setText(on ? "Release to add to timeline" : "Drop media here");
         card->setProperty("dragging", on);
         card->style()->unpolish(card);
         card->style()->polish(card);
@@ -153,7 +153,7 @@ private:
 
 QWidget* MainWindow::createStartSurface() {
     auto* surface = new StartSurface(centralWidget());
-    bindShortcutTooltip(surface->importVideo, "Import videos in order on the timeline", "file.import");
+    bindShortcutTooltip(surface->importVideo, "Import videos, pictures, GIFs or audio in order on the timeline", "file.import");
     bindShortcutTooltip(surface->openProject, "Open a saved Z project", "file.open_project");
     connect(surface->importVideo, &QPushButton::clicked, importAct, &QAction::trigger);
     connect(surface->openProject, &QPushButton::clicked, openAct, &QAction::trigger);
@@ -435,7 +435,7 @@ void MainWindow::showQuickStart() {
         layout->addWidget(key, row, 2, Qt::AlignTop | Qt::AlignRight);
         ++row;
     };
-    step("Import", "Drop videos on the empty monitor or timeline. Select several to add them in order.", "file.import");
+    step("Import", "Drop videos, pictures, GIFs or audio on the empty monitor or timeline. Select several to add them in order.", "file.import");
     step("Play / pause", "Click the ruler to choose a frame. Drag along it to scrub.", "playback.toggle");
     step("Select", "Drag a clip to move it, an edge to trim, or Alt-drag to copy. Higher video tracks appear in front.", "tool.selection");
     step("Split", "Split the selected clip at the playhead. Linked sound follows the picture.", "edit.cut_clip");

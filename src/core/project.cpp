@@ -776,6 +776,7 @@ void Project::fromJson(const QJsonObject& root) {
         item.height = std::max(0, obj.value("height").toInt(0));
         item.hasVideo = obj.value("video").toBool(true);
         item.hasAudio = obj.value("audio").toBool(false);
+        item.still = obj.value("still").toBool(false);
         item.markIn = finite(obj.value("in").toDouble(-1.0), -1.0);
         item.markOut = finite(obj.value("out").toDouble(-1.0), -1.0);
         if (item.markIn < 0.0) item.markIn = -1.0;
@@ -1045,6 +1046,7 @@ QJsonObject Project::toJson() const {
             }
             if (!item.hasVideo) obj["video"] = false;
             if (item.hasAudio) obj["audio"] = true;
+            if (item.still) obj["still"] = true;
             if (item.markIn >= 0.0) obj["in"] = item.markIn;
             if (item.markOut >= 0.0) obj["out"] = item.markOut;
             if (!item.label.empty()) obj["label"] = QString::fromStdString(item.label);

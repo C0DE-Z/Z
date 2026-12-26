@@ -1424,9 +1424,7 @@ void MainWindow::createDocks() {
     connect(timelinePanel, &Timeline::trimRequested, this, [this](double delta) {
         if (!selectionDragActive) return;
         std::vector<TimelineTrack> trimmed = dragBaseTracks;
-        const auto media = [](const ProjectClip& clip) {
-            return VideoEngine::instance().getDuration(clip.mediaId.empty() ? clip.id : clip.mediaId);
-        };
+        const auto media = &MainWindow::trimLength;
         const auto edge = trimLeftEdge ? TimelineEdit::TrimEdge::Left : TimelineEdit::TrimEdge::Right;
         TimelineEdit::TrimResult result;
         const double frame = frameDuration();

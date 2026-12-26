@@ -82,7 +82,7 @@ void ShortcutManager::initialize() {
         {"edit.preferences", "Edit", "Preferences", "Ctrl+,", "Ctrl+,"},
 
         {"file.new_project", "File", "New Project", "Ctrl+N", "Ctrl+N"},
-        {"file.import", "File", "Import Videos", "Ctrl+I", "Ctrl+I"},
+        {"file.import", "File", "Import Media", "Ctrl+I", "Ctrl+I"},
         {"file.open_project", "File", "Open Project", "Ctrl+O", "Ctrl+O"},
         {"file.save_project", "File", "Save Project", "Ctrl+S", "Ctrl+S"},
         {"file.export_video", "File", "Export Video", "Ctrl+E", "Ctrl+E"},

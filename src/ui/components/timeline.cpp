@@ -1,6 +1,7 @@
 #include "timeline.h"
 #include "ui/vector_icons.h"
 #include "mediapool.h"
+#include "media/mediatypes.h"
 #include "core/project.h"
 #include "core/appstate.h"
 #include "core/audiotransitions.h"
@@ -1837,8 +1838,8 @@ void Timeline::paintContents(QPainter& painter, const QRect& exposed, const std:
         hint.setPixelSize(std::max(12, ThemeManager::instance().current().fontSize));
         painter.setFont(hint);
         const auto key = ShortcutManager::instance().displayText("file.import");
-        const auto message = key.isEmpty() ? QString("Drop videos here or choose File > Import")
-                                           : QString("Drop videos here or press %1 to import").arg(key);
+        const auto message = key.isEmpty() ? QString("Drop media here or choose File > Import")
+                                           : QString("Drop media here or press %1 to import").arg(key);
         if (well.isValid()) {
             painter.drawText(well, Qt::AlignCenter, painter.fontMetrics().elidedText(message, Qt::ElideRight, well.width()));
         }
@@ -4815,12 +4816,19 @@ void Timeline::endMediaDrag() {
 
 void Timeline::dragEnterEvent(QDragEnterEvent* event) {
     const QMimeData* data = event->mimeData();
-    fileDropCount = MediaPool::droppedVideos(data).size();
+    fileDropCount = MediaPool::droppedMedia(data).size();
     if (data->hasUrls() && !fileDropCount) return;
     if (fileDropCount || data->hasFormat(MediaPool::kMediaMime)) {
         const auto* item = fileDropCount ? nullptr : Project::instance().findMedia(data->data(MediaPool::kMediaMime).toStdString());
         dropVideo = !item || item->hasVideo;
         dropAudio = item && item->hasAudio;
+        if (fileDropCount) {
+            // sound files land on audio tracks, everything else on video tracks
+            const auto paths = MediaPool::droppedMedia(data);
+            const auto sound = [](const QString& path) { return MediaTypes::audioSuffixes().contains(QFileInfo(path).suffix().toLower()); };
+            dropAudio = std::any_of(paths.begin(), paths.end(), sound);
+            dropVideo = !std::all_of(paths.begin(), paths.end(), sound);
+        }
         updateMediaDrag(event->position().toPoint(), event->modifiers());
         event->acceptProposedAction();
     } else if (data->hasText() || data->hasFormat("application/x-qabstractitemmodeldatalist")) {
@@ -4868,7 +4876,7 @@ void Timeline::dropEvent(QDropEvent* event) {
     }
 
     if (event->mimeData()->hasUrls()) {
-        const auto paths = MediaPool::droppedVideos(event->mimeData());
+        const auto paths = MediaPool::droppedMedia(event->mimeData());
         if (!paths.isEmpty()) {
             event->acceptProposedAction();
             emit filesDropped(trackIndex, dropTime, paths);

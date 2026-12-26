@@ -1,6 +1,3 @@
-# distributed builds must not assume the ci runner's cpu features
-option(Z_NATIVE_CPU "Optimize for the build machine's CPU (binaries are not portable)" OFF)
-
 if(MSVC)
     target_compile_options(${PROJECT_NAME} PRIVATE
         /W4

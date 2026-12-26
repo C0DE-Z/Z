@@ -71,6 +71,7 @@ jobs:
     name: Build Binary for ${{ matrix.platform }}
     needs: version
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -125,19 +126,25 @@ jobs:
             mingw-w64-ucrt-x86_64-opencv
             mingw-w64-ucrt-x86_64-portaudio
             mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libwasmtime
             zip
+
+      # the runtime for sandboxed c++ plugins, pinned and checked, linked statically
+      - name: Fetch wasmtime (Linux / macOS)
+        if: matrix.platform != 'windows'
+        run: echo "WASMTIME_CMAKE_ARGS=$(bash installer/fetch-wasmtime.sh "$RUNNER_TEMP/wasmtime")" >> "$GITHUB_ENV"
 
       - name: Build Executable (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_REQUIRE_SANDBOX_PLUGINS=ON $WASMTIME_CMAKE_ARGS -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
           cmake --build build --config Release --target z
 
       - name: Build Executable (Windows)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_REQUIRE_SANDBOX_PLUGINS=ON -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
           cmake --build build --config Release --target z
 
       - name: Verify portable CPU instructions
@@ -154,6 +161,7 @@ jobs:
 
       - name: Verify startup without OpenGL
         if: matrix.platform == 'windows'
+        timeout-minutes: 5
         shell: msys2 {0}
         run: |
           exe="$PWD/build/bin/z.exe"
@@ -180,6 +188,7 @@ jobs:
 
       - name: Verify extracted Windows ZIP without MSYS2 on PATH
         if: matrix.platform == 'windows'
+        timeout-minutes: 5
         shell: powershell
         run: |
           $package = Join-Path $env:RUNNER_TEMP 'z-zip-package'
@@ -202,6 +211,7 @@ jobs:
 
       - name: Verify installed Windows package
         if: matrix.platform == 'windows'
+        timeout-minutes: 10
         shell: powershell
         run: |
           $package = Join-Path $env:RUNNER_TEMP 'z-installed'
@@ -218,16 +228,20 @@ jobs:
           cmake --install build --prefix release_pkg
           test -x release_pkg/bin/z
           test -f release_pkg/share/licenses/z/LICENSE
-          expected=$(find plugins -type f -name '*.frag' | wc -l)
-          staged=$(find release_pkg/share/z/plugins -type f -name '*.frag' | wc -l)
-          if [[ "$staged" -ne "$expected" || "$expected" -eq 0 ]]; then
-            echo "Staged $staged of $expected shaders."
-            exit 1
-          fi
+          test -f release_pkg/share/licenses/z/wasmtime-LICENSE
+          for kind in frag wasm; do
+            expected=$(find plugins -type f -name "*.$kind" | wc -l)
+            staged=$(find release_pkg/share/z/plugins -type f -name "*.$kind" | wc -l)
+            if [[ "$staged" -ne "$expected" || "$expected" -eq 0 ]]; then
+              echo "Staged $staged of $expected .$kind plugins."
+              exit 1
+            fi
+          done
           tar -czf Z-VideoEditor-Linux-x64.tar.gz -C release_pkg .
 
       - name: Verify extracted Linux package
         if: matrix.platform == 'linux'
+        timeout-minutes: 5
         run: |
           package="$RUNNER_TEMP/z-linux-package"
           mkdir -p "$package"
@@ -242,17 +256,21 @@ jobs:
           app=release_pkg/z.app
           test -x "$app/Contents/MacOS/z"
           test -f "$app/Contents/Resources/LICENSE"
-          expected=$(find plugins -type f -name '*.frag' | wc -l)
-          staged=$(find "$app/Contents/Resources/plugins" -type f -name '*.frag' | wc -l)
-          if [[ "$staged" -ne "$expected" || "$expected" -eq 0 ]]; then
-            echo "Staged $staged of $expected shaders."
-            exit 1
-          fi
+          test -f "$app/Contents/Resources/licenses/wasmtime-LICENSE"
+          for kind in frag wasm; do
+            expected=$(find plugins -type f -name "*.$kind" | wc -l)
+            staged=$(find "$app/Contents/Resources/plugins" -type f -name "*.$kind" | wc -l)
+            if [[ "$staged" -ne "$expected" || "$expected" -eq 0 ]]; then
+              echo "Staged $staged of $expected .$kind plugins."
+              exit 1
+            fi
+          done
           # -y keeps symlinks inside the bundle as symlinks
           cd release_pkg && zip -qry ../Z-VideoEditor-macOS.zip .
 
       - name: Verify extracted macOS package
         if: matrix.platform == 'macos'
+        timeout-minutes: 5
         run: |
           package="$RUNNER_TEMP/z-macos-package"
           mkdir -p "$package"

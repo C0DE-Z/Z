@@ -70,12 +70,14 @@ bool activeTransitionAt(const TimelineTrack& track, double time, const ProjectTr
 } // namespace
 
 void MainWindow::refreshAutoSequenceSize() {
-    // generated clips follow the sequence size and cannot define it
+    // generated clips, photos and gifs follow the sequence size and cannot define it.
+    // a phone photo would otherwise make a 4032x3024 sequence at a made up 25 fps
     const ProjectClip* first = nullptr;
+    auto& engine = VideoEngine::instance();
     for (const auto& track : Project::instance().getTracks()) {
         if (track.type == TimelineTrackType::Audio) continue;
         for (const auto& clip : track.clips) {
-            if (!clip.generator.empty()) continue;
+            if (!clip.generator.empty() || engine.isPicture(clipKeyOf(clip))) continue;
             if (!first || clip.timelineStart < first->timelineStart - 1e-9) first = &clip;
         }
     }
@@ -770,6 +772,10 @@ void MainWindow::createEffectControlsPanel(QDockWidget* tabWith) {
     effectControlsDock = dock;
     // the clip's box in the program monitor (on while effect controls shows)
     transformOverlay = new TransformOverlay(glWidget);
+    connect(glWidget, &GLWidget::pictureDoubleClicked, this, &MainWindow::selectClipInProgramMonitor);
+    connect(glWidget, &GLWidget::sandboxPluginStopped, this, [this](const QString& message) {
+        statusBar()->showMessage(message, 10000);
+    });
     connect(transformOverlay, &TransformOverlay::editStarted, this, &MainWindow::onDirectEditStarted);
     connect(transformOverlay, &TransformOverlay::edited, this, &MainWindow::onDirectEdited);
     connect(transformOverlay, &TransformOverlay::editFinished, this, [this] {
@@ -871,23 +877,71 @@ void MainWindow::updateTransformOverlay() {
                       clip->generator != Generators::kAdjustment && currentPlayhead >= clip->timelineStart - 1e-9 &&
                       currentPlayhead < clip->timelineStart + clip->sourceDuration - 1e-9 && glWidget &&
                       !glWidget->activeEditMask() && !glWidget->isDrawingMask();
-    if (show) {
-        const double content = std::clamp(clip->contentAtTimeline(currentPlayhead), 0.0, std::max(0.0, clip->sourceSpan()));
-        const ClipTransform::Sample sample = clip->transform.sample(content);
-        TransformOverlay::State state;
-        state.positionX = sample.positionX;
-        state.positionY = sample.positionY;
-        state.scaleX = sample.scaleX;
-        state.scaleY = sample.scaleY;
-        state.rotation = sample.rotation;
-        state.anchorX = sample.anchorX;
-        state.anchorY = sample.anchorY;
-        const QSize source = clipSourceSize(*clip);
-        state.sourceAspect = source.isValid() && source.height() > 0 ? static_cast<double>(source.width()) / source.height() : 0.0;
-        state.uniformScale = clip->transform.uniformScale;
-        transformOverlay->setState(state);
-    }
+    if (show) transformOverlay->setState(overlayStateOf(*clip));
     transformOverlay->setActive(show);
+}
+
+TransformOverlay::State MainWindow::overlayStateOf(const ProjectClip& clip) const {
+    const double content = std::clamp(clip.contentAtTimeline(currentPlayhead), 0.0, std::max(0.0, clip.sourceSpan()));
+    const ClipTransform::Sample sample = clip.transform.sample(content);
+    TransformOverlay::State state;
+    state.positionX = sample.positionX;
+    state.positionY = sample.positionY;
+    state.scaleX = sample.scaleX;
+    state.scaleY = sample.scaleY;
+    state.rotation = sample.rotation;
+    state.anchorX = sample.anchorX;
+    state.anchorY = sample.anchorY;
+    const QSize source = clipSourceSize(clip);
+    state.sourceAspect = source.isValid() && source.height() > 0 ? static_cast<double>(source.width()) / source.height() : 0.0;
+    state.uniformScale = clip.transform.uniformScale;
+    return state;
+}
+
+void MainWindow::selectClipInProgramMonitor(const QPointF& position) {
+    if (!glWidget || glWidget->width() <= 0 || glWidget->height() <= 0) return;
+    if (isPlaying) togglePlayback();
+    const auto& tracks = Project::instance().getTracks();
+    const QSizeF view(glWidget->width(), glWidget->height());
+    // the front track first: v2 covers v1
+    int foundTrack = -1;
+    int foundClip = -1;
+    for (int t = TrackLayout::videoCount(tracks) - 1; t >= 0 && foundTrack < 0; --t) {
+        const TimelineTrack& track = tracks[static_cast<size_t>(t)];
+        if (track.type != TimelineTrackType::Video || track.hidden) continue;
+        for (int c = 0; c < static_cast<int>(track.clips.size()); ++c) {
+            const ProjectClip& clip = track.clips[static_cast<size_t>(c)];
+            if (!clip.enabled || clip.generator == Generators::kAdjustment ||
+                currentPlayhead < clip.timelineStart - 1e-9 || currentPlayhead >= clip.timelineStart + clip.sourceDuration - 1e-9) continue;
+            const double content = std::clamp(clip.contentAtTimeline(currentPlayhead), 0.0, std::max(0.0, clip.sourceSpan()));
+            if (clip.transform.sample(content).opacity <= 0.0) continue;
+            const QPointF uv = TransformOverlay::pictureAt(overlayStateOf(clip), view, position);
+            if (uv.x() >= 0.0 && uv.x() <= 1.0 && uv.y() >= 0.0 && uv.y() <= 1.0) {
+                foundTrack = t;
+                foundClip = c;
+                break;
+            }
+        }
+    }
+    if (foundTrack < 0) {
+        statusBar()->showMessage("No clip there at the playhead.", 2500);
+        return;
+    }
+    const TimelineTrack& track = tracks[static_cast<size_t>(foundTrack)];
+    const QString name = QString::fromStdString(track.clips[static_cast<size_t>(foundClip)].name);
+    selectClip(foundTrack, foundClip);
+    // the box lives with effect controls, so bring that up with it
+    if (effectControlsDock) {
+        effectControlsDock->show();
+        effectControlsDock->raise();
+    }
+    if (motionPanel && !motionPanel->directManipulationOn()) motionPanel->setDirectManipulation(true);
+    refreshMotionPanel();
+    if (track.locked) {
+        statusBar()->showMessage(QString("%1 is on a locked track. Unlock %2 to move it.").arg(name, QString::fromStdString(track.name)), 4000);
+    } else {
+        statusBar()->showMessage(QString("%1 selected. Drag it to move, drag a handle to resize or rotate.").arg(name), 4000);
+    }
 }
 
 void MainWindow::onDirectEditStarted(const QString& what) {

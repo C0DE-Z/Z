@@ -128,11 +128,8 @@ bool MainWindow::switchProject(const QString& path) {
                             try {
                                 // loadVideo opens and validates the file itself
                                 // (a separate probe opened every file once more)
-                                int videoWidth = 0;
-                                int videoHeight = 0;
                                 loaded = QFileInfo::exists(QString::fromStdString(path)) &&
-                                    VideoEngine::instance().loadVideo(mediaId, path, proxy) &&
-                                    VideoEngine::instance().getVideoSize(mediaId, videoWidth, videoHeight);
+                                    VideoEngine::instance().loadVideo(mediaId, path, proxy);
                             } catch (const std::exception& error) {
                                 qWarning() << "Could not load project media" << QString::fromStdString(path) << error.what();
                             }
@@ -265,7 +262,7 @@ bool MainWindow::switchProject(const QString& path) {
                     first->setFocus(Qt::ShortcutFocusReason);
                 }
             }
-            statusBar()->showMessage(blank ? QStringLiteral("New project. Drop videos to start.")
+            statusBar()->showMessage(blank ? QStringLiteral("New project. Drop videos, pictures or audio to start.")
                                            : QString("Project '%1' opened.").arg(QFileInfo(path).fileName()), 3000);
             updateStatusBar();
             opened = true;

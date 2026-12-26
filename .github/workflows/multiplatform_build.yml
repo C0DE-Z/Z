@@ -15,6 +15,8 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    # a normal run takes 10 to 20 minutes, a hung one used to burn six hours
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -26,10 +28,8 @@ jobs:
             os: ubuntu-latest
             platform: linux
             cxx: g++
-          - name: Linux (Clang)
-            os: ubuntu-latest
-            platform: linux
-            cxx: clang++
+          # homebrew's qt is built against libc++ so apple clang is the only
+          # compiler that links against it here
           - name: macOS (Apple Clang)
             os: macos-latest
             platform: macos
@@ -49,7 +49,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential clang cmake ninja-build pkg-config \
+            build-essential cmake ninja-build pkg-config \
             qt6-base-dev qt6-declarative-dev libgl1-mesa-dev \
             libavformat-dev libavcodec-dev libavutil-dev \
             libswscale-dev libswresample-dev ffmpeg \
@@ -76,40 +76,52 @@ jobs:
             mingw-w64-ucrt-x86_64-opencv
             mingw-w64-ucrt-x86_64-portaudio
             mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libwasmtime
+
+      # the runtime for sandboxed c++ plugins, pinned and checked, linked statically
+      - name: Fetch wasmtime (Linux / macOS)
+        if: matrix.platform != 'windows'
+        run: echo "WASMTIME_CMAKE_ARGS=$(bash installer/fetch-wasmtime.sh "$RUNNER_TEMP/wasmtime")" >> "$GITHUB_ENV"
 
       - name: Configure and Build (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DZ_REQUIRE_SANDBOX_PLUGINS=ON $WASMTIME_CMAKE_ARGS
           cmake --build build
 
       - name: Configure and Build (Windows MSYS2)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_REQUIRE_SANDBOX_PLUGINS=ON
           cmake --build build
 
-      # the gpu label covers the suites that need a real OpenGL 3.3 context
+      # the gpu label covers the suites that need a real OpenGL 3.3 context. tests
+      # without their own TIMEOUT get ten minutes before ctest kills them
       - name: Run Unit Tests (Linux / macOS)
         if: matrix.platform != 'windows'
-        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 600 -LE gpu
 
       - name: Run Unit Tests (Windows MSYS2)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
-        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 600 -LE gpu
 
       - name: Check the Install Layout (Linux / macOS)
         if: matrix.platform != 'windows'
+        timeout-minutes: 5
         run: |
           cmake --install build --prefix staged
           if [[ "${{ matrix.platform }}" == "macos" ]]; then
             app=staged/z.app/Contents
             test -x "$app/MacOS/z" && test -d "$app/Resources/plugins"
+            test -f "$app/Resources/licenses/wasmtime-LICENSE"
+            test -n "$(find "$app/Resources/plugins" -name '*.wasm')"
             "$app/MacOS/z" --package-smoke-test
           else
             test -x staged/bin/z && test -d staged/share/z/plugins
+            test -f staged/share/licenses/z/wasmtime-LICENSE
+            test -n "$(find staged/share/z/plugins -name '*.wasm')"
             staged/bin/z --package-smoke-test
           fi
 
@@ -125,8 +137,9 @@ jobs:
   # address and undefined behaviour sanitizers over the unit tests. this job
   # reports without failing the run until its findings have been triaged
   sanitizers:
-    name: Sanitizers (Linux, Clang)
+    name: Sanitizers (Linux, GCC)
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     continue-on-error: true
     env:
       QT_QPA_PLATFORM: offscreen
@@ -141,7 +154,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential clang cmake ninja-build pkg-config \
+            build-essential cmake ninja-build pkg-config \
             qt6-base-dev qt6-declarative-dev libgl1-mesa-dev \
             libavformat-dev libavcodec-dev libavutil-dev \
             libswscale-dev libswresample-dev ffmpeg \
@@ -149,8 +162,8 @@ jobs:
 
       - name: Build
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ -DZ_SANITIZE=address,undefined
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=g++ -DZ_SANITIZE=address,undefined
           cmake --build build --target z_tests
 
       - name: Run Unit Tests
-        run: ctest --test-dir build --output-on-failure --no-tests=error -LE gpu
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 600 -LE gpu

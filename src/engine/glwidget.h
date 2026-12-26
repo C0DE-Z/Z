@@ -256,6 +256,10 @@ signals:
     void maskEditStarted();
     void maskEditHint(const QString& message);
     void maskFeatherChanged(double feather);
+    // a double-click on the picture while no mask is being edited, in widget pixels
+    void pictureDoubleClicked(const QPointF& position);
+    // a sandboxed plugin crashed or ran out of time and won't run until the library reloads
+    void sandboxPluginStopped(const QString& message);
 
 public:
 
@@ -515,6 +519,9 @@ private:
     void renderQuad();
     QObject pluginPrograms{this};
     void compileCustomPluginShader(ShaderPlugin& plugin);
+    GLuint runSandboxEffect(const AppliedEffect& effect, const ShaderPlugin& plugin, GLuint sourceTex,
+                            QOpenGLFramebufferObject* target, int w, int h);
+    std::vector<uint8_t> m_sandboxPixels;
     void uploadPrimaryVideoTexture(const DecodedVideoFrame& frame, const uint8_t* processed = nullptr);
     GLint uniformLocation(GLuint program, const char* name);
     std::unordered_map<GLuint, std::unordered_map<std::string, GLint>> uniformLocations;

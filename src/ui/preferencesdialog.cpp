@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QSettings>
 #include <algorithm>
+#include <cmath>
 #include <QDialogButtonBox>
 #include <QTableWidget>
 #include <QHeaderView>
@@ -129,6 +130,15 @@ PreferencesDialog::PreferencesDialog(QWidget* parent) : QDialog(parent) {
     timecodeFormatCombo->addItem("Milliseconds (MM:SS.mmm)");
     timecodeFormatCombo->addItem("Total Seconds");
     timelineLayout->addRow("Timecode Display Format:", timecodeFormatCombo);
+
+    stillSecondsSpin = new FocusWheel<QDoubleSpinBox>(timelineTab);
+    stillSecondsSpin->setObjectName("stillImageSeconds");
+    stillSecondsSpin->setRange(0.1, 600.0);
+    stillSecondsSpin->setDecimals(1);
+    stillSecondsSpin->setSingleStep(0.5);
+    stillSecondsSpin->setSuffix(" s");
+    stillSecondsSpin->setToolTip("How long a picture runs when it is imported or placed. Trim it to any length afterwards.");
+    timelineLayout->addRow("Still image duration:", stillSecondsSpin);
 
     tabWidget->addTab(DialogLayout::scrollPage(timelineTab, "timelinePage"), "Timeline");
 
@@ -386,6 +396,7 @@ void PreferencesDialog::loadPreferences() {
     autosaveSpin->setValue(settings.value("General/AutoSaveMinutes", 2).toInt());
 
     snapDistanceSpin->setValue(settings.value("Timeline/SnapDistancePx", 15).toInt());
+    stillSecondsSpin->setValue(getStillImageSeconds());
     timecodeFormatCombo->setCurrentIndex(settings.value("Timeline/TimecodeFormat", 0).toInt());
 
     exportResCombo->setCurrentText(settings.value("Export/Resolution", "Match Project Source").toString());
@@ -429,6 +440,7 @@ void PreferencesDialog::savePreferences() {
     }
 
     settings.setValue("Timeline/SnapDistancePx", snapDistanceSpin->value());
+    settings.setValue("Timeline/StillImageSeconds", stillSecondsSpin->value());
     settings.setValue("Timeline/TimecodeFormat", timecodeFormatCombo->currentIndex());
 
     settings.setValue("Export/Resolution", exportResCombo->currentText());
@@ -653,6 +665,7 @@ void PreferencesDialog::resetToDefaults() {
     fpsOverlayCheck->setChecked(false);
     autosaveSpin->setValue(2);
     snapDistanceSpin->setValue(15);
+    stillSecondsSpin->setValue(5.0);
     timecodeFormatCombo->setCurrentIndex(0);
     exportResCombo->setCurrentIndex(0);
     exportQualityCombo->setCurrentIndex(1);
@@ -674,6 +687,11 @@ int PreferencesDialog::getSnappingDistancePx() {
 
 int PreferencesDialog::getTimecodeFormat() {
     return QSettings().value("Timeline/TimecodeFormat", 0).toInt();
+}
+
+double PreferencesDialog::getStillImageSeconds() {
+    const double seconds = QSettings().value("Timeline/StillImageSeconds", 5.0).toDouble();
+    return std::isfinite(seconds) ? std::clamp(seconds, 0.1, 600.0) : 5.0;
 }
 
 QString PreferencesDialog::getDefaultExportResolution() {

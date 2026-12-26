@@ -2,3 +2,5 @@
 *.sh text eol=lf
 *.bat text eol=crlf
 *.desktop text eol=lf
+# compiled sandboxed plugins
+*.wasm binary
