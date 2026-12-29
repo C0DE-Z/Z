@@ -1,7 +1,7 @@
 # Z
 
 Z is an experimental non-linear video editor.
-
+[![Vibe score](https://isvibecoded.com/api/badge?repo=C0DE-Z/Z)](https://isvibecoded.com/C0DE-Z/Z) 
 ## Why Z?
 
 - **Performance:** Z is built with performance in mind. Its editing and rendering pipelines aim to make the most of available CPU and GPU resources, keeping playback, effects, and exports as fast as possible.
