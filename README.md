@@ -17,12 +17,6 @@ Z is in active development. Features and performance can change between builds.
 
 > Keep backups of your project **and** source media. macOS and Linux builds still need user testing. Please report any crashes or issues.
 
-## Pictures, GIFs and sound files
-
-Import or drop pictures (PNG, JPEG, WebP, TIFF, BMP, TGA), animated GIF and APNG, and audio files (WAV, MP3, FLAC, M4A, OGG, Opus, AIFF) the same way as videos. A picture lands as a 5 second clip; change that under **Preferences → Timeline → Still image duration**, and trim it to any length afterwards. Phone photos are turned the right way up from their EXIF orientation.
-
-Double-click anything in the Program Monitor to select the clip on top at that point and show its box: drag inside to move it, drag a handle to resize, the round handle to rotate. Effect Controls opens with it.
-
 ## Writing effects
 
 Effects and transitions are GLSL fragment shaders in [`plugins/`](plugins/README.md). That page lists the header tags and the uniforms Z provides, and how to write sandboxed C++ plugins with [`plugins/sdk/z_plugin.h`](plugins/sdk/z_plugin.h).
