@@ -11,6 +11,7 @@
 #include "ui/spatial/spatialview.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -788,4 +789,124 @@ int testSpatialFx(EditorHarness& h, const QString& dir, const QString& footage) 
     testSurfaces(h);
     testDepth(h, dir, footage);
     return failures;
+}
+
+// playback and dragging with small and with huge scenes. `wide` is a 1080p shot of 7 s
+void benchSpatialFx(EditorHarness& h, const QString& dir, const QString& wide, const std::function<qint64()>& memory) {
+    DepthStore::setRoot(dir + "/bench-cache");
+    const auto play = [&](const char* name) {
+        h.scrub(0.0);
+        h.pump(300);
+        h.clearPaints();
+        h.startHeartbeat();
+        QElapsedTimer timer;
+        timer.start();
+        h.togglePlayback();
+        h.pump(4000);
+        h.togglePlayback();
+        const double seconds = timer.elapsed() / 1000.0;
+        h.stopHeartbeat();
+        auto gaps = h.heartbeatGapsMs();
+        std::sort(gaps.begin(), gaps.end());
+        std::printf("[SPATIAL-BENCH] %-34s %.1f paints/s, ui stalls p95 %.1f ms, worst %.1f ms, %.0f MB of textures and targets\n", name, h.paints().size() / seconds,
+                    gaps.empty() ? 0.0 : gaps[size_t((gaps.size() - 1) * 0.95)], gaps.empty() ? 0.0 : gaps.back(), (Renderer::stats().textureBytes + Renderer::stats().targetBytes) / 1e6);
+        std::fflush(stdout);
+    };
+    h.workspace("Editing");
+    play("footage only");
+    std::printf("[SPATIAL-BENCH] %lld MB before the first scene\n", static_cast<long long>(memory() / 1048576));
+    h.scrub(0.5);
+    h.applyEffect("spatial:metal-title");
+    play("metal title");
+    h.undo()->trigger();
+    h.applyEffect("spatial:snow");
+    play("snow, 1400 flakes");
+    h.undo()->trigger();
+    h.applyEffect("spatial:metal-title");
+    h.workspace("Spatial FX");
+    h.scrub(0.5);
+    h.pump(200);
+    SpatialEditor* editor = h.spatialEditor();
+    // what a long solved shot with maps and tracked surfaces brings along
+    {
+        const auto store = DepthStore::open(wide, "bench");
+        for (int i = 0; i < 210; ++i) {
+            DepthMap map;
+            map.width = 518;
+            map.height = 294;
+            map.time = i / 30.0;
+            map.values.resize(518 * 294);
+            for (size_t k = 0; k < map.values.size(); ++k) map.values[k] = uint16_t((k * 37 + size_t(i) * 101) & 0x7fff);
+            store->put(map);
+        }
+    }
+    editor->edit("Big", [&](Scene& s) {
+        s.depth.maps = "bench";
+        for (int i = 0; i < 1800; ++i) {
+            Pose p;
+            p.time = i / 30.0;
+            p.position = {float(i) * 0.001f, 0, 0};
+            s.solve.poses.push_back(p);
+        }
+        for (int i = 0; i < 3000; ++i) s.solve.points.push_back({QVector3D(float(i % 60) - 30, float(i / 60) * 0.1f, -10), 0xff808080});
+        for (int n = 0; n < 3; ++n) {
+            SurfaceTrack t;
+            t.id = QString("t%1").arg(n);
+            t.name = t.id;
+            for (int i = 0; i < 1800; ++i) {
+                SurfaceFrame f;
+                f.time = i / 30.0;
+                f.corners = {QPointF(0.1, 0.1), QPointF(0.3, 0.1), QPointF(0.3, 0.3), QPointF(0.1, 0.3)};
+                t.frames.push_back(f);
+            }
+            s.tracks.push_back(t);
+        }
+    });
+    h.pump(300);
+    play("a minute solved, maps, 3 surfaces");
+    h.workspace("Editing");
+    h.pump(200);
+    play("the same with the workspace closed");
+    h.workspace("Spatial FX");
+    h.scrub(0.5);
+    h.pump(200);
+    const QString id = editor->add(ObjectType::Mesh, "cube", "Dragged");
+    h.pump(200);
+    std::vector<double> took;
+    for (int i = 0; i < 40; ++i) {
+        QElapsedTimer one;
+        one.start();
+        editor->select({id});
+        editor->set(PositionX, i * 0.01);
+        const double set = one.nsecsElapsed() / 1e6;
+        QApplication::processEvents();
+        h.waitUntil([&] { return h.spatialView()->viewport()->settled(); }, 500);
+        took.push_back(one.nsecsElapsed() / 1e6);
+        if (i == 20) std::printf("[SPATIAL-BENCH] one step of a drag: %.1f ms to take the edit, %.1f ms until it is drawn\n", set, took.back());
+    }
+    std::sort(took.begin(), took.end());
+    std::printf("[SPATIAL-BENCH] dragging in that scene: median %.1f ms a step, worst %.1f ms\n", took[20], took.back());
+    // a long session in small: scrubbing, edits, undo, switching workspaces
+    qint64 first = 0;
+    for (int round = 0; round < 8; ++round) {
+        for (int i = 0; i < 100; ++i) {
+            h.scrub(0.05 + (i * 37 % 100) * 0.065);
+            if (i % 5 == 0) editor->set(PositionY, i * 0.01);
+            if (i % 25 == 24) h.undo()->trigger();
+            h.pump(1);
+            h.waitUntil([&] { return h.spatialView()->viewport()->settled(); }, 500);
+        }
+        h.workspace("Editing");
+        h.pump(100);
+        h.workspace("Spatial FX");
+        h.pump(100);
+        const qint64 now = memory();
+        if (round == 1) first = now;
+        std::printf("[SPATIAL-BENCH] after %d scrubs: %lld MB, %.0f MB on the card\n", (round + 1) * 100, static_cast<long long>(now / 1048576),
+                    (Renderer::stats().meshBytes + Renderer::stats().textureBytes + Renderer::stats().targetBytes) / 1e6);
+        if (round == 7) std::printf("[SPATIAL-BENCH] grew by %lld MB over the last 600\n", static_cast<long long>((now - first) / 1048576));
+    }
+    h.workspace("Editing");
+    DepthStore::setRoot({});
+    h.markSaved();
 }

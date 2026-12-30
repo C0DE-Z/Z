@@ -112,6 +112,7 @@ int testCutShortcuts(EditorHarness& h, const QString& dir);
 int testCutContinuity(EditorHarness& h, const QString& dir, const QString& source, const QString& flash);
 QString editDemoByKeyboard(EditorHarness& h, const QString& source, const QString& saveAs);
 int testSpatialFx(EditorHarness& h, const QString& dir, const QString& footage);
+void benchSpatialFx(EditorHarness& h, const QString& dir, const QString& wide, const std::function<qint64()>& memory);
 int testProductPolish(EditorHarness& h, const QString& dir, const QString& first, const QString& second);
 
 namespace {
@@ -10724,6 +10725,16 @@ int main(int argc, char** argv) {
         if (only.contains("sourcebench")) benchmarkSource(h, dir);
         if (only.contains("pressurebench")) benchmarkEffectPressure(h, dir);
         if (only.contains("layersbench")) benchmarkLayerPlayback(h, dir);
+        if (only.contains("spatialbench")) {
+            const QString hd = dir + "/layers_1080p.mp4";
+            if (!QFileInfo::exists(hd)) {
+                ffmpeg({"-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=8", "-c:v", "libx264", "-preset", "veryfast", "-g", "30",
+                        "-pix_fmt", "yuv420p", hd}, nullptr, 300000);
+            }
+            auto shot = track(1);
+            shot.clips.push_back(clip(hd, "base", 0.0, 7.0, 0.0));
+            if (h.openProject(writeProjectFile(dir + "/spatial-bench.json", {shot}))) benchSpatialFx(h, dir, QFileInfo(hd).absoluteFilePath(), privateBytes);
+        }
         if (wants("timeline")) testTimelineLinkingAndSelection(h, dir, media);
         if (wants("cutkeys")) {
             auto picture = track(1);
