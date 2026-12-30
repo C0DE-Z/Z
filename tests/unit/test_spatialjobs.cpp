@@ -179,7 +179,9 @@ int main(int argc, char** argv) {
     std::printf("info: camera in %.1f s, lens %.1f for %.0f, path off by %.1f%%, turn by %.2f, %.2f px, %d points %s\n", seconds, solved.result.solve.fov, Lens, path * 100, turn,
                 solved.result.solve.error, solved.result.pointsUsed, qPrintable(solved.error));
     check(solved.ok && std::abs(solved.result.solve.fov - Lens) < 3 && path < 0.05 && turn < 0.8, "the camera comes out of a real video");
-    check(Solver::level(solved.result.solve) && std::abs(solved.result.solve.turn.x() + 7) < 1.5, "with a level floor");
+    const bool level = Solver::level(solved.result.solve);
+    std::printf("info: floor found %d, turned by %.2f for -7\n", level, solved.result.solve.turn.x());
+    check(level && std::abs(solved.result.solve.turn.x() + 7) < 1.5, "with a level floor");
 
     // geometry, from the true depth and the solved camera
     const auto store = DepthStore::open(video, "test");

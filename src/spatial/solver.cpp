@@ -875,7 +875,7 @@ Result solve(const Tracks& tracks, const Options& options, const std::function<b
     double sum = 0;
     for (double miss : misses) sum += miss;
     solve.error = misses.empty() ? 0 : sum / double(misses.size()) * per1080;
-    solve.fov = fovOf(full.f);
+    solve.fov = options.fov > 0 ? options.fov : fovOf(full.f);
     for (int frame = 0; frame < tracks.frames(); ++frame) solve.poses.push_back(poseOf(eyes[size_t(frame)], tracks.times[size_t(frame)]));
     std::vector<double> depths;
     for (int i = 0; i < int(full.spots.size()); ++i) {
@@ -939,21 +939,29 @@ bool level(CameraSolve& solve) {
         }
     }
     if (most < std::max<int>(12, int(points.size()) / 10)) return false;
-    // a second look at all the points on it
-    std::vector<double> cov(9, 0.0), values, vectors;
+    // again with all the points on it, until it settles
     QVector3D mean;
-    int n = 0;
-    for (const QVector3D& p : points) if (std::abs(QVector3D::dotProduct(normal, p) - height) < tolerance) mean += p, ++n;
-    mean /= float(n);
-    for (const QVector3D& p : points) {
-        if (std::abs(QVector3D::dotProduct(normal, p) - height) >= tolerance) continue;
-        const QVector3D d = p - mean;
-        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) cov[size_t(i * 3 + j)] += double(d[i]) * d[j];
+    for (int round = 0; round < 8; ++round) {
+        std::vector<double> cov(9, 0.0), values, vectors;
+        QVector3D middle;
+        int n = 0;
+        for (const QVector3D& p : points) if (std::abs(QVector3D::dotProduct(normal, p) - height) < tolerance) middle += p, ++n;
+        if (n < 3) break;
+        mean = middle / float(n);
+        for (const QVector3D& p : points) {
+            if (std::abs(QVector3D::dotProduct(normal, p) - height) >= tolerance) continue;
+            const QVector3D d = p - mean;
+            for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) cov[size_t(i * 3 + j)] += double(d[i]) * d[j];
+        }
+        Linear::eigenSymmetric(cov, 3, values, vectors);
+        QVector3D better{float(vectors[0]), float(vectors[3]), float(vectors[6])};
+        if (better.y() < 0) better = -better;
+        if (QVector3D::dotProduct(better, normal) < 0.9f) break;
+        const bool settled = QVector3D::dotProduct(better, normal) > 0.9999999f;
+        normal = better;
+        height = QVector3D::dotProduct(normal, mean);
+        if (settled) break;
     }
-    Linear::eigenSymmetric(cov, 3, values, vectors);
-    QVector3D better{float(vectors[0]), float(vectors[3]), float(vectors[6])};
-    if (better.y() < 0) better = -better;
-    if (QVector3D::dotProduct(better, normal) > 0.9f) normal = better;
     const QQuaternion turn = QQuaternion::rotationTo(normal, QVector3D(0, 1, 0));
     solve.turn = eulerOf(turn);
     // as high as the first camera of a new scene
