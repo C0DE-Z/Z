@@ -225,7 +225,7 @@ void SpatialViewport::renderNow() {
     r.time = editor->time();
     r.footageTime = editor->shot().time;
     r.mode = shading;
-    r.draft = drag != Drag::None;
+    r.draft = drag != Drag::None || editor->shot().playing;
     r.patient = false;
     r.highlighted = editor->selection();
     r.highlight = ThemeManager::instance().palette().accentHover;
@@ -311,7 +311,7 @@ void SpatialViewport::paintHelpers(QPainter& painter) {
         if (p && q) painter.drawLine(*p, *q);
     };
     const bool camera = currentLook == Look::Camera;
-    if (camera && scene.solve.enabled && !scene.solve.empty() && !scene.solve.points.empty() && drag == Drag::None && points && editor->selection().isEmpty()) {
+    if (camera && scene.solve.enabled && !scene.solve.empty() && !scene.solve.points.empty() && drag == Drag::None && points && !editor->shot().playing && editor->selection().isEmpty()) {
         const QMatrix4x4 place = scene.solve.alignment();
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(255, 255, 255, 150));

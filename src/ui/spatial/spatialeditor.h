@@ -23,6 +23,7 @@ public:
         QRectF rect{0, 0, 1, 1};
         double fps = 30.0;
         double start = 0.0, length = 0.0; // the piece of the media under the scene
+        bool playing = false; // the panels keep out of the way
     };
 
     explicit SpatialEditor(QObject* parent = nullptr) : QObject(parent) {}

@@ -840,6 +840,7 @@ void FootagePage::exportGeometry() {
 }
 
 void FootagePage::sync() {
+    if (editor->shot().playing) return;
     const Scene& content = editor->scene();
     updating = true;
     {

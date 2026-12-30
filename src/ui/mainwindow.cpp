@@ -2707,6 +2707,7 @@ void MainWindow::togglePlayback() {
         shuttleRate = 1.0;
         qDebug() << "[Playback] STOP at" << currentPlayhead << "s";
         if (glWidget->showingStackPreview() && !stackRendering) presentTimeline(currentPlayhead);
+        refreshSpatialEditor();
     }
 }
 

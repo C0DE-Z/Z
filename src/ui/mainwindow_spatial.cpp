@@ -277,6 +277,7 @@ void MainWindow::refreshSpatialEditor() {
     shot.time = clock.position;
     shot.length = clock.duration;
     shot.fps = sequenceFrameRate();
+    shot.playing = isPlaying;
     if (footage.clip) {
         const std::string key = footage.clip->mediaId.empty() ? footage.clip->id : footage.clip->mediaId;
         shot.media = QString::fromStdString(footage.clip->filePath);
