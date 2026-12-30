@@ -340,9 +340,37 @@ std::array<QPointF, 4> SurfaceTrack::cornersAt(double time) const {
     return out;
 }
 
-std::optional<QMatrix4x4> SurfaceTrack::poseAt(double time) const {
+void SurfaceTrack::correct(double time, const std::array<QPointF, 4>& corners) {
+    const std::array<QPointF, 4> before = frames.empty() ? corners : cornersAt(time);
+    std::array<QPointF, 4> change;
+    for (size_t i = 0; i < 4; ++i) change[i] = corners[i] - before[i];
+    auto at = std::lower_bound(frames.begin(), frames.end(), time - 0.004, [](const SurfaceFrame& f, double t) { return f.time < t; });
+    if (at == frames.end() || at->time > time + 0.004) {
+        SurfaceFrame f;
+        f.time = time;
+        at = frames.insert(at, f);
+    }
+    const size_t here = size_t(at - frames.begin());
+    const auto share = [&](size_t from, size_t to, double fixed) {
+        // `fixed` is the time of the hand set frame the change fades out towards, nan without one
+        for (size_t k = from; k < to; ++k) {
+            const double weight = std::isnan(fixed) ? 1.0 : std::clamp((frames[k].time - fixed) / (time - fixed), 0.0, 1.0);
+            for (size_t i = 0; i < 4; ++i) frames[k].corners[i] += change[i] * weight;
+        }
+    };
+    size_t left = here, right = here;
+    while (left > 0 && !frames[left - 1].manual) --left;
+    while (right + 1 < frames.size() && !frames[right + 1].manual) ++right;
+    share(left, here, left > 0 ? frames[left - 1].time : std::nan(""));
+    share(here + 1, right + 1, right + 1 < frames.size() ? frames[right + 1].time : std::nan(""));
+    frames[here].corners = corners;
+    frames[here].manual = true;
+    frames[here].confidence = 1.0f;
+}
+
+std::optional<QMatrix4x4> SurfaceTrack::poseAt(double time, double lens) const {
     if (frames.empty()) return std::nullopt;
-    return PlanePose::fromCorners(cornersAt(time), fov, footageAspect, width, width / std::max(1e-6, aspect));
+    return PlanePose::fromCorners(cornersAt(time), lens > 0 ? lens : fov, footageAspect, width, width / std::max(1e-6, aspect));
 }
 
 Object* Scene::find(const QString& id) {
@@ -449,7 +477,7 @@ bool Scene::visible(const Object& object, double time) const {
 QMatrix4x4 Scene::parentWorld(const Object& object, double time, double footageTime) const {
     QMatrix4x4 out;
     if (const SurfaceTrack* carrier = object.track.isEmpty() ? nullptr : track(object.track)) {
-        if (const auto pose = carrier->poseAt(footageTime)) return cameraPose(time, footageTime) * *pose;
+        if (const auto pose = carrier->poseAt(footageTime, fov(time))) return cameraPose(time, footageTime) * *pose;
     }
     if (const Object* up = object.parent.isEmpty() ? nullptr : find(object.parent)) {
         if (canParent(object.id, object.parent)) out = placement(*up, time, footageTime);
@@ -516,6 +544,7 @@ QJsonObject Scene::toJson() const {
     json["footage"] = int(footage);
     json["footageAmount"] = footageAmount;
     json["focus"] = focus;
+    json["scan"] = QJsonObject{{"whole", scan.whole}, {"detail", scan.detail}, {"cleaning", scan.cleaning}, {"smoothing", scan.smoothing}, {"reach", scan.reach}};
     if (!solve.empty()) {
         QJsonArray poses, points;
         for (const Pose& p : solve.poses) {
@@ -594,6 +623,12 @@ Scene Scene::fromJson(const QJsonObject& json) {
     scene.footage = enumOf(json["footage"], FootageEffect::DepthColor);
     scene.footageAmount = bounded(json["footageAmount"], 0.5, 0, 1);
     scene.focus = bounded(json["focus"], 5, 0.01, 100000);
+    const QJsonObject scan = json["scan"].toObject();
+    scene.scan.whole = scan["whole"].toBool(true);
+    scene.scan.detail = int(bounded(scan["detail"], 2, 0, 3));
+    scene.scan.cleaning = bounded(scan["cleaning"], 0.5, 0, 1);
+    scene.scan.smoothing = bounded(scan["smoothing"], 0.3, 0, 1);
+    scene.scan.reach = bounded(scan["reach"], 30, 0.1, 100000);
     const QJsonObject solve = json["solve"].toObject();
     if (!solve.isEmpty()) {
         CameraSolve& s = scene.solve;

@@ -430,14 +430,14 @@ QString resolveAsset(const QString& stored) {
 std::shared_ptr<const Mesh> meshFor(const Object& o, QString* error) {
     if (o.type != ObjectType::Mesh && o.type != ObjectType::Cloud) return nullptr;
     QString key, path;
-    if (o.geometry == "asset") {
+    if (o.fromFile()) {
         path = resolveAsset(o.asset);
         const QFileInfo file(path);
         if (!file.isFile()) {
             if (error) *error = QString("%1 is missing.").arg(QFileInfo(o.asset).fileName());
             return nullptr;
         }
-        key = "asset|" + path + '|' + QString::number(file.lastModified().toMSecsSinceEpoch()) + (o.type == ObjectType::Cloud ? "|raw" : "");
+        key = "asset|" + path + '|' + QString::number(file.lastModified().toMSecsSinceEpoch()) + (o.type == ObjectType::Cloud || o.geometry == "scan" ? "|raw" : "");
     } else if (o.geometry == "text") {
         key = QString("text|%1|%2|%3|%4").arg(o.font).arg(o.bold).arg(o.depth).arg(o.text);
     } else if (o.geometry == "outline") {
@@ -455,7 +455,7 @@ std::shared_ptr<const Mesh> meshFor(const Object& o, QString* error) {
         }
     }
     std::shared_ptr<const Mesh> made;
-    if (o.geometry == "asset") made = MeshFile::load(path, error, o.type != ObjectType::Cloud);
+    if (o.fromFile()) made = MeshFile::load(path, error, o.type != ObjectType::Cloud && o.geometry != "scan");
     else if (o.geometry == "text") made = std::make_shared<Mesh>(Geometry::text(o.text, o.font, o.bold, o.depth));
     else if (o.geometry == "outline") made = std::make_shared<Mesh>(Geometry::outline(o.outline.empty() ? Geometry::preset("star") : o.outline, o.depth));
     else if (o.geometry == "sphere") made = std::make_shared<Mesh>(Geometry::sphere(o.segments));

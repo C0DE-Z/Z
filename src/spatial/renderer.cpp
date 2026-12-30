@@ -919,7 +919,7 @@ bool Engine::draw(const RenderRequest& r, std::vector<uint8_t>& pixels) {
         p.setUniformValue("uOcclusionBias", float(o.occlusionBias));
         p.setUniformValue("uReceive", o.receiveShadow && shadows);
         const bool twoSided = o.doubleSided || part.doubleSided || o.geometry == "plane" || wire || o.shading == Shading::Hologram || d.model.determinant() < 0 ||
-                              (o.geometry != "asset" && o.depth <= 0 && (o.geometry == "text" || o.geometry == "outline"));
+                              (o.geometry == "scan") || (!o.fromFile() && o.depth <= 0 && (o.geometry == "text" || o.geometry == "outline"));
         if (twoSided) glDisable(GL_CULL_FACE);
         else glEnable(GL_CULL_FACE);
         glBindVertexArray(d.gpu->vao);

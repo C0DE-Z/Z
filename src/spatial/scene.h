@@ -59,7 +59,7 @@ struct Object {
     std::array<double, PropertyCount> values;
     std::array<AnimationCurve, PropertyCount> curves;
 
-    // cube sphere cylinder cone plane torus text outline asset
+    // cube sphere cylinder cone plane torus text outline asset scan. a scan keeps the size of its file
     QString geometry = "cube";
     QString asset;
     int segments = 32;
@@ -104,6 +104,7 @@ struct Object {
     void set(Property property, double value, double time);
     void setAnimated(Property property, bool on, double time);
     bool anyAnimation() const;
+    bool fromFile() const { return geometry == "asset" || geometry == "scan"; }
     QVector3D position(double time) const;
     QVector3D scale(double time) const;
     QMatrix4x4 local(double time) const;
@@ -200,7 +201,19 @@ struct SurfaceTrack {
     const SurfaceFrame* nearest(double time) const;
     std::array<QPointF, 4> cornersAt(double time) const;
     // the surface in camera space: x right, y up, centred, facing the camera
-    std::optional<QMatrix4x4> poseAt(double time) const;
+    // `lens` is the field of view it is drawn with, 0 for the one it was made with
+    std::optional<QMatrix4x4> poseAt(double time, double lens = 0.0) const;
+    // puts the corners right at `time` and shares the change out up to the next frames
+    // that were set by hand. without one on a side it holds to the end
+    void correct(double time, const std::array<QPointF, 4>& corners);
+};
+
+struct ScanSettings {
+    bool whole = true; // from all over the shot, or only the frame at the playhead
+    int detail = 2;
+    double cleaning = 0.5;
+    double smoothing = 0.3;
+    double reach = 30.0;
 };
 
 struct Scene {
@@ -210,6 +223,7 @@ struct Scene {
     DepthSettings depth;
     CameraSolve solve;
     std::vector<SurfaceTrack> tracks;
+    ScanSettings scan;
     FootageEffect footage = FootageEffect::None;
     double footageAmount = 0.5;
     double focus = 5.0; // distance that stays sharp

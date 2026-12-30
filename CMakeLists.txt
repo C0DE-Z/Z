@@ -263,6 +263,7 @@ add_library(z_spatial STATIC
     src/spatial/depthstore.cpp
     src/spatial/tracking.cpp
     src/spatial/solver.cpp
+    src/spatial/reconstruct.cpp
     src/spatial/renderer.cpp
     # shared with the editor, the linker only takes it when nobody else has it
     src/core/keyframe.cpp
