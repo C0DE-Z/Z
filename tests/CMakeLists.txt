@@ -432,7 +432,7 @@ add_executable(test_plugins
 target_include_directories(test_plugins PRIVATE ../src)
 set_target_properties(test_plugins PROPERTIES AUTOMOC ON)
 target_compile_definitions(test_plugins PRIVATE Z_SOURCE_PLUGINS_DIR="${CMAKE_SOURCE_DIR}/plugins")
-target_link_libraries(test_plugins PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+target_link_libraries(test_plugins PRIVATE z_spatial Qt6::Core Qt6::Gui Qt6::Widgets)
 add_test(NAME PluginTests COMMAND test_plugins)
 if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
     set_tests_properties(PluginTests PROPERTIES ENVIRONMENT

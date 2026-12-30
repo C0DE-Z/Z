@@ -1,15 +1,20 @@
+#include "spatial/lightmatch.h"
 #include "spatial/mesh.h"
 #include "spatial/particles.h"
 #include "spatial/planepose.h"
+#include "spatial/presets.h"
 #include "spatial/scene.h"
 #include "test_checks.h"
 
+#include <QDateTime>
 #include <QFile>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
+#include <QThreadPool>
 
+#include <atomic>
 #include <cmath>
 #include <map>
 
@@ -302,6 +307,80 @@ void testParticles() {
     }
 }
 
+void testSurfaceFixes() {
+    SurfaceTrack t;
+    for (int i = 0; i <= 10; ++i) {
+        SurfaceFrame f;
+        f.time = i / 10.0;
+        f.corners = {QPointF(0.2, 0.2), QPointF(0.4, 0.2), QPointF(0.4, 0.4), QPointF(0.2, 0.4)};
+        f.manual = i == 0;
+        t.frames.push_back(f);
+    }
+    auto moved = t.frames[5].corners;
+    for (auto& c : moved) c += QPointF(0.1, 0);
+    t.correct(0.5, moved);
+    const auto x = [&](int i) { return t.frames[size_t(i)].corners[0].x(); };
+    check(t.frames.size() == 11 && near(x(5), 0.3) && near(x(0), 0.2) && near(x(3), 0.26) && near(x(10), 0.3) && t.frames[5].manual,
+          "a fix fades out towards the last hand set frame and holds to the end");
+    t.correct(0.8, t.frames[2].corners);
+    check(near(x(5), 0.3) && near(x(10), x(8)) && x(7) < 0.3, "a second fix leaves the first one alone");
+}
+
+void testBackgroundLoading() {
+    QTemporaryDir dir;
+    const QString path = dir.filePath("later.obj");
+    const auto write = [&](const char* words) {
+        QFile f(path);
+        check(f.open(QIODevice::WriteOnly) && f.write(words) > 0, "wrote a model");
+    };
+    write("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    Object o;
+    o.type = ObjectType::Mesh;
+    o.geometry = "asset";
+    o.asset = path;
+    std::atomic<int> told{0};
+    setMeshLoaded([&] { ++told; });
+    check(!meshNow(o), "a model that isnt loaded yet isnt waited for");
+    QThreadPool::globalInstance()->waitForDone();
+    const auto mesh = meshNow(o);
+    check(told == 1 && mesh && mesh->indices.size() == 3, "it is there after the background load");
+    clearMeshCache();
+    QFile::remove(path);
+    QString why;
+    check(!meshNow(o, &why) && why.contains("missing"), "a missing model says so");
+    write("this is no model\n");
+    QFile f(path);
+    if (f.open(QIODevice::ReadWrite)) f.setFileTime(QDateTime::currentDateTime().addSecs(5), QFileDevice::FileModificationTime);
+    f.close();
+    why.clear();
+    meshNow(o);
+    QThreadPool::globalInstance()->waitForDone();
+    check(!meshNow(o, &why) && !why.isEmpty() && told == 2, "a broken one says what is wrong and isnt tried again");
+    setMeshLoaded({});
+}
+
+void testLight() {
+    QImage day(160, 90, QImage::Format_RGB32);
+    for (int y = 0; y < 90; ++y) for (int x = 0; x < 160; ++x) day.setPixel(x, y, y < 40 ? (x > 120 && y < 20 ? qRgb(255, 250, 230) : qRgb(90, 140, 220)) : qRgb(70, 60, 40));
+    const LightGuess g = guessLight(day);
+    check(g.sky.blueF() > g.sky.redF() * 1.2 && g.ground.redF() > g.ground.blueF(), "sky and ground take the colors of the picture");
+    Scene s = Scene::starter();
+    applyLight(g, s, 0);
+    const QVector3D towards = s.placement(s.objects[1], 0, 0).mapVector(QVector3D(0, 0, 1));
+    check(towards.z() < 0 && towards.x() > 0 && towards.y() > 0.2f, "a sun high in the picture on the right shines from there");
+    QImage night(160, 90, QImage::Format_RGB32);
+    night.fill(qRgb(8, 9, 14));
+    check(guessLight(night).ambient < g.ambient * 0.6, "and a dark picture is dark");
+}
+
+void testPresets() {
+    for (const auto& p : Presets::all()) {
+        const Scene s = Presets::build(p.id, 4.0), back = Scene::fromJson(s.toJson());
+        check(s.camera() && back.toJson() == s.toJson() && (s.objects.size() > 2 || s.world.fog || s.footage != FootageEffect::None), p.id);
+    }
+    check(!Presets::find("spatial:nothing") && !Presets::find("blur"), "other ids are not presets");
+}
+
 void testText() {
     const Mesh hello = Geometry::text("Bo8", "Arial", true, 0.3);
     if (hello.empty()) {
@@ -323,6 +402,10 @@ int main(int argc, char** argv) {
     testPlanePose();
     testModels();
     testParticles();
+    testSurfaceFixes();
+    testBackgroundLoading();
+    testLight();
+    testPresets();
     testText();
     if (ZTest::failures) std::printf("%d FAILURE(S)\n", ZTest::failures);
     return ZTest::failures ? 1 : 0;

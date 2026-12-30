@@ -263,6 +263,7 @@ private:
     QString spatialMapsKey;
     std::shared_ptr<const DecodedVideoFrame> spatialLayer(const ProjectClip& clip, double time);
     QString addSpatialScene(Spatial::Scene scene);
+    void addSpatialPreset(const QString& id);
     void createSpatialPanels(QDockWidget* left, QDockWidget* right);
     const ProjectClip* findClipById(const QString& id) const;
     void refreshSpatialEditor();

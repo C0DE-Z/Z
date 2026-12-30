@@ -1,5 +1,6 @@
 #include "spatial/mesh.h"
 #include "spatial/particles.h"
+#include "spatial/presets.h"
 #include "spatial/renderer.h"
 #include "test_checks.h"
 
@@ -284,6 +285,26 @@ void bench() {
     }
 }
 
+void testPresets() {
+    const auto footage = gradient(640, 360);
+    for (const auto& p : Presets::all()) {
+        const Scene s = Presets::build(p.id, 4.0);
+        RenderRequest r = ask(s);
+        r.time = 2.0;
+        r.footage = footage;
+        r.showFootage = true;
+        r.depth = halves();
+        const QImage a = Renderer::render(r);
+        if (!p.wantsDepth) r.depth = nullptr;
+        keep(Renderer::render(r), qPrintable(QString("preset-%1").arg(QString(p.id).section(':', 1))));
+        r.depth = halves();
+        RenderRequest plain = r;
+        const Scene none = Scene::starter();
+        plain.scene = &none;
+        check(!a.isNull() && a != Renderer::render(plain), p.id);
+    }
+}
+
 void testRelease() {
     Scene s = boxScene();
     const QImage a = Renderer::render(ask(s));
@@ -311,6 +332,7 @@ int main(int argc, char** argv) {
     testLighting();
     testEffects();
     testViews();
+    testPresets();
     testRelease();
     bench();
     if (ZTest::failures) std::printf("%d FAILURE(S)\n", ZTest::failures);

@@ -185,10 +185,10 @@ void checkBrowserTree(const QString& pluginsDir) {
     PluginManager::instance().scanPluginsDir(pluginsDir.toStdString());
     EffectsBrowser browser;
     QTreeWidget* tree = browser.getTreeWidget();
-    Z_REQUIRE(tree->topLevelItemCount() == 3);
+    Z_REQUIRE(tree->topLevelItemCount() == 4 && tree->topLevelItem(2)->text(0) == "3D Scenes");
     QTreeWidgetItem* effects = tree->topLevelItem(0);
     QTreeWidgetItem* transitions = tree->topLevelItem(1);
-    QTreeWidgetItem* audioTransitions = tree->topLevelItem(2);
+    QTreeWidgetItem* audioTransitions = tree->topLevelItem(3);
     Z_REQUIRE(effects->text(0) == "Effects" && transitions->text(0) == "Transitions" &&
            audioTransitions->text(0) == "Audio Transitions");
 

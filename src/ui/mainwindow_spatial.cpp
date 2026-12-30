@@ -3,6 +3,7 @@
 #include "engine/generators.h"
 #include "spatial/depthstore.h"
 #include "spatial/mesh.h"
+#include "spatial/presets.h"
 #include "spatial/renderer.h"
 #include "ui/components/generatorpanel.h"
 #include "ui/spatial/footagepage.h"
@@ -145,6 +146,22 @@ std::shared_ptr<const DecodedVideoFrame> MainWindow::spatialLayer(const ProjectC
     spatialPictures.push_front(std::move(next));
     while (spatialPictures.size() > 4) spatialPictures.pop_back();
     return spatialPictures.front().picture;
+}
+
+void MainWindow::addSpatialPreset(const QString& id) {
+    const auto* preset = Spatial::Presets::find(id);
+    if (!preset) return;
+    double length = 5.0;
+    for (const auto& track : Project::instance().getTracks()) {
+        if (track.type != TimelineTrackType::Video || track.hidden) continue;
+        for (const auto& c : track.clips) {
+            if (c.enabled && c.generator.empty() && currentPlayhead >= c.timelineStart && currentPlayhead < c.timelineStart + c.sourceDuration) length = c.sourceDuration;
+        }
+    }
+    const QString made = addSpatialScene(Spatial::Presets::build(id, length));
+    for (auto& track : Project::instance().getTracks()) for (auto& c : track.clips) if (QString::fromStdString(c.id) == made) c.name = preset->name;
+    statusBar()->showMessage(preset->wantsDepth ? QString("%1 added. Open Spatial FX and press Make Depth Maps on the Footage page.").arg(preset->name)
+                                                : QString("%1 added. Open Spatial FX to change it.").arg(preset->name), 8000);
 }
 
 QString MainWindow::addSpatialScene(Spatial::Scene scene) {

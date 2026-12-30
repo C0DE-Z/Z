@@ -286,6 +286,22 @@ QImage still(EditorHarness& h, const QString& dir, QString* error = nullptr) {
     return QImage(path).convertToFormat(QImage::Format_RGB32);
 }
 
+void testPresets(EditorHarness& h) {
+    h.workspace("Editing");
+    auto* browser = h.window().findChild<QTreeWidget*>("effectsTree");
+    h.scrub(1.0);
+    const size_t before = Project::instance().getTracks().size();
+    h.applyEffect("spatial:portal");
+    const ProjectClip* made = nullptr;
+    for (const auto& track : Project::instance().getTracks()) for (const auto& c : track.clips) if (c.name == "Portal") made = &c;
+    check(made && made->generator == Generators::kSpatial && std::abs(made->sourceDuration - 3.0) < 1e-6 && Project::instance().getTracks().size() > before,
+          "a 3d preset from the effect library goes over the shot on a track of its own");
+    (void)browser;
+    h.undo()->trigger();
+    h.pump(60);
+    check(Project::instance().getTracks().size() == before, "and one undo takes it away");
+}
+
 void testDepth(EditorHarness& h, const QString& dir, const QString& footage) {
     DepthStore::setRoot(dir + "/depth-cache");
     h.workspace("Spatial FX");
@@ -416,6 +432,49 @@ void testDepth(EditorHarness& h, const QString& dir, const QString& footage) {
         page->task()->cancel();
         check(h.waitUntil([&] { return !page->task()->running(); }, 8000), "a running job stops when told");
     }
+    if (!real.isEmpty() && !video.isEmpty()) {
+        const auto wait = [&](int ms) { return h.waitUntil([&] { return !page->task()->running(); }, ms); };
+        const auto status = [&] { return page->findChild<QLabel*>("spatialStatus")->text(); };
+        page->makeDepth(false);
+        wait(60000);
+        QElapsedTimer clock;
+        clock.start();
+        page->solveCamera();
+        check(wait(120000) && !editor->scene().solve.empty(), "the camera of real footage is solved");
+        std::printf("[AI] camera in %.1f s: %s\n", clock.elapsed() / 1000.0, qPrintable(status()));
+        editor->edit("Things", [](Scene& s) {
+            s.remove(s.objects.back().id);
+            for (int i = 0; i < 3; ++i) {
+                Object& o = s.add(ObjectType::Mesh, i == 1 ? "sphere" : "cube", "Box");
+                o.values[PositionX] = -1.4 + 1.5 * i;
+                o.values[PositionY] = 0.35;
+                o.values[PositionZ] = 1.5 - i;
+                o.values[ScaleX] = o.values[ScaleY] = o.values[ScaleZ] = 0.7;
+                o.values[i == 0 ? Red : i == 1 ? Green : Blue] = 0.15;
+            }
+            Object& ground = s.add(ObjectType::Mesh, "plane", "Ground");
+            ground.shading = Shading::ShadowCatcher;
+            ground.occluded = false;
+            ground.values[RotationX] = -90;
+            ground.values[ScaleX] = ground.values[ScaleY] = 20;
+        });
+        for (const double at : {0.1, 1.5, 2.9}) {
+            h.scrub(at);
+            shoot(h, qPrintable(QString("solve-%1").arg(int(at * 10))));
+        }
+        clock.restart();
+        page->reconstruct(true);
+        check(wait(120000) && editor->active() && editor->active()->type == ObjectType::Cloud, "points come out of real footage");
+        std::printf("[AI] points in %.1f s: %s\n", clock.elapsed() / 1000.0, qPrintable(status()));
+        h.spatialView()->viewport()->setLook(SpatialViewport::Look::Free);
+        h.spatialView()->viewport()->frameSelection();
+        shoot(h, "points");
+        h.spatialView()->viewport()->setLook(SpatialViewport::Look::Camera);
+        editor->removeSelected();
+        page->findSurfaces();
+        std::printf("[AI] %s\n", qPrintable(status()));
+        shoot(h, "surfaces");
+    }
     QObject::disconnect(link);
     DepthModels::setFolder({});
     DepthStore::setRoot({});
@@ -433,6 +492,7 @@ int testSpatialFx(EditorHarness& h, const QString& dir, const QString& footage) 
     }
     testLayer(h, dir);
     testWorkspace(h);
+    testPresets(h);
     testDepth(h, dir, footage);
     return failures;
 }

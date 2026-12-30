@@ -3402,6 +3402,10 @@ void MainWindow::refreshLibraryTarget() {
 }
 
 void MainWindow::onEffectSelected(const QString& targetId) {
+    if (targetId.startsWith("spatial:")) {
+        addSpatialPreset(targetId);
+        return;
+    }
     if (AudioTransitions::isAudio(targetId.toStdString())) {
         applyAudioTransitionNearPlayhead(targetId.toStdString());
         return;
