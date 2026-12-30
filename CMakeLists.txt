@@ -448,7 +448,7 @@ if(NOT WIN32)
     find_library(ONNXRUNTIME_LIBRARY onnxruntime)
     if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
         message(STATUS "ONNX Runtime: ${ONNXRUNTIME_LIBRARY}")
-        foreach(target z test_editor editor_bench test_depth)
+        foreach(target z test_editor editor_bench test_depth test_spatialjobs)
             if(TARGET ${target})
                 target_link_libraries(${target} PRIVATE "${ONNXRUNTIME_LIBRARY}")
                 set_source_files_properties("${CMAKE_SOURCE_DIR}/src/engine/depthmodel.cpp" TARGET_DIRECTORY ${target}
