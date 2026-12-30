@@ -261,6 +261,8 @@ add_library(z_spatial STATIC
     src/spatial/meshfile.cpp
     src/spatial/particles.cpp
     src/spatial/depthstore.cpp
+    src/spatial/tracking.cpp
+    src/spatial/solver.cpp
     src/spatial/renderer.cpp
     # shared with the editor, the linker only takes it when nobody else has it
     src/core/keyframe.cpp
