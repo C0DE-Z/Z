@@ -103,6 +103,7 @@ set(Z_SOURCES
     src/ui/mainwindow_editing.cpp
     src/ui/mainwindow_effectstack.cpp
     src/ui/mainwindow_compositing.cpp
+    src/ui/mainwindow_spatial.cpp
     src/ui/mainwindow_prerender.cpp
     src/ui/mainwindow_media.cpp
     src/ui/mainwindow_import.cpp
@@ -300,6 +301,7 @@ if(Z_SANDBOX_PLUGINS)
 endif()
 
 target_link_libraries(z PRIVATE
+    z_spatial
     z_stack_preview
     z_sandbox_plugins
     Qt6::Core

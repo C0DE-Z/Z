@@ -21,6 +21,8 @@ inline constexpr const char* kBars = "bars";
 inline constexpr const char* kCountdown = "countdown";
 inline constexpr const char* kAdjustment = "adjustment";
 inline constexpr const char* kShape = "shape";
+// drawn by the editor, which knows the footage under it
+inline constexpr const char* kSpatial = "spatial";
 
 bool isGenerator(const std::string& id);
 QString displayName(const std::string& id);

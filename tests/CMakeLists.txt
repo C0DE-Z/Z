@@ -235,6 +235,7 @@ function(z_add_editor_executable target_name)
     endif()
     set_target_properties(${target_name} PROPERTIES AUTOMOC ON)
     target_link_libraries(${target_name} PRIVATE
+        z_spatial
         z_stack_preview
         z_sandbox_plugins
         Qt6::Core Qt6::Widgets Qt6::Gui Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets OpenGL::GL
@@ -258,6 +259,7 @@ z_add_editor_executable(test_editor
     editor/test_interaction.cpp
     editor/test_polish.cpp
     editor/test_shortcuts.cpp
+    editor/test_spatial_fx.cpp
     editor/test_continuity.cpp)
 target_link_libraries(test_editor PRIVATE Qt6::Test)
 z_stage_plugins(z_test_plugins test_editor)

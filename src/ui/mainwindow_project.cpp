@@ -5,6 +5,7 @@
 #include "engine/audioengine.h"
 #include "engine/thumbnailcache.h"
 #include "engine/waveformcache.h"
+#include "spatial/mesh.h"
 #include "core/shortcutmanager.h"
 #include "ui/components/sourcemonitor.h"
 #include "ui/preferencesdialog.h"
@@ -229,6 +230,7 @@ bool MainWindow::switchProject(const QString& path, const std::function<void(Pro
             }
             recoveredSuggestedPath.clear();
             currentProjectPath = blank || imported ? QString() : QFileInfo(path).absoluteFilePath();
+            Spatial::setAssetFolder(currentProjectPath.isEmpty() ? QString() : QFileInfo(currentProjectPath).absolutePath());
             refreshMediaMetadata();
             savedProjectSnapshot = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
             ++projectCheckRevision;
@@ -460,6 +462,7 @@ bool MainWindow::writeProject(const QString& path) {
     }
     const QString previousPath = currentProjectPath;
     currentProjectPath = absolutePath;
+    Spatial::setAssetFolder(QFileInfo(absolutePath).absolutePath());
     recoveredSuggestedPath.clear();
     savedProjectSnapshot = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
     ++projectCheckRevision;

@@ -3,6 +3,8 @@
 
 #include <QMainWindow>
 #include <functional>
+#include <list>
+#include <optional>
 #include <QTimer>
 #include <QListWidget>
 #include <QTabWidget>
@@ -62,6 +64,10 @@ class AudioMixerPanel;
 class SourceMonitor;
 class ScopesPanel;
 class StackPreview;
+namespace Spatial {
+struct Scene;
+struct DepthMap;
+}
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -175,6 +181,18 @@ private:
     QElapsedTimer previewWait;
     std::string failedPreviewSource;
     QString previewNotice;
+    struct SpatialPicture {
+        QJsonObject settings;
+        double time = 0.0, footageTime = 0.0;
+        QSize size;
+        bool draft = false;
+        QRectF rect;
+        std::shared_ptr<const DecodedVideoFrame> footage;
+        std::shared_ptr<const Spatial::DepthMap> depth;
+        std::shared_ptr<const DecodedVideoFrame> picture;
+    };
+    std::list<SpatialPicture> spatialPictures; // the last few, newest first
+    std::list<std::pair<QJsonObject, std::shared_ptr<const Spatial::Scene>>> spatialScenes;
     void clearProgramPicture();
     void clearPreviewNotice();
     void showPreviewFailure(const std::string& source, double time);
@@ -224,7 +242,18 @@ private:
     void refreshAutoSequenceSize();
     void openSequenceSettings();
     // file > new: text, color matte, bars, counting leader, adjustment layer
-    QString addGeneratorClip(const std::string& generator, QJsonObject settings);
+    // `range` is a start and a length on the timeline, five seconds at the playhead without one
+    QString addGeneratorClip(const std::string& generator, QJsonObject settings, std::optional<std::pair<double, double>> range = {});
+    // 3d scenes. the footage is the first video clip on the tracks below
+    struct SpatialFootage {
+        const ProjectClip* clip = nullptr;
+        double time = 0.0; // in the media
+        QRectF rect{0, 0, 1, 1};
+    };
+    SpatialFootage spatialFootageAt(const ProjectClip& scene, double time) const;
+    std::shared_ptr<const Spatial::Scene> spatialScene(const ProjectClip& clip);
+    std::shared_ptr<const DecodedVideoFrame> spatialLayer(const ProjectClip& clip, double time);
+    QString addSpatialScene(Spatial::Scene scene);
     void addColorMatte();
     void applyDefaultTransition();
     void applyDefaultAudioTransition();

@@ -111,6 +111,7 @@ int testInteractionFlows(EditorHarness& h, const QString& dir, const QString& fi
 int testCutShortcuts(EditorHarness& h, const QString& dir);
 int testCutContinuity(EditorHarness& h, const QString& dir, const QString& source, const QString& flash);
 QString editDemoByKeyboard(EditorHarness& h, const QString& source, const QString& saveAs);
+int testSpatialFx(EditorHarness& h, const QString& dir);
 int testProductPolish(EditorHarness& h, const QString& dir, const QString& first, const QString& second);
 
 namespace {
@@ -10734,6 +10735,13 @@ int main(int argc, char** argv) {
             if (h.openProject(path)) failures += testCutShortcuts(h, dir);
             else CHECK(false, "open linked video and audio for keyboard edits");
             pass("Keyboard routing: Split, Razor, selection and saved bindings");
+        }
+        if (wants("spatial")) {
+            auto shot = track(1);
+            shot.clips.push_back(clip(media.tone, "shot", 0, 3, 0));
+            if (h.openProject(writeProjectFile(dir + "/spatial-start.json", {shot}))) failures += testSpatialFx(h, dir);
+            else CHECK(false, "open a shot for the 3d scene");
+            pass("Spatial FX: scenes in the preview, the project and the export");
         }
         if (wants("continuity")) {
             failures += testCutContinuity(h, dir, media.tone, media.flash);

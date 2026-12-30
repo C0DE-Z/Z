@@ -1088,6 +1088,20 @@ void Timeline::paintGeneratorPreview(QPainter& painter, const ProjectClip& clip,
         painter.restore();
         return;
     }
+    if (clip.generator == Generators::kSpatial) {
+        // a cube. the real picture needs the footage and a 3d renderer
+        const double r = std::clamp(area.height() * 0.3, 3.0, 14.0);
+        const QPointF c(area.left() + r * 1.6, area.center().y() + 0.5), side(r * 0.87, r * 0.5), down(0, r);
+        const QPointF across(-side.x(), side.y());
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(QColor(255, 255, 255, 170), 1.2));
+        painter.drawPolygon(QPolygonF({c - down, c - down + side, c - down + side + down, c + down, c - down + across + down, c - down + across}));
+        painter.drawLine(c, c + down);
+        painter.drawLine(c, c - down + side);
+        painter.drawLine(c, c - down + across);
+        painter.restore();
+        return;
+    }
     const int height = area.height();
     const int width = std::max(8, static_cast<int>(std::lround(height * 16.0 / 9.0)));
     static QCache<QString, QImage> previews(48);

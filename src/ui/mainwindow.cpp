@@ -12,6 +12,7 @@
 #include "core/timecode.h"
 #include "core/audiotransitions.h"
 #include "engine/generators.h"
+#include "spatial/scene.h"
 #include "ui/components/audiomixerpanel.h"
 #include "ui/components/sourcemonitor.h"
 #include "ui/labelui.h"
@@ -1105,6 +1106,12 @@ void MainWindow::createMenus() {
             addGeneratorClip(Generators::kShape, settings);
         })->setObjectName(name);
     }
+    auto* sceneAct = newItemMenu->addAction("3D Scene", this, [this] {
+        Spatial::Scene scene = Spatial::Scene::starter();
+        scene.add(Spatial::ObjectType::Mesh, "cube", "Cube").values[Spatial::PositionY] = 0.5;
+        addSpatialScene(std::move(scene));
+    });
+    sceneAct->setObjectName("newSpatialAction");
     newItemMenu->addSeparator();
     auto* adjustment = newItemMenu->addAction("Adjustment Layer", this, [this] { addGeneratorClip(Generators::kAdjustment, {}); });
     adjustment->setObjectName("newAdjustmentAction");
