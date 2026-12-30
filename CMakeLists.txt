@@ -78,6 +78,7 @@ set(Z_SOURCES
     src/engine/colourspace.cpp
     src/engine/cpueffects.cpp
     src/engine/detector.cpp
+    src/engine/depthmodel.cpp
     src/engine/yolomodel.cpp
     src/engine/detectionworker.cpp
     src/engine/videoengine.cpp
@@ -166,6 +167,7 @@ set(Z_HEADERS
     src/engine/colourspace.h
     src/engine/cpueffects.h
     src/engine/detector.h
+    src/engine/depthmodel.h
     src/engine/yolomodel.h
     src/engine/detectionworker.h
     src/engine/videoengine.h
@@ -251,6 +253,7 @@ add_library(z_spatial STATIC
     src/spatial/mesh.cpp
     src/spatial/meshfile.cpp
     src/spatial/particles.cpp
+    src/spatial/depthstore.cpp
     src/spatial/renderer.cpp
     # shared with the editor, the linker only takes it when nobody else has it
     src/core/keyframe.cpp
@@ -405,6 +408,23 @@ option(Z_BUILD_TESTS "Build the unit tests, editor tests and benchmarks" ON)
 if(Z_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+# depth models run through onnx runtime. windows gets it with DirectML below,
+# elsewhere an installed one is used, or OpenCV when there is none
+if(NOT WIN32)
+    find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntime onnxruntime/core/session)
+    find_library(ONNXRUNTIME_LIBRARY onnxruntime)
+    if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+        message(STATUS "ONNX Runtime: ${ONNXRUNTIME_LIBRARY}")
+        foreach(target z test_editor editor_bench test_depth)
+            if(TARGET ${target})
+                target_link_libraries(${target} PRIVATE "${ONNXRUNTIME_LIBRARY}")
+                set_source_files_properties("${CMAKE_SOURCE_DIR}/src/engine/depthmodel.cpp" TARGET_DIRECTORY ${target}
+                    PROPERTIES COMPILE_DEFINITIONS Z_ONNXRUNTIME=1 INCLUDE_DIRECTORIES "${ONNXRUNTIME_INCLUDE_DIR}")
+            endif()
+        endforeach()
+    endif()
 endif()
 
 if(WIN32 AND OpenCV_FOUND AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Rr][Mm]")

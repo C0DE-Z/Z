@@ -1,56 +1,11 @@
 #pragma once
 
-// load DirectML on demand so a missing runtime cannot prevent startup
-#define ORT_API_MANUAL_INIT
-#include <onnxruntime_cxx_api.h>
-#include <windows.h>
-#include <dxgi.h>
+#include "engine/ortruntime.h"
 #include <array>
-#include <bit>
-#include <stdexcept>
 
 class YoloDirectML {
-    using AppendProvider = OrtStatus*(ORT_API_CALL*)(OrtSessionOptions*, int);
-
-    static AppendProvider runtime() {
-        // the api table is process-wide and must outlive every ort object
-        static const auto provider = [] {
-            const auto module = LoadLibraryExW(L"onnxruntime.dll", nullptr,
-                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if (!module) throw std::runtime_error("ONNX Runtime DLL unavailable");
-            auto base = std::bit_cast<decltype(&OrtGetApiBase)>(GetProcAddress(module, "OrtGetApiBase"));
-            auto append = std::bit_cast<AppendProvider>(GetProcAddress(module, "OrtSessionOptionsAppendExecutionProvider_DML"));
-            const OrtApi* api = base ? base()->GetApi(ORT_API_VERSION) : nullptr;
-            if (!api || !append) throw std::runtime_error("DirectML provider unavailable");
-            Ort::InitApi(api);
-            return append;
-        }();
-        return provider;
-    }
-
-    static int gpuIndex() {
-        IDXGIFactory1* factory = nullptr;
-        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
-            throw std::runtime_error("Cannot enumerate graphics adapters");
-        SIZE_T memory = 0;
-        int best = -1;
-        IDXGIAdapter1* adapter = nullptr;
-        for (UINT index = 0; factory->EnumAdapters1(index, &adapter) == S_OK; ++index) {
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-                (best < 0 || desc.DedicatedVideoMemory > memory)) {
-                best = static_cast<int>(index);
-                memory = desc.DedicatedVideoMemory;
-            }
-            adapter->Release();
-        }
-        factory->Release();
-        if (best < 0) throw std::runtime_error("No hardware adapter available");
-        return best;
-    }
-
     // declaration order matters: initialize the api before constructing env
-    AppendProvider append = runtime();
+    OrtRuntime::AppendProvider append = OrtRuntime::directMl();
     Ort::Env env{ORT_LOGGING_LEVEL_ERROR, "Z YOLO"};
     Ort::Session session{nullptr};
     Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -65,7 +20,7 @@ public:
     explicit YoloDirectML(const std::string& path) {
         Ort::SessionOptions options;
         options.DisableMemPattern().SetExecutionMode(ORT_SEQUENTIAL).SetIntraOpNumThreads(1);
-        Ort::ThrowOnError(append(options, gpuIndex()));
+        Ort::ThrowOnError(append(options, OrtRuntime::gpuIndex()));
         const std::filesystem::path model(std::u8string(path.begin(), path.end()));
         session = Ort::Session(env, model.c_str(), options);
         if (session.GetInputCount() != 1 || session.GetOutputCount() < 1 || session.GetOutputCount() > 2)

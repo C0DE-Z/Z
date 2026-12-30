@@ -48,9 +48,13 @@ foreach(pkg ort directml)
 endforeach()
 configure_file("${dml_root}/directml/LICENSE.txt" "${dml_root}/licenses/DirectML-LICENSE.txt" COPYONLY)
 
-foreach(target z test_editor test_detector test_render_masks bench_export editor_bench)
+foreach(target z test_editor test_detector test_render_masks bench_export editor_bench test_depth)
     if(TARGET ${target})
         target_link_libraries(${target} PRIVATE dxgi)
+        if(target MATCHES "^(z|test_editor|editor_bench|test_depth)$")
+            set_source_files_properties("${CMAKE_SOURCE_DIR}/src/engine/depthmodel.cpp" TARGET_DIRECTORY ${target}
+                PROPERTIES COMPILE_DEFINITIONS Z_DIRECTML=1 INCLUDE_DIRECTORIES "${dml_root}/ort/build/native/include")
+        endif()
         if(target STREQUAL "z" OR target STREQUAL "test_detector")
             set_source_files_properties("${CMAKE_SOURCE_DIR}/src/engine/detector.cpp" TARGET_DIRECTORY ${target}
                 PROPERTIES COMPILE_DEFINITIONS Z_DIRECTML=1 INCLUDE_DIRECTORIES "${dml_root}/ort/build/native/include")

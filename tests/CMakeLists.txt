@@ -366,6 +366,18 @@ add_test(NAME AudioTests COMMAND test_audio)
 # the device part still runs (callbacks, clock, levels) but writes silence
 set_tests_properties(AudioTests PROPERTIES ENVIRONMENT "Z_AUDIO_MUTED=1")
 
+# depth maps: alignment, smoothing and the cache. the network itself only with Z_TEST_DEPTH_MODEL
+add_executable(test_depth
+    unit/test_depth.cpp
+    ../src/engine/depthmodel.cpp
+    ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
+    ../src/engine/cpueffects.cpp
+)
+target_link_libraries(test_depth PRIVATE z_spatial
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
+add_test(NAME DepthTests COMMAND test_depth)
+
 # skip codec transition tests without the FFmpeg cli
 add_executable(test_transitions
     unit/test_transitions.cpp
