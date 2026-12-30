@@ -105,6 +105,11 @@ int main() {
         wall = wall || (f.name == "Wall" && n.z() > 0.995f && std::abs(at.z() + 8) < 0.2f);
     }
     check(floor && wall, "the floor and the wall are found where they are");
+    auto sky = std::make_shared<DepthMap>(*views[6].depth);
+    std::fill(sky->values.begin(), sky->values.end(), uint16_t(6100));
+    Reconstruct::View up = views[6];
+    up.depth = sky;
+    check(Reconstruct::flats(up).empty(), "an empty sky is no wall");
 
     std::vector<Reconstruct::Sample> samples;
     DepthSettings truth, fit;

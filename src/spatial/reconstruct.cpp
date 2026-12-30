@@ -384,7 +384,10 @@ std::vector<Flat> flats(const View& view, int most) {
         bool taken = false;
     };
     std::vector<Spot> spots;
+    // the network gives sky the lowest value there is, all of it the same. that is no wall
+    const double sky = view.depth->values.empty() ? 0.0 : *std::min_element(view.depth->values.begin(), view.depth->values.end()) / 65535.0 + 0.002;
     for (int y = 2; y + 2 < range.h; ++y) for (int x = 2; x + 2 < range.w; ++x) {
+        if (view.depth->sample((x + 0.5) / range.w, (y + 0.5) / range.h) < sky) continue;
         const auto at = [&](int cx, int cy) { return lens.point((cx + 0.5) / range.w, (cy + 0.5) / range.h, range.at(cx, cy)); };
         if (range.at(x, y) <= 0 || range.at(x - 2, y) <= 0 || range.at(x + 2, y) <= 0 || range.at(x, y - 2) <= 0 || range.at(x, y + 2) <= 0) continue;
         const QVector3D n = QVector3D::crossProduct(at(x + 2, y) - at(x - 2, y), at(x, y - 2) - at(x, y + 2)).normalized();
