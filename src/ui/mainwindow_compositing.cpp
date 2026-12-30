@@ -976,6 +976,7 @@ void MainWindow::onDirectEdited(const TransformOverlay::State& state) {
 }
 
 void MainWindow::refreshGeneratorPanel() {
+    refreshSpatialEditor();
     if (!generatorPanel) return;
     const ProjectClip* clip = motionTargetClip();
     if (!clip || clip->generator.empty()) {

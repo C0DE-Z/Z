@@ -1578,6 +1578,7 @@ void MainWindow::createDocks() {
     createAudioMixerPanel(inspectorDock);
     createHistoryPanel(inspectorDock);
     createMarkersPanel(inspectorDock);
+    createSpatialPanels(sidebarDock, inspectorDock);
     timelinePanel->setThumbnailMode(static_cast<Timeline::Thumbnails>(
         std::clamp(QSettings().value("Timeline/Thumbnails", 3).toInt(), 0, 3)));
     timelinePanel->setShowDuplicateFrames(QSettings().value("Timeline/DuplicateFrames", false).toBool());

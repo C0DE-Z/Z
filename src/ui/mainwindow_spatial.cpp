@@ -1,7 +1,11 @@
 #include "mainwindow.h"
+#include "core/appstate.h"
 #include "engine/generators.h"
 #include "spatial/mesh.h"
 #include "spatial/renderer.h"
+#include "ui/components/generatorpanel.h"
+#include "ui/spatial/spatialpanel.h"
+#include "ui/spatial/spatialview.h"
 
 #include <QStatusBar>
 
@@ -126,4 +130,122 @@ QString MainWindow::addSpatialScene(Spatial::Scene scene) {
         }
     }
     return addGeneratorClip(Generators::kSpatial, scene.toJson(), range);
+}
+
+void MainWindow::createSpatialPanels(QDockWidget* left, QDockWidget* right) {
+    spatialEditor = new SpatialEditor(this);
+    const auto dockFor = [this](const QString& title, const char* name, QWidget* panel, Qt::DockWidgetArea area, QDockWidget* with) {
+        auto* dock = new QDockWidget(title, this);
+        dock->setObjectName(name);
+        dock->setAllowedAreas(Qt::AllDockWidgetAreas);
+        dock->setWidget(panel);
+        panelDocks.append(dock);
+        addDockWidget(area, dock);
+        if (with) tabifyDockWidget(with, dock);
+        dock->hide();
+        if (with) with->raise();
+        connect(dock, &QDockWidget::visibilityChanged, this, [this](bool visible) { if (visible) refreshSpatialEditor(); });
+        return dock;
+    };
+    spatialView = new SpatialView(spatialEditor, this);
+    dockFor("3D Viewport", "panelSpatialView", spatialView, Qt::LeftDockWidgetArea, left);
+    spatialPanel = new SpatialPanel(spatialEditor, this);
+    dockFor("3D Scene", "panelSpatialScene", spatialPanel, Qt::RightDockWidgetArea, right);
+
+    spatialEditor->footageFrame = [this]() -> std::shared_ptr<const DecodedVideoFrame> {
+        const auto* clip = findClipById(spatialEditor->clipId());
+        const auto footage = clip ? spatialFootageAt(*clip, currentPlayhead) : SpatialFootage{};
+        if (!footage.clip) return nullptr;
+        return underlayFrame(footage.clip->mediaId.empty() ? footage.clip->id : footage.clip->mediaId, footage.time);
+    };
+    connect(generatorPanel, &GeneratorPanel::spatialRequested, this, [this] { applyWorkspacePreset("Spatial FX"); });
+    connect(spatialEditor, &SpatialEditor::edited, this, &MainWindow::onSpatialEdited);
+    connect(spatialEditor, &SpatialEditor::message, this, [this](const QString& text) { statusBar()->showMessage(text, 6000); });
+    connect(spatialEditor, &SpatialEditor::seekRequested, this, [this](double time) {
+        const auto* clip = findClipById(spatialEditor->clipId());
+        if (!clip) return;
+        const double last = clip->timelineStart + clip->sourceDuration - 0.5 / sequenceFrameRate();
+        onTimelineScrubbed(std::clamp(clip->timelineAtContent(time), clip->timelineStart, std::max(clip->timelineStart, last)));
+    });
+    connect(spatialPanel, &SpatialPanel::focusRequested, spatialView->viewport(), &SpatialViewport::frameSelection);
+    connect(spatialPanel, &SpatialPanel::lookThroughRequested, spatialView->viewport(), [this] { spatialView->viewport()->setLook(SpatialViewport::Look::Camera); });
+}
+
+const ProjectClip* MainWindow::findClipById(const QString& id) const {
+    const std::string wanted = id.toStdString();
+    for (const auto& track : Project::instance().getTracks()) {
+        for (const auto& clip : track.clips) if (clip.id == wanted) return &clip;
+    }
+    return nullptr;
+}
+
+void MainWindow::refreshSpatialEditor() {
+    if (!spatialEditor || !spatialView || (!spatialView->isVisible() && !spatialPanel->isVisible())) return;
+    const auto scene = [](const ProjectClip* clip) { return clip && clip->generator == Generators::kSpatial; };
+    const auto under = [this](const ProjectClip* clip) {
+        return currentPlayhead >= clip->timelineStart && currentPlayhead < clip->timelineStart + clip->sourceDuration;
+    };
+    const ProjectClip* clip = findClipById(selectedClipId);
+    if (!scene(clip)) {
+        // selecting the footage doesnt close the scene over it
+        clip = findClipById(spatialEditor->clipId());
+        if (!scene(clip) || !under(clip)) {
+            const ProjectClip* here = nullptr;
+            for (const auto& track : Project::instance().getTracks()) {
+                if (track.type != TimelineTrackType::Video || track.hidden) continue;
+                for (const auto& c : track.clips) if (scene(&c) && under(&c)) here = &c;
+            }
+            if (here) clip = here;
+            else if (!scene(clip)) clip = nullptr;
+        }
+    }
+    if (!clip) {
+        if (spatialEditor->open()) spatialEditor->setClip({}, {}, sequenceFrameSize());
+        return;
+    }
+    spatialEditor->setClip(QString::fromStdString(clip->id), clip->generatorSettings, sequenceFrameSize());
+    const double at = std::clamp(currentPlayhead, clip->timelineStart, clip->timelineStart + std::max(0.0, clip->sourceDuration - 1e-4));
+    const auto clock = clip->generatorTimeAt(at);
+    SpatialEditor::Shot shot;
+    const auto footage = spatialFootageAt(*clip, at);
+    shot.time = clock.position;
+    shot.length = clock.duration;
+    shot.fps = sequenceFrameRate();
+    if (footage.clip) {
+        const std::string key = footage.clip->mediaId.empty() ? footage.clip->id : footage.clip->mediaId;
+        shot.media = QString::fromStdString(footage.clip->filePath);
+        shot.time = footage.time;
+        shot.rect = footage.rect;
+        shot.fps = VideoEngine::instance().getFps(key);
+        const double from = std::max(clip->timelineStart, footage.clip->timelineStart);
+        const double to = std::min(clip->timelineStart + clip->sourceDuration, footage.clip->timelineStart + footage.clip->sourceDuration);
+        const double a = pictureSourceTime(*footage.clip, from), b = pictureSourceTime(*footage.clip, to);
+        shot.start = std::min(a, b);
+        shot.length = std::abs(b - a);
+    }
+    spatialEditor->setMoment(clock.position, clock.duration, shot);
+}
+
+void MainWindow::onSpatialEdited(const QJsonObject& settings, const QString& what, int gesture) {
+    auto& tracks = Project::instance().getTracks();
+    for (auto& track : tracks) {
+        for (auto& clip : track.clips) {
+            if (clip.id != spatialEditor->clipId().toStdString()) continue;
+            if (track.locked) {
+                statusBar()->showMessage("The scene's track is locked. Unlock it to change the scene.", 3000);
+                refreshSpatialEditor();
+                return;
+            }
+            const bool same = gesture == lastSpatialGesture && what == lastSpatialWhat && spatialEditCounter == editCounter;
+            const std::string id = clip.id;
+            if (!same) AppState::instance().pushUndoState(what);
+            lastSpatialGesture = gesture;
+            lastSpatialWhat = what;
+            spatialEditCounter = editCounter;
+            // the snapshot can move the clips
+            if (auto* mine = const_cast<ProjectClip*>(findClipById(QString::fromStdString(id)))) mine->generatorSettings = settings;
+            onTimelineScrubbed(currentPlayhead);
+            return;
+        }
+    }
 }

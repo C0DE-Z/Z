@@ -5,6 +5,8 @@
 #include "engine/videodecoder.h"
 #include "spatial/renderer.h"
 #include "spatial/scene.h"
+#include "ui/spatial/spatialpanel.h"
+#include "ui/spatial/spatialview.h"
 
 #include <QAction>
 #include <QCheckBox>
@@ -15,6 +17,12 @@
 #include <QImage>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QDoubleSpinBox>
+#include <QDir>
+#include <QDockWidget>
+#include <QTabWidget>
 
 #include <cmath>
 #include <cstdio>
@@ -144,6 +152,125 @@ void testLayer(EditorHarness& h, const QString& dir) {
     check(wrong == 0 && seen == 13, "every exported frame has the object of its own time");
 }
 
+// what the window looks like, for a person to check
+void shoot(EditorHarness& h, const char* name) {
+    const QString folder = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    if (folder.isEmpty()) return;
+    h.pump(150);
+    QDir().mkpath(folder);
+    h.window().grab().save(QDir(folder).filePath(QString("spatial-%1.png").arg(name)));
+}
+
+void testWorkspace(EditorHarness& h) {
+    h.workspace("Spatial FX");
+    h.pump(200);
+    SpatialEditor* editor = h.spatialEditor();
+    SpatialViewport* view = h.spatialView()->viewport();
+    check(view->isVisible() && h.spatialPanel()->isVisible(), "the workspace shows the viewport and the scene");
+    auto* tree = h.spatialPanel()->findChild<QTreeWidget*>("spatialTree");
+    check(editor->open() && tree && tree->topLevelItemCount() == int(editor->scene().objects.size()), "the scene at the playhead opens by itself");
+    if (!editor->open()) return;
+    h.scrub(1.5);
+    h.pump(80);
+
+    const QString cube = editor->add(ObjectType::Mesh, "cube", "Box", [](Object& o) { o.values[PositionY] = 0.5; });
+    h.waitUntil([&] { return view->settled(); }, 2000);
+    const auto place = [&](const QString& id) { return editor->scene().placement(*editor->scene().find(id), editor->time(), editor->shot().time).column(3).toVector3D(); };
+    const auto on = [&](const QString& id) { return view->toScreen(place(id)).value_or(QPointF(-1, -1)).toPoint(); };
+    check(sceneClip()->generatorSettings == editor->scene().toJson(), "edits land in the clip");
+    editor->select({});
+    h.click(view, on(cube));
+    check(editor->selection() == QStringList{cube}, "clicking an object selects it");
+    h.click(view, QPoint(view->width() - 30, 40));
+    check(editor->selection().isEmpty(), "clicking nothing clears the selection");
+
+    const double before = place(cube).x();
+    editor->select({cube});
+    view->setTool(SpatialViewport::Tool::Move);
+    if (const auto arrow = view->handle(0)) {
+        const QPoint from = arrow->toPoint();
+        h.drag(view, from, from + QPoint(60, 0));
+        const QVector3D now = place(cube);
+        check(now.x() > before + 0.2 && std::abs(now.y() - 0.5) < 1e-4 && std::abs(now.z()) < 1e-4, "dragging the red arrow moves along x only");
+        h.undo()->trigger();
+        h.pump(60);
+        check(std::abs(place(cube).x() - before) < 1e-5, "one undo takes the whole drag back");
+        view->setSnapping(true);
+        h.drag(view, from, from + QPoint(60, 0));
+        const double x = place(cube).x() * 4;
+        check(std::abs(x - std::round(x)) < 1e-3, "snapping lands on quarters");
+        view->setSnapping(false);
+    } else {
+        check(false, "the move gizmo is there");
+    }
+    view->setTool(SpatialViewport::Tool::Rotate);
+    if (const auto ring = view->handle(2)) {
+        h.drag(view, ring->toPoint(), ring->toPoint() + QPoint(-40, 0));
+        const Object* o = editor->scene().find(cube);
+        check(std::abs(o->values[RotationZ]) > 3 && std::abs(o->values[RotationX]) < 0.01, "dragging the blue ring turns around z");
+    }
+    view->setTool(SpatialViewport::Tool::Scale);
+    if (const auto arm = view->handle(1)) {
+        h.drag(view, arm->toPoint(), arm->toPoint() - QPoint(0, 40));
+        const Object* o = editor->scene().find(cube);
+        check(o->values[ScaleY] > 1.1 && std::abs(o->values[ScaleX] - 1) < 1e-4, "dragging the green arm stretches y");
+    }
+
+    // keyframes from the panel and the viewport share one curve
+    editor->editSelected("Reset", [](Object& o) { for (int k : {ScaleX, ScaleY, ScaleZ}) o.values[size_t(k)] = 1; });
+    auto* key = h.spatialPanel()->findChild<QToolButton*>("key_px");
+    check(key != nullptr, "position has a keyframe button");
+    if (key) {
+        h.scrub(0.5);
+        key->click();
+        h.scrub(2.5);
+        h.pump(60);
+        view->setTool(SpatialViewport::Tool::Move);
+        if (const auto arrow = view->handle(0)) h.drag(view, arrow->toPoint(), arrow->toPoint() + QPoint(70, 0));
+        const Object* o = editor->scene().find(cube);
+        check(o->curves[PositionX].getKeyframes().size() == 2 && o->at(PositionX, 2.5) > o->at(PositionX, 0.5) + 0.2, "moving an animated object leaves a keyframe");
+        const double middle = o->at(PositionX, 1.5);
+        check(middle > o->at(PositionX, 0.5) && middle < o->at(PositionX, 2.5), "and it travels in between");
+    }
+
+    // the scene list
+    const QString ball = editor->add(ObjectType::Mesh, "sphere", "Ball", [](Object& o) { o.values[PositionX] = -1.5; o.values[PositionY] = 1; });
+    const QVector3D where = place(ball);
+    editor->edit("Parent", [&](Scene& s) { s.setParent(ball, cube, editor->time(), editor->shot().time); });
+    check((place(ball) - where).length() < 1e-4, "parenting leaves things where they are");
+    editor->select({ball});
+    auto* spin = h.spatialPanel()->findChild<QDoubleSpinBox*>("sy");
+    check(spin != nullptr, "scale is in the panel");
+    if (spin) {
+        spin->setValue(1.5);
+        check(std::abs(editor->scene().find(ball)->values[ScaleY] - 1.5) < 1e-9, "typing a value changes the object");
+    }
+    editor->duplicateSelected();
+    const size_t count = editor->scene().objects.size();
+    editor->removeSelected();
+    check(editor->scene().objects.size() == count - 1, "delete removes the copy");
+
+    editor->select({cube});
+    editor->add(ObjectType::Mesh, "plane", "Ground", [](Object& o) {
+        o.shading = Shading::ShadowCatcher;
+        o.values[RotationX] = -90;
+        o.values[ScaleX] = o.values[ScaleY] = 12;
+    });
+    editor->select({cube});
+    shoot(h, "camera");
+    h.keyPress(view, Qt::Key_F);
+    check(view->look() == SpatialViewport::Look::Free, "f frames the selection");
+    shoot(h, "free");
+    view->setLook(SpatialViewport::Look::Top);
+    shoot(h, "top");
+    view->setLook(SpatialViewport::Look::Camera);
+    editor->select({});
+    h.spatialPanel()->pages()->setCurrentIndex(1);
+    shoot(h, "world");
+    h.workspace("Editing");
+    check(!h.spatialView()->isVisible(), "the editing workspace puts the 3d panels away");
+}
+
 } // namespace
 
 int testSpatialFx(EditorHarness& h, const QString& dir) {
@@ -154,5 +281,6 @@ int testSpatialFx(EditorHarness& h, const QString& dir) {
         return 0;
     }
     testLayer(h, dir);
+    testWorkspace(h);
     return failures;
 }

@@ -64,6 +64,9 @@ class AudioMixerPanel;
 class SourceMonitor;
 class ScopesPanel;
 class StackPreview;
+class SpatialEditor;
+class SpatialView;
+class SpatialPanel;
 namespace Spatial {
 struct Scene;
 struct DepthMap;
@@ -254,6 +257,16 @@ private:
     std::shared_ptr<const Spatial::Scene> spatialScene(const ProjectClip& clip);
     std::shared_ptr<const DecodedVideoFrame> spatialLayer(const ProjectClip& clip, double time);
     QString addSpatialScene(Spatial::Scene scene);
+    void createSpatialPanels(QDockWidget* left, QDockWidget* right);
+    const ProjectClip* findClipById(const QString& id) const;
+    void refreshSpatialEditor();
+    void onSpatialEdited(const QJsonObject& settings, const QString& what, int gesture);
+    SpatialEditor* spatialEditor = nullptr;
+    SpatialView* spatialView = nullptr;
+    SpatialPanel* spatialPanel = nullptr;
+    int lastSpatialGesture = -1;
+    QString lastSpatialWhat;
+    quint64 spatialEditCounter = 0;
     void addColorMatte();
     void applyDefaultTransition();
     void applyDefaultAudioTransition();

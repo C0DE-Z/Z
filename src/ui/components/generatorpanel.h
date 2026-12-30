@@ -13,6 +13,7 @@ class QFontComboBox;
 class QGroupBox;
 class QLabel;
 class QPlainTextEdit;
+class QPushButton;
 class QSpinBox;
 class QToolButton;
 
@@ -26,6 +27,7 @@ public:
 
 signals:
     void settingsChanged(const QJsonObject& settings, const QString& what);
+    void spatialRequested();
 
 private:
     std::string generator;
@@ -85,6 +87,7 @@ private:
     QDoubleSpinBox* shapeStrokeWidth = nullptr;
 
     QLabel* note = nullptr;
+    QPushButton* openSpatial = nullptr;
 
     void change(const QString& key, const QJsonValue& value, const QString& what);
     QToolButton* colorButton(const QString& name, const QString& key, const QString& what, const QString& fallback);
