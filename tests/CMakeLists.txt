@@ -320,6 +320,9 @@ add_test(NAME SpatialTests COMMAND test_spatial)
 add_executable(test_tracking unit/test_tracking.cpp)
 target_link_libraries(test_tracking PRIVATE z_spatial)
 add_test(NAME TrackingTests COMMAND test_tracking)
+add_executable(test_reconstruct unit/test_reconstruct.cpp)
+target_link_libraries(test_reconstruct PRIVATE z_spatial)
+add_test(NAME ReconstructTests COMMAND test_reconstruct)
 add_executable(test_spatial_render unit/test_spatial_render.cpp)
 target_link_libraries(test_spatial_render PRIVATE z_spatial)
 add_test(NAME SpatialRenderTests COMMAND test_spatial_render)
@@ -380,6 +383,20 @@ add_executable(test_depth
 target_link_libraries(test_depth PRIVATE z_spatial
     PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
 add_test(NAME DepthTests COMMAND test_depth)
+
+# from an encoded video to surface tracks, a solved camera and geometry
+add_executable(test_spatialjobs
+    unit/test_spatialjobs.cpp
+    ../src/engine/spatialjobs.cpp
+    ../src/engine/depthmodel.cpp
+    ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
+    ../src/engine/cpueffects.cpp
+)
+target_link_libraries(test_spatialjobs PRIVATE z_spatial
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
+add_test(NAME SpatialJobTests COMMAND test_spatialjobs)
+set_tests_properties(SpatialJobTests PROPERTIES TIMEOUT 300)
 
 # skip codec transition tests without the FFmpeg cli
 add_executable(test_transitions

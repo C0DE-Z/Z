@@ -79,6 +79,255 @@ QString keptKey;
 
 } // namespace
 
+namespace {
+
+struct Shown {
+    double time = 0.0;
+    std::shared_ptr<DecodedVideoFrame> frame;
+    Tracking::Pyramid grey;
+};
+
+Tracking::Pyramid greyOf(const DecodedVideoFrame& f) {
+    Tracking::Grey g;
+    g.width = f.width;
+    g.height = f.height;
+    g.values.resize(size_t(f.width) * f.height);
+    for (int y = 0; y < f.height; ++y) {
+        const uint8_t* row = f.rgbData.data() + size_t(f.height - 1 - y) * f.width * 3;
+        float* to = g.values.data() + size_t(y) * f.width;
+        for (int x = 0; x < f.width; ++x) to[x] = row[x * 3] * 0.299f + row[x * 3 + 1] * 0.587f + row[x * 3 + 2] * 0.114f;
+    }
+    return Tracking::Pyramid::of(std::move(g));
+}
+
+void trackingSize(VideoDecoder& decoder) {
+    // a pixel in a picture about 1000 wide is as exact as footage gets
+    decoder.setPlaybackQuality(std::clamp(int(std::lround(decoder.getWidth() / 1000.0)), 1, 8));
+}
+
+// every frame from `start` to `end`, read ahead on another thread. false from `use` stops
+bool eachFrame(VideoDecoder& decoder, double start, double end, const std::function<bool(Shown&)>& use) {
+    const double length = 1.0 / std::max(1.0, decoder.getFps());
+    std::atomic<bool> stop{false};
+    Belt<std::shared_ptr<Shown>> belt;
+    const std::unique_ptr<QThread> reading(QThread::create([&] {
+        for (double t = start; !stop;) {
+            auto one = std::make_shared<Shown>();
+            one->frame = std::make_shared<DecodedVideoFrame>();
+            if (!decoder.decodeFrameAt(t, *one->frame, [&] { return stop.load(); }) || one->frame->rgbData.empty()) break;
+            one->time = one->frame->timestamp;
+            if (one->time > end + length * 0.25) break;
+            one->grey = greyOf(*one->frame);
+            const double at = one->time;
+            belt.push(std::move(one));
+            const double next = std::max(at + length, t + length * 0.5) + length * 0.25;
+            if (next > end + length * 0.5) break;
+            t = next;
+        }
+        belt.finish();
+    }));
+    reading->start();
+    std::shared_ptr<Shown> one;
+    bool whole = true;
+    while (belt.pop(one)) {
+        if (stop || use(*one)) continue;
+        stop = true;
+        whole = false;
+        belt.finish();
+    }
+    reading->wait();
+    return whole;
+}
+
+} // namespace
+
+SurfaceOutcome trackSurface(const SurfaceJob& job, const Progress& progress) {
+    SurfaceOutcome out;
+    VideoDecoder decoder;
+    if (!decoder.openFile(job.media.toStdString(), false, false)) {
+        out.error = "The footage could not be opened.";
+        return out;
+    }
+    trackingSize(decoder);
+    const double length = 1.0 / std::max(1.0, decoder.getFps()), whole = std::max(length, job.end - (job.backwards ? job.start : job.time));
+    double done = 0;
+    const auto tell = [&](double step) {
+        done += step;
+        if (progress && !progress(std::clamp(done / whole, 0.0, 1.0), "Tracking the surface")) out.cancelled = true;
+        return !out.cancelled;
+    };
+    Tracking::SurfaceTracker tracker;
+    Tracking::Pyramid first;
+    std::vector<SurfaceFrame> later, earlier;
+    SurfaceFrame start = job.from;
+    const auto take = [&](const Shown& one, std::vector<SurfaceFrame>& into) {
+        const auto r = tracker.next(one.grey);
+        if (r.lost) {
+            if (out.lostAt < 0) out.lostAt = one.time;
+            return false;
+        }
+        SurfaceFrame f;
+        f.time = one.time;
+        f.corners = r.corners;
+        f.confidence = float(r.confidence);
+        into.push_back(f);
+        return tell(length);
+    };
+    eachFrame(decoder, job.time, job.end, [&](Shown& one) {
+        if (first.empty()) {
+            first = one.grey;
+            start.time = one.time;
+            tracker.begin(one.grey, start.corners);
+            return tell(0);
+        }
+        return take(one, later);
+    });
+    if (first.empty()) {
+        out.error = "There is no frame at the playhead.";
+        return out;
+    }
+    if (job.backwards && !out.cancelled) {
+        tracker.begin(first, start.corners);
+        // video only plays forwards, so in pieces that are turned around
+        double until = start.time - length * 0.5;
+        const double piece = 24 * length;
+        bool going = true;
+        while (going && until > job.start - length * 0.25 && !out.cancelled) {
+            std::vector<Shown> held;
+            const double from = std::max(job.start, until - piece);
+            going = eachFrame(decoder, from, until, [&](Shown& one) {
+                if (one.time < until && (held.empty() || one.time > held.back().time + length * 0.25)) held.push_back({one.time, nullptr, std::move(one.grey)});
+                return tell(0);
+            });
+            for (auto it = held.rbegin(); it != held.rend() && going; ++it) going = take(*it, earlier);
+            if (held.empty() || from <= job.start) break;
+            until = held.front().time - length * 0.25;
+        }
+    }
+    out.track.assign(earlier.rbegin(), earlier.rend());
+    start.manual = true;
+    out.track.push_back(start);
+    out.track.insert(out.track.end(), later.begin(), later.end());
+    out.frames = int(out.track.size());
+    out.ok = !out.cancelled;
+    return out;
+}
+
+CameraOutcome solveCamera(const CameraJob& job, const Progress& progress) {
+    CameraOutcome out;
+    VideoDecoder decoder;
+    if (!decoder.openFile(job.media.toStdString(), false, false)) {
+        out.error = "The footage could not be opened.";
+        return out;
+    }
+    trackingSize(decoder);
+    Solver::Tracks tracks(job.points);
+    const double whole = std::max(1e-6, job.end - job.start);
+    eachFrame(decoder, job.start, job.end, [&](Shown& one) {
+        const DecodedVideoFrame& f = *one.frame;
+        tracks.add(one.grey, one.time, [&f](double x, double y) {
+            const uint8_t* p = f.rgbData.data() + (size_t(f.height - 1 - std::clamp(int(y), 0, f.height - 1)) * f.width + std::clamp(int(x), 0, f.width - 1)) * 3;
+            return qRgb(p[0], p[1], p[2]);
+        });
+        if (progress && !progress(std::clamp((one.time - job.start) / whole, 0.0, 1.0) * 0.6, "Following points")) out.cancelled = true;
+        return !out.cancelled;
+    });
+    if (out.cancelled) return out;
+    out.frames = tracks.frames();
+    out.result = Solver::solve(tracks, job.options, [&](double at) { return !progress || progress(0.6 + at * 0.4, "Solving the camera"); });
+    out.cancelled = out.result.cancelled;
+    out.error = out.result.error;
+    out.ok = out.result.ok && !out.cancelled;
+    out.result.solve.source = job.media;
+    return out;
+}
+
+bool rangeFromSolve(const QString& media, Scene& scene, double start, double end) {
+    if (scene.depth.maps.isEmpty() || scene.solve.empty() || scene.solve.points.empty()) return false;
+    const auto store = DepthStore::open(media, scene.depth.maps);
+    std::vector<double> times;
+    for (double t : store->times()) if (t >= start - 0.01 && t <= end + 0.01) times.push_back(t);
+    std::vector<Reconstruct::Sample> samples;
+    const QMatrix4x4 place = scene.solve.alignment();
+    for (size_t i = 0; i < times.size(); i += std::max<size_t>(1, times.size() / 12)) {
+        const auto map = store->at(times[i], 0.01);
+        if (!map) continue;
+        const QMatrix4x4 view = scene.cameraPose(0, times[i]).inverted(), lens = projection(scene.solve.fov, scene.solve.aspect, QRectF(0, 0, 1, 1));
+        for (const CloudPoint& p : scene.solve.points) {
+            const QVector3D at = view.map(place.map(p.position));
+            if (at.z() > -0.05f) continue;
+            const QVector3D seen = lens.map(at);
+            if (std::abs(seen.x()) > 0.98f || std::abs(seen.y()) > 0.98f) continue;
+            samples.push_back({map->sample(seen.x() / 2 + 0.5, 0.5 - seen.y() / 2), double(-at.z())});
+        }
+    }
+    return Reconstruct::matchRange(samples, scene.depth);
+}
+
+ReconstructOutcome reconstruct(const ReconstructJob& job, const Progress& progress) {
+    ReconstructOutcome out;
+    const auto tell = [&](double at, const QString& what) {
+        if (progress && !progress(at, what)) out.cancelled = true;
+        return !out.cancelled;
+    };
+    const auto store = DepthStore::open(job.media, job.scene.depth.maps);
+    const std::vector<double> all = store->times();
+    std::vector<double> times;
+    if (job.whole) {
+        std::vector<double> inside;
+        for (double t : all) if (t >= job.start - 0.01 && t <= job.end + 0.01) inside.push_back(t);
+        const int count = std::min(int(inside.size()), std::max(2, job.views));
+        for (int i = 0; i < count; ++i) times.push_back(inside[size_t(i) * (inside.size() - 1) / size_t(std::max(1, count - 1))]);
+        times.erase(std::unique(times.begin(), times.end()), times.end());
+    } else {
+        double best = -1;
+        for (double t : all) if (t <= job.time + 0.01) best = t;
+        if (best >= 0 && job.time - best < 0.5) times.push_back(best);
+    }
+    if (times.empty()) {
+        out.error = "There are no depth maps here yet. Make them first.";
+        return out;
+    }
+    VideoDecoder decoder;
+    if (!decoder.openFile(job.media.toStdString(), false, false)) {
+        out.error = "The footage could not be opened.";
+        return out;
+    }
+    trackingSize(decoder);
+    std::vector<Reconstruct::View> views;
+    for (size_t i = 0; i < times.size(); ++i) {
+        if (!tell(0.4 * double(i) / double(times.size()), "Reading the footage")) return out;
+        DecodedVideoFrame frame;
+        Reconstruct::View v;
+        v.depth = store->at(times[i], 0.01);
+        if (!v.depth || !decoder.decodeFrameAt(times[i] + 0.001, frame) || frame.rgbData.empty()) continue;
+        v.picture = QImage(frame.width, frame.height, QImage::Format_RGB32);
+        for (int y = 0; y < frame.height; ++y) {
+            const uint8_t* row = frame.rgbData.data() + size_t(frame.height - 1 - y) * frame.width * 3;
+            auto* to = reinterpret_cast<QRgb*>(v.picture.scanLine(y));
+            for (int x = 0; x < frame.width; ++x) to[x] = qRgb(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
+        }
+        v.pose = job.scene.cameraPose(times[i] + job.clipOffset, times[i]);
+        v.fov = job.scene.fov(times[i] + job.clipOffset);
+        v.aspect = double(frame.width) / frame.height;
+        v.range = job.scene.depth;
+        views.push_back(std::move(v));
+    }
+    out.views = int(views.size());
+    const auto tick = [&](double at) { return tell(0.4 + 0.55 * at, "Building the geometry"); };
+    const Mesh mesh = job.points ? Reconstruct::cloud(views, job.settings, tick) : Reconstruct::surface(views, job.settings, tick);
+    if (out.cancelled) return out;
+    if (mesh.vertices.empty()) {
+        out.error = "Nothing was left. Raise the reach, or lower the cleaning.";
+        return out;
+    }
+    if (!MeshFile::savePly(mesh, job.file, &out.error)) return out;
+    out.vertices = mesh.vertices.size();
+    out.triangles = mesh.indices.size() / 3;
+    out.ok = true;
+    return out;
+}
+
 void releaseModels() {
     std::lock_guard<std::mutex> lock(keptGuard);
     kept.reset();

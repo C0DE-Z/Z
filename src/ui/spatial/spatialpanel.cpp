@@ -681,7 +681,7 @@ void SpatialPanel::rebuildProperties() {
         if (QStringList{"sphere", "cylinder", "cone", "torus"}.contains(o->geometry)) {
             number(f, "Segments", "spatialSegments", [](const Object& x) { return x.segments; }, [](Object& x, double v) { x.segments = int(v); }, 3, 256, 4, 0);
         }
-        if (o->geometry == "asset") {
+        if (o->fromFile()) {
             file("Model", "spatialModel", "3D models (*.glb *.gltf *.obj *.ply *.fbx)", [](const Object& x) { return x.asset; }, [](Object& x, const QString& p) { x.asset = p; }, false);
         }
         section(f, "MATERIAL");

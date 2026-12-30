@@ -5,9 +5,12 @@
 #include "spatial/mesh.h"
 #include "spatial/renderer.h"
 #include "ui/components/generatorpanel.h"
+#include "ui/spatial/footagepage.h"
 #include "ui/spatial/spatialpanel.h"
 #include "ui/spatial/spatialview.h"
 
+#include <QFileInfo>
+#include <QStandardPaths>
 #include <QStatusBar>
 
 #include <algorithm>
@@ -88,7 +91,7 @@ std::shared_ptr<const DecodedVideoFrame> MainWindow::spatialLayer(const ProjectC
     }
     if (preparingExportFrame) {
         for (const auto& object : scene->objects) {
-            if (object.hidden || object.geometry != "asset" || Spatial::meshFor(object, &problem)) continue;
+            if (object.hidden || !object.fromFile() || Spatial::meshFor(object, &problem)) continue;
             exportLayerError = QString("%1 in %2: %3 Hide or replace it in Spatial FX.").arg(object.name, QString::fromStdString(clip.name), problem);
             return nullptr;
         }
@@ -177,6 +180,11 @@ void MainWindow::createSpatialPanels(QDockWidget* left, QDockWidget* right) {
     spatialPanel = new SpatialPanel(spatialEditor, spatialView->viewport(), this);
     dockFor("3D Scene", "panelSpatialScene", spatialPanel, Qt::RightDockWidgetArea, right);
 
+    spatialPanel->footage()->scanFolder = [this] {
+        // next to the project, so it travels with it. these take a while to make again
+        if (!currentProjectPath.isEmpty()) return QFileInfo(currentProjectPath).absolutePath() + '/' + QFileInfo(currentProjectPath).completeBaseName() + " 3D";
+        return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/scans";
+    };
     spatialEditor->footageFrame = [this]() -> std::shared_ptr<const DecodedVideoFrame> {
         const auto* clip = findClipById(spatialEditor->clipId());
         const auto footage = clip ? spatialFootageAt(*clip, currentPlayhead) : SpatialFootage{};

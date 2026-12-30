@@ -250,7 +250,7 @@ void SpatialViewport::renderNow() {
     trouble = picture.isNull() ? "The graphics card ran out of room for this view." : QString();
     if (trouble.isEmpty()) {
         for (const Object& o : editor->scene().objects) {
-            if (o.geometry == "asset" && !meshFor(o, &why)) trouble = QString("%1: %2").arg(o.name, why);
+            if (o.fromFile() && !meshFor(o, &why)) trouble = QString("%1: %2").arg(o.name, why);
         }
     }
     stale = false;

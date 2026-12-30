@@ -1,5 +1,7 @@
 #include "ui/spatial/footagepage.h"
 
+#include "spatial/mesh.h"
+#include "spatial/planepose.h"
 #include "ui/editorcontrols.h"
 #include "ui/spatial/spatialviewport.h"
 #include "ui/thememanager.h"
@@ -7,7 +9,10 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QDir>
+#include <QFileDialog>
 #include <QFileInfo>
+#include <QListWidget>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -16,6 +21,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <utility>
 
@@ -79,6 +85,11 @@ FootagePage::FootagePage(SpatialEditor* e, SpatialViewport* v, QWidget* parent) 
     });
 
     buildDepth();
+    buildSurfaces();
+    buildCamera();
+    buildGeometry();
+    connect(view, &SpatialViewport::changed, this, &FootagePage::sync);
+    connect(editor, &SpatialEditor::selectionChanged, this, &FootagePage::sync);
     connect(editor, &SpatialEditor::sceneChanged, this, &FootagePage::sync);
     connect(editor, &SpatialEditor::momentChanged, this, &FootagePage::sync);
     connect(editor, &SpatialEditor::depthChanged, this, &FootagePage::sync);
@@ -309,13 +320,529 @@ void FootagePage::makeDepth(bool single) {
     });
 }
 
+QWidget* FootagePage::rowOf(const std::vector<QWidget*>& widgets) {
+    auto* host = new QWidget(this);
+    auto* row = new QHBoxLayout(host);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(3);
+    for (QWidget* w : widgets) row->addWidget(w, 1);
+    form->addRow(host);
+    return host;
+}
+
+void FootagePage::buildSurfaces() {
+    section("SURFACES");
+    surfaces = new QListWidget(this);
+    surfaces->setObjectName("surfaceList");
+    surfaces->setMaximumHeight(84);
+    surfaces->setToolTip("Flat things in the shot. Objects can be attached to them on the Object page. Double-click to rename");
+    connect(surfaces, &QListWidget::currentRowChanged, this, [this] { if (!updating) sync(); });
+    connect(surfaces, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
+        if (updating) return;
+        const QString id = item->data(Qt::UserRole).toString(), name = item->text().section(QStringLiteral("  ·  "), 0, 0).trimmed();
+        editor->finishGesture();
+        // the list is filled again by this, let the edit widget go first
+        QMetaObject::invokeMethod(this, [this, id, name] {
+            editor->edit("Rename surface", [&](Scene& s) { if (SurfaceTrack* t = s.track(id); t && !name.isEmpty()) t->name = name; });
+            sync();
+        }, Qt::QueuedConnection);
+    });
+    form->addRow(surfaces);
+    markButton = action("Mark a Surface", "surfaceMark", "Puts four corners over the footage. Drag them onto a wall, a screen, a table", [this] {
+        if (view->placingCorners()) {
+            view->endCorners();
+            fixing.clear();
+            say({});
+        } else {
+            markSurface();
+        }
+    });
+    keepButton = action("Track It", "surfaceKeep", "Takes the corners as they are and follows them through the shot", [this] { keepSurface(true); });
+    keepButton->setProperty("zRole", "secondary");
+    auto* find = action("Find Them", "surfaceFind", "Looks for floors and walls in the depth map of this frame", [this] { findSurfaces(); });
+    needDepth.push_back(find);
+    rowOf({markButton, keepButton, find});
+    trackButton = action("Track Again", "surfaceTrack", "Follows the selected surface from this frame in both directions, up to frames set by hand", [this] { trackSurface(currentSurface(), true); });
+    fixButton = action("Fix Here", "surfaceFix", "Move the corners of the selected surface on this frame. The frames around follow along", [this] { fixSurface(); });
+    dropButton = action("Delete", "surfaceDelete", "Forgets the selected surface. What is attached to it stays where it is", [this] {
+        const QString id = currentSurface();
+        editor->finishGesture();
+        editor->edit("Delete surface", [&](Scene& s) {
+            for (Object& o : s.objects) {
+                if (o.track != id) continue;
+                const QMatrix4x4 world = s.placement(o, editor->time(), editor->shot().time);
+                o.track.clear();
+                applyMatrix(o, s.parentWorld(o, editor->time(), editor->shot().time).inverted() * world, editor->time());
+            }
+            std::erase_if(s.tracks, [&](const SurfaceTrack& t) { return t.id == id; });
+        });
+    });
+    rowOf({trackButton, fixButton, dropButton});
+    number("Width", "surfaceWidth", [this](const Scene& s) {
+        const SurfaceTrack* t = s.track(currentSurface());
+        return t ? t->width : 2.0;
+    }, [this](Scene& s, double v) { if (SurfaceTrack* t = s.track(currentSurface())) t->width = v; }, 0.01, 10000, 0.1, 2,
+           "How wide the selected surface really is. It sets how far away it stands");
+}
+
+QString FootagePage::currentSurface() const {
+    const auto* item = surfaces ? surfaces->currentItem() : nullptr;
+    return item ? item->data(Qt::UserRole).toString() : QString();
+}
+
+void FootagePage::markSurface() {
+    fixing.clear();
+    view->beginCorners({QPointF(0.35, 0.35), QPointF(0.65, 0.35), QPointF(0.65, 0.65), QPointF(0.35, 0.65)});
+    say("Drag the corners onto the surface, then press Track It.");
+}
+
+void FootagePage::fixSurface() {
+    const SurfaceTrack* t = editor->scene().track(currentSurface());
+    if (!t || t->frames.empty()) return;
+    fixing = t->id;
+    view->beginCorners(t->cornersAt(editor->shot().time));
+    say("Move the corners back into place, then press Track It.");
+}
+
+void FootagePage::keepSurface(bool track) {
+    if (!view->placingCorners()) return;
+    const auto corners = view->cornerPoints();
+    view->endCorners();
+    const auto& shot = editor->shot();
+    editor->finishGesture();
+    if (!fixing.isEmpty()) {
+        const QString id = std::exchange(fixing, QString());
+        editor->edit("Fix surface", [&](Scene& s) { if (SurfaceTrack* t = s.track(id)) t->correct(shot.time, corners); });
+        say("The surface is fixed here. Track again to follow it from this frame.");
+        return;
+    }
+    const Scene& scene = editor->scene();
+    const double aspect = shot.rect.width() * editor->canvas().width() / std::max(1.0, shot.rect.height() * editor->canvas().height());
+    SurfaceTrack t;
+    t.id = newId();
+    t.source = shot.media;
+    t.footageAspect = aspect;
+    const bool solved = scene.solve.enabled && !scene.solve.empty();
+    const auto shape = PlanePose::estimateShape(corners, scene.fov(editor->time()), aspect);
+    // the scene camera decides how it is drawn, so it has to be the same lens
+    t.fov = scene.fov(editor->time());
+    t.aspect = std::clamp(shape.aspect, 0.05, 20.0);
+    SurfaceFrame f;
+    f.time = shot.time;
+    f.corners = corners;
+    f.manual = true;
+    t.frames.push_back(f);
+    const auto map = editor->depthMap ? editor->depthMap() : nullptr;
+    if (map) {
+        // as wide as it has to be to stand where the depth map has it
+        QPointF middle;
+        for (const QPointF& c : corners) middle += c / 4;
+        const double wanted = scene.depth.distance(map->sample(middle.x(), middle.y()));
+        if (const auto pose = t.poseAt(shot.time)) t.width = std::clamp(t.width * wanted / std::max(0.01, double(-pose->column(3).z())), 0.01, 10000.0);
+    }
+    const bool lens = shape.fovFromPerspective && !solved && scene.camera() && !scene.camera()->animated(Fov) && scene.tracks.empty();
+    QString plane;
+    editor->edit("Add surface", [&](Scene& s) {
+        QStringList taken;
+        for (const SurfaceTrack& other : s.tracks) taken << other.name;
+        for (int n = 1; t.name.isEmpty() || taken.contains(t.name); ++n) t.name = QString("Surface %1").arg(n);
+        if (lens) {
+            // the perspective of the first surface tells what lens it was filmed with
+            s.find(s.camera()->id)->values[Fov] = shape.fov;
+            t.fov = shape.fov;
+            t.aspect = std::clamp(shape.aspect, 0.05, 20.0);
+        }
+        s.tracks.push_back(t);
+        Object& o = s.add(ObjectType::Mesh, "plane", t.name);
+        plane = o.id;
+        o.track = t.id;
+        o.shading = Shading::Unlit;
+        o.occluded = false;
+        o.castShadow = false;
+        o.values[Red] = 1.0;
+        o.values[Green] = 0.35;
+        o.values[Blue] = 0.55;
+        o.values[Opacity] = 0.45;
+        o.values[ScaleX] = t.width;
+        o.values[ScaleY] = t.width / t.aspect;
+    });
+    editor->select({plane});
+    sync();
+    for (int i = 0; i < surfaces->count(); ++i) if (surfaces->item(i)->data(Qt::UserRole).toString() == t.id) surfaces->setCurrentRow(i);
+    if (track) trackSurface(t.id, true);
+}
+
+void FootagePage::trackSurface(const QString& id, bool backwards) {
+    const auto& shot = editor->shot();
+    const SurfaceTrack* t = editor->scene().track(id);
+    if (!t || t->frames.empty() || job->running()) return;
+    SpatialJobs::SurfaceJob work;
+    work.media = shot.media;
+    work.time = shot.time;
+    work.start = shot.start;
+    work.end = shot.start + shot.length;
+    work.backwards = backwards;
+    work.from.time = shot.time;
+    work.from.corners = t->cornersAt(shot.time);
+    // frames set by hand stay, the tracker fills what is between them
+    for (const SurfaceFrame& f : t->frames) {
+        if (!f.manual) continue;
+        if (f.time < shot.time - 0.004) work.start = std::max(work.start, f.time + 0.004);
+        if (f.time > shot.time + 0.004) work.end = std::min(work.end, f.time - 0.004);
+    }
+    const QString clip = editor->clipId();
+    job->start([this, work, id, clip](const SpatialJobs::Progress& progress) -> std::function<void()> {
+        const auto out = SpatialJobs::trackSurface(work, progress);
+        return [this, out, work, id, clip] {
+            if (!out.error.isEmpty()) {
+                say(out.error);
+                return;
+            }
+            if (editor->clipId() != clip || !editor->scene().track(id)) return;
+            editor->finishGesture();
+            editor->edit("Track surface", [&](Scene& s) {
+                SurfaceTrack* t = s.track(id);
+                const double from = out.track.front().time - 0.004, to = out.track.back().time + 0.004;
+                std::erase_if(t->frames, [&](const SurfaceFrame& f) { return (f.time >= from && f.time <= to) || (!f.manual && f.time >= work.start - 0.01 && f.time <= work.end + 0.01); });
+                t->frames.insert(t->frames.end(), out.track.begin(), out.track.end());
+                std::sort(t->frames.begin(), t->frames.end(), [](const SurfaceFrame& a, const SurfaceFrame& b) { return a.time < b.time; });
+            });
+            if (out.cancelled) say(QString("Stopped after %1 frames.").arg(out.frames));
+            else if (out.lostAt >= 0) say(QString("The surface was lost at %1 s. Go there, press Fix Here, and track again.").arg(out.lostAt, 0, 'f', 2));
+            else say(QString("The surface was followed over %1 frames.").arg(out.frames));
+        };
+    });
+}
+
+void FootagePage::findSurfaces() {
+    const auto map = editor->depthMap ? editor->depthMap() : nullptr;
+    const auto& shot = editor->shot();
+    if (!map) {
+        say("There is no depth map for this frame yet. Press This Frame above first.");
+        return;
+    }
+    const Scene& scene = editor->scene();
+    Reconstruct::View v;
+    v.depth = map;
+    v.pose = scene.cameraPose(editor->time(), shot.time);
+    v.fov = scene.fov(editor->time());
+    v.aspect = shot.rect.width() * editor->canvas().width() / std::max(1.0, shot.rect.height() * editor->canvas().height());
+    v.range = scene.depth;
+    const auto found = Reconstruct::flats(v, 4);
+    if (found.empty()) {
+        say("Nothing flat enough was found. Mark a surface by hand.");
+        return;
+    }
+    const bool solved = scene.solve.enabled && !scene.solve.empty();
+    QStringList made;
+    editor->finishGesture();
+    editor->edit("Find surfaces", [&](Scene& s) {
+        for (const Reconstruct::Flat& flat : found) {
+            QString name = flat.name;
+            QStringList taken;
+            for (const SurfaceTrack& t : s.tracks) taken << t.name;
+            for (int n = 2; taken.contains(name); ++n) name = QString("%1 %2").arg(flat.name).arg(n);
+            Object& o = s.add(ObjectType::Mesh, "plane", name);
+            made << o.id;
+            o.shading = Shading::ShadowCatcher;
+            o.occluded = false;
+            o.castShadow = false;
+            if (solved) {
+                // the camera is known, so it can stand in the scene by itself
+                applyMatrix(o, flat.pose, editor->time());
+            } else {
+                SurfaceTrack t;
+                t.id = newId();
+                t.name = name;
+                t.source = shot.media;
+                t.fov = v.fov;
+                t.footageAspect = v.aspect;
+                t.aspect = std::max(0.01, flat.width / std::max(1e-6, flat.height));
+                t.width = flat.width;
+                SurfaceFrame f;
+                f.time = shot.time;
+                f.corners = flat.corners;
+                f.manual = true;
+                t.frames.push_back(f);
+                o.track = t.id;
+                s.tracks.push_back(t);
+            }
+            o.values[ScaleX] = flat.width;
+            o.values[ScaleY] = flat.height;
+        }
+    });
+    editor->select(made);
+    say(QString("%1 found. They catch shadows, change that under Look on the Object page.").arg(found.size() == 1 ? QString("One surface was") : QString("%1 surfaces were").arg(found.size())));
+}
+
+void FootagePage::buildCamera() {
+    section("CAMERA");
+    pointsBox = new FocusWheel<QComboBox>(this);
+    pointsBox->setObjectName("cameraPoints");
+    pointsBox->addItems({"Few points", "Normal", "Many points"});
+    pointsBox->setCurrentIndex(1);
+    pointsBox->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    pointsBox->setToolTip("More points help with soft or busy footage and take longer");
+    form->addRow("Tracking", pointsBox);
+    lensBox = new FocusWheel<QDoubleSpinBox>(this);
+    lensBox->setObjectName("cameraLens");
+    lensBox->setRange(0, 120);
+    lensBox->setDecimals(1);
+    lensBox->setSuffix("°");
+    lensBox->setSpecialValueText("Work it out");
+    lensBox->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    lensBox->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    lensBox->setToolTip("The vertical field of view of the real lens when you know it, 0 to work it out");
+    form->addRow("Lens", lensBox);
+    auto* solve = action("Solve Camera", "cameraSolve", "Follows points through the shot and works out how the camera moved", [this] { solveCamera(); });
+    solve->setProperty("zRole", "secondary");
+    form->addRow(solve);
+    cameraState = new QLabel(this);
+    cameraState->setObjectName("cameraState");
+    cameraState->setWordWrap(true);
+    cameraState->setProperty("zRole", "hint");
+    form->addRow(cameraState);
+    toggle("Use the solved camera", "cameraUse", [](const Scene& s) { return s.solve.enabled; }, [](Scene& s, bool on) { s.solve.enabled = on; });
+    auto* floor = action("Level the Floor", "cameraFloor", "Turns the scene so the largest level surface lies at height zero", [this] { levelFloor(); });
+    auto* match = action("Match Depth", "cameraDepth", "Sets the distances of the depth maps from the solved points", [this] {
+        Scene trial = editor->scene();
+        const auto& shot = editor->shot();
+        if (!SpatialJobs::rangeFromSolve(shot.media, trial, shot.start, shot.start + shot.length)) {
+            say("The depth maps and the solved points don't agree well enough.");
+            return;
+        }
+        editor->finishGesture();
+        editor->edit("Match depth to camera", [&](Scene& s) { s.depth = trial.depth; });
+        say(QString("The depth maps now reach from %1 to %2 units.").arg(trial.depth.nearest, 0, 'f', 1).arg(trial.depth.farthest, 0, 'f', 1));
+    });
+    auto* bake = action("To Keyframes", "cameraBake", "Copies the solve to the scene camera as keyframes, to change it by hand", [this] { bakeCamera(); });
+    rowOf({floor, match, bake});
+    needSolve = {floor, match, bake};
+    needDepth.push_back(match);
+    const auto part = [this](const QString& label, const char* name, double low, double high, double step, const std::function<double(const CameraSolve&)>& get,
+                             const std::function<void(CameraSolve&, double)>& put, const QString& tip) {
+        number(label, name, [get](const Scene& s) { return get(s.solve); }, [put](Scene& s, double v) { put(s.solve, v); }, low, high, step, 3, tip);
+    };
+    part("Scene size", "cameraScale", 0.0001, 10000, 0.05, [](const CameraSolve& c) { return c.scale; }, [](CameraSolve& c, double v) { c.scale = v; }, "Nobody can tell real sizes from pictures. Scales the path of the camera");
+    part("Height", "cameraHeight", -10000, 10000, 0.1, [](const CameraSolve& c) { return double(c.offset.y()); }, [](CameraSolve& c, double v) { c.offset.setY(float(v)); }, "Lifts the camera over the floor");
+    part("Tilt", "cameraTilt", -180, 180, 0.5, [](const CameraSolve& c) { return double(c.turn.x()); }, [](CameraSolve& c, double v) { c.turn.setX(float(v)); }, "Tips the whole solve forwards or back");
+    part("Turn", "cameraTurn", -180, 180, 1, [](const CameraSolve& c) { return double(c.turn.y()); }, [](CameraSolve& c, double v) { c.turn.setY(float(v)); }, "Turns the whole solve around the upright axis");
+    part("Roll", "cameraRoll", -180, 180, 0.5, [](const CameraSolve& c) { return double(c.turn.z()); }, [](CameraSolve& c, double v) { c.turn.setZ(float(v)); }, "Leans the whole solve to one side");
+}
+
+void FootagePage::solveCamera() {
+    const auto& shot = editor->shot();
+    if (!editor->open() || shot.media.isEmpty() || job->running()) return;
+    SpatialJobs::CameraJob work;
+    work.media = shot.media;
+    work.start = shot.start;
+    work.end = shot.start + shot.length;
+    work.points = std::array{180, 350, 700}[size_t(std::clamp(pointsBox->currentIndex(), 0, 2))];
+    work.options.fov = lensBox->value() >= 2 ? lensBox->value() : 0;
+    const QString clip = editor->clipId();
+    job->start([this, work, clip](const SpatialJobs::Progress& progress) -> std::function<void()> {
+        auto out = SpatialJobs::solveCamera(work, progress);
+        const bool floor = out.ok && !out.result.solve.rotationOnly && Solver::level(out.result.solve);
+        return [this, out, work, clip, floor] {
+            if (out.cancelled) {
+                say("Stopped. The camera was not changed.");
+                return;
+            }
+            if (!out.ok) {
+                say(out.error);
+                return;
+            }
+            if (editor->clipId() != clip) return;
+            editor->finishGesture();
+            bool matched = false;
+            editor->edit("Solve camera", [&](Scene& s) {
+                s.solve = out.result.solve;
+                // everything has to agree about the lens
+                for (SurfaceTrack& t : s.tracks) t.fov = s.solve.fov;
+                matched = SpatialJobs::rangeFromSolve(work.media, s, work.start, work.end);
+            });
+            QString text = QString("Solved %1 frames, off by %2 pixels on average.").arg(out.frames).arg(out.result.solve.error, 0, 'f', 2);
+            if (floor) text += " The floor is level.";
+            if (matched) text += " The depth maps were matched to it.";
+            if (!out.result.note.isEmpty()) text += ' ' + out.result.note;
+            say(text);
+            view->setLook(SpatialViewport::Look::Camera);
+        };
+    });
+}
+
+void FootagePage::levelFloor() {
+    CameraSolve trial = editor->scene().solve;
+    if (!Solver::level(trial)) {
+        say("There is no level surface among the points. Use Tilt, Roll and Height.");
+        return;
+    }
+    editor->finishGesture();
+    editor->edit("Level the floor", [&](Scene& s) { s.solve = trial; });
+    say("The floor lies at height zero now.");
+}
+
+void FootagePage::bakeCamera() {
+    const double shift = editor->time() - editor->shot().time;
+    editor->finishGesture();
+    editor->edit("Camera to keyframes", [&](Scene& s) {
+        if (s.solve.empty()) return;
+        if (!s.camera()) s.activeCamera = s.add(ObjectType::Camera, {}, "Camera").id;
+        s.activeCamera = s.camera()->id;
+        const double fov = s.solve.fov;
+        std::vector<std::pair<double, QMatrix4x4>> path;
+        for (const Pose& p : s.solve.poses) path.push_back({p.time + shift, s.cameraPose(p.time + shift, p.time)});
+        Object* eye = s.find(s.activeCamera);
+        eye->parent.clear();
+        eye->track.clear();
+        for (int p = PositionX; p <= RotationZ; ++p) eye->curves[size_t(p)].clear();
+        eye->values[Fov] = fov;
+        QVector3D last;
+        for (size_t i = 0; i < path.size(); ++i) {
+            if (path[i].first < -0.001) continue;
+            QVector3D angles = eulerOf(QQuaternion::fromRotationMatrix(path[i].second.normalMatrix()));
+            // no jumps from 180 to -180 between two frames
+            if (i) for (int k = 0; k < 3; ++k) angles[k] = last[k] + float(std::remainder(double(angles[k] - last[k]), 360.0));
+            last = angles;
+            for (int k = 0; k < 3; ++k) {
+                eye->curves[size_t(PositionX + k)].insertKeyframe(path[i].first, path[i].second.column(3)[k]);
+                eye->curves[size_t(RotationX + k)].insertKeyframe(path[i].first, angles[k]);
+            }
+        }
+        s.solve.enabled = false;
+    });
+    say("The camera has the move as keyframes now. The solve is still there, switch it back on to return to it.");
+}
+
+void FootagePage::buildGeometry() {
+    section("3D GEOMETRY");
+    choice("From", "scanFrom", {"This frame, a guess", "The whole shot, needs a solved camera"}, [](const Scene& s) { return s.scan.whole ? 1 : 0; },
+           [](Scene& s, int i) { s.scan.whole = i == 1; }, "One picture only gives a plausible shape. Several of a moving camera give a measured one, as good as the solve");
+    choice("Detail", "scanDetail", {"Rough", "Medium", "Fine", "Finest"}, [](const Scene& s) { return s.scan.detail; }, [](Scene& s, int i) { s.scan.detail = i; });
+    number("Cleaning", "scanCleaning", [](const Scene& s) { return s.scan.cleaning; }, [](Scene& s, double v) { s.scan.cleaning = v; }, 0, 1, 0.1, 2, "Throws away stray points and edges that belong to nothing");
+    number("Smoothing", "scanSmoothing", [](const Scene& s) { return s.scan.smoothing; }, [](Scene& s, double v) { s.scan.smoothing = v; }, 0, 1, 0.1, 2, "For surfaces");
+    number("Reach", "scanReach", [](const Scene& s) { return s.scan.reach; }, [](Scene& s, double v) { s.scan.reach = v; }, 0.1, 100000, 1, 1, "Nothing further away than this");
+    auto* points = action("Point Cloud", "scanPoints", "Makes colored points from the depth maps", [this] { reconstruct(true); });
+    auto* mesh = action("Surface", "scanSurface", "Makes a mesh from the depth maps. Set it to Occluder and things disappear behind it", [this] { reconstruct(false); });
+    exportButton = action("Export…", "scanExport", "Saves the selected geometry as PLY or OBJ", [this] { exportGeometry(); });
+    rowOf({points, mesh, exportButton});
+    needDepth.push_back(points);
+    needDepth.push_back(mesh);
+}
+
+void FootagePage::reconstruct(bool points) {
+    const auto& shot = editor->shot();
+    const Scene& scene = editor->scene();
+    if (!editor->open() || shot.media.isEmpty() || job->running()) return;
+    const bool solved = scene.solve.enabled && !scene.solve.empty() && !scene.solve.rotationOnly;
+    SpatialJobs::ReconstructJob work;
+    work.whole = scene.scan.whole && solved;
+    work.media = shot.media;
+    work.start = shot.start;
+    work.end = shot.start + shot.length;
+    work.time = scene.depth.frozen.value_or(shot.time);
+    work.points = points;
+    work.scene = scene;
+    work.clipOffset = editor->time() - shot.time;
+    work.settings.detail = scene.scan.detail;
+    work.settings.cleaning = scene.scan.cleaning;
+    work.settings.smoothing = scene.scan.smoothing;
+    work.settings.reach = scene.scan.reach;
+    const QString folder = scanFolder ? scanFolder() : QDir::tempPath();
+    if (!QDir().mkpath(folder)) {
+        say(QString("Nothing can be saved in %1.").arg(QDir::toNativeSeparators(folder)));
+        return;
+    }
+    work.file = QDir(folder).filePath(QString("%1-%2.ply").arg(points ? "points" : "surface", newId()));
+    const bool asked = scene.scan.whole && !solved;
+    const QString clip = editor->clipId();
+    job->start([this, work, clip, asked](const SpatialJobs::Progress& progress) -> std::function<void()> {
+        const auto out = SpatialJobs::reconstruct(work, progress);
+        return [this, out, work, clip, asked] {
+            if (out.cancelled) {
+                say("Stopped. Nothing was made.");
+                return;
+            }
+            if (!out.ok) {
+                say(out.error);
+                return;
+            }
+            if (editor->clipId() != clip) return;
+            editor->add(work.points ? ObjectType::Cloud : ObjectType::Mesh, "scan", work.points ? "Points" : "Scan", [&](Object& o) {
+                o.asset = work.file;
+                o.occluded = false;
+                o.castShadow = false;
+                o.values[Roughness] = 0.9;
+                for (int p : {Red, Green, Blue}) o.values[size_t(p)] = 1;
+                if (work.points) o.size = std::array{0.05, 0.03, 0.016, 0.01}[size_t(work.settings.detail)];
+                else o.shading = Shading::Unlit;
+            });
+            const QString what = work.points ? QString("%L1 points").arg(out.vertices) : QString("%L1 triangles").arg(out.triangles);
+            say(work.whole ? QString("%1 merged from %2 frames.").arg(what).arg(out.views)
+                           : QString("%1 from a single picture. The shapes are a guess, not a measurement.%2").arg(what, asked ? QString(" Solve the camera first to use the whole shot.") : QString()));
+        };
+    });
+}
+
+void FootagePage::exportGeometry() {
+    const Object* o = editor->active();
+    const auto mesh = o ? meshFor(*o) : nullptr;
+    if (!mesh) return;
+    const QString path = QFileDialog::getSaveFileName(this, "Export Geometry", o->name + ".ply", "PLY (*.ply);;OBJ (*.obj)");
+    if (path.isEmpty()) return;
+    // as it stands in the scene
+    Mesh out = *mesh;
+    const QMatrix4x4 world = editor->scene().placement(*o, editor->time(), editor->shot().time);
+    const QMatrix3x3 turn = world.normalMatrix();
+    for (Vertex& v : out.vertices) {
+        v.position = world.map(v.position);
+        const QVector3D n = v.normal;
+        v.normal = QVector3D(turn(0, 0) * n.x() + turn(0, 1) * n.y() + turn(0, 2) * n.z(), turn(1, 0) * n.x() + turn(1, 1) * n.y() + turn(1, 2) * n.z(),
+                             turn(2, 0) * n.x() + turn(2, 1) * n.y() + turn(2, 2) * n.z()).normalized();
+    }
+    QString error;
+    const bool ok = path.endsWith(".obj", Qt::CaseInsensitive) ? MeshFile::saveObj(out, path, &error) : MeshFile::savePly(out, path, &error);
+    say(ok ? QString("%1 saved.").arg(QFileInfo(path).fileName()) : "The file could not be saved: " + error);
+}
+
 void FootagePage::sync() {
+    const Scene& content = editor->scene();
     updating = true;
+    {
+        QString shape;
+        for (const SurfaceTrack& t : content.tracks) shape += t.id + t.name + QString::number(t.frames.size()) + '|';
+        if (surfaces->property("shape").toString() != shape) {
+            const QString chosen = currentSurface();
+            surfaces->setProperty("shape", shape);
+            surfaces->clear();
+            for (const SurfaceTrack& t : content.tracks) {
+                auto* item = new QListWidgetItem(t.frames.size() > 1 ? QString("%1  ·  %2 frames").arg(t.name).arg(t.frames.size()) : QString("%1  ·  not tracked").arg(t.name), surfaces);
+                item->setData(Qt::UserRole, t.id);
+                item->setFlags(item->flags() | Qt::ItemIsEditable);
+                if (t.id == chosen) surfaces->setCurrentItem(item);
+            }
+            if (!surfaces->currentItem() && surfaces->count()) surfaces->setCurrentRow(surfaces->count() - 1);
+        }
+    }
     for (const auto& update : updates) update();
     updating = false;
     const auto& shot = editor->shot();
     const bool ready = editor->open() && !shot.media.isEmpty() && !job->running();
     for (QWidget* w : needShot) w->setEnabled(ready);
+    const bool placing = view->placingCorners(), solved = !content.solve.empty(), mapped = !content.depth.maps.isEmpty();
+    markButton->setText(placing ? "Cancel" : "Mark a Surface");
+    keepButton->setEnabled(ready && placing);
+    keepButton->setText(!fixing.isEmpty() && placing ? "Done" : "Track It");
+    const SurfaceTrack* surface = content.track(currentSurface());
+    for (QPushButton* b : {trackButton, fixButton}) b->setEnabled(ready && surface && !placing);
+    dropButton->setEnabled(editor->open() && surface && !job->running());
+    for (QWidget* w : needSolve) w->setEnabled(ready && solved);
+    for (QWidget* w : needDepth) w->setEnabled(w->isEnabled() && mapped);
+    const Object* chosen = editor->active();
+    exportButton->setEnabled(chosen && (chosen->type == ObjectType::Mesh || chosen->type == ObjectType::Cloud));
+    if (!solved) cameraState->setText("Not solved. Works best when the camera moves past things at different distances.");
+    else if (content.solve.rotationOnly) cameraState->setText(QString("The camera turns on the spot, lens %1°.").arg(content.solve.fov, 0, 'f', 1));
+    else cameraState->setText(QString("Lens %1°, off by %2 pixels, %3 points.").arg(content.solve.fov, 0, 'f', 1).arg(content.solve.error, 0, 'f', 2).arg(content.solve.points.size()));
     if (DepthModel::backends().isEmpty()) {
         wholeButton->setEnabled(false);
         frameButton->setEnabled(false);
