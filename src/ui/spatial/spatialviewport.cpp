@@ -93,6 +93,11 @@ void SpatialViewport::setTool(Tool tool) {
 }
 
 void SpatialViewport::setLook(Look look) {
+    if (look == Look::Free) {
+        if (currentLook == Look::Camera) leaveCamera();
+        // straight down or from the side is no view to start turning from
+        else if (currentLook != Look::Free) yaw = 30, pitch = -20;
+    }
     currentLook = look;
     zoom = 1.0;
     slide = {};
@@ -306,7 +311,7 @@ void SpatialViewport::paintHelpers(QPainter& painter) {
         if (p && q) painter.drawLine(*p, *q);
     };
     const bool camera = currentLook == Look::Camera;
-    if (camera && scene.solve.enabled && !scene.solve.empty() && !scene.solve.points.empty() && drag == Drag::None) {
+    if (camera && scene.solve.enabled && !scene.solve.empty() && !scene.solve.points.empty() && drag == Drag::None && points && editor->selection().isEmpty()) {
         const QMatrix4x4 place = scene.solve.alignment();
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(255, 255, 255, 150));

@@ -30,6 +30,7 @@ public:
     void setOrthographic(bool on);
     void setDepthShown(int kind); // 0 off, 1 grey, 2 colours
     void setGridShown(bool on);
+    void setPointsShown(bool on) { points = on, update(); } // of the solved camera
     void frameSelection();
     // the camera takes the place the free view looks from
     void cameraToView();
@@ -78,7 +79,7 @@ private:
     Tool currentTool = Tool::Move;
     Look currentLook = Look::Camera;
     Spatial::ViewMode shading = Spatial::ViewMode::Rendered;
-    bool snap = false, global = true, ortho = false, grid = true;
+    bool snap = false, global = true, ortho = false, grid = true, points = true;
     int depthKind = 0;
 
     QVector3D target{0, 0.5f, 0};
