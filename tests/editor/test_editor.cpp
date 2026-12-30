@@ -7596,6 +7596,63 @@ static void benchmarkSameSource(EditorHarness& h, const QString& dir, bool coldC
     pass("same-source playback benchmark");
 }
 
+// a title on the track above used to turn a datamosh back into a plain cut
+static void testMoshUnderTitle(EditorHarness& h, const QString& dir, const Media& media) {
+    const auto still = [&](bool mosh, bool title) {
+        auto picture = track(1), words = track(2);
+        picture.clips.push_back(clip(media.tone, "a", 0, 2, 0));
+        picture.clips.push_back(clip(media.flash, "b", 2, 2, 1.5));
+        picture.clips.back().mediaId = "m_other";
+        if (mosh) {
+            ProjectTransition melt;
+            melt.id = "melt";
+            melt.pluginId = "datamosh_melt";
+            melt.leftClipId = "a";
+            melt.rightClipId = "b";
+            melt.duration = 2.0;
+            melt.cutTime = 2.0;
+            picture.transitions.push_back(melt);
+        }
+        ProjectClip label;
+        label.id = label.mediaId = "label";
+        label.generator = Generators::kText;
+        label.generatorSettings = Generators::defaultSettings(Generators::kText);
+        label.generatorSettings["text"] = "up here";
+        label.generatorSettings["size"] = 40;
+        label.generatorSettings["y"] = 0.06;
+        label.sourceDuration = 4.0;
+        if (title) words.clips.push_back(label);
+        CHECK(h.openProject(writeProjectFile(dir + "/moshstack.json", title ? std::vector<TimelineTrack>{picture, words} : std::vector<TimelineTrack>{picture})),
+              "open a datamosh project");
+        h.pump(200);
+        h.scrub(2.3);
+        CHECK(h.waitUntil([&] { return h.codecsIdle(); }, 60000), "the datamosh renders");
+        h.pump(200);
+        const QString path = dir + "/moshstack.png";
+        CHECK(h.exportFrameTo(path), "export a still");
+        return QImage(path).convertToFormat(QImage::Format_RGB32);
+    };
+    const auto apart = [](const QImage& a, const QImage& b) {
+        double sum = 0;
+        int count = 0;
+        for (int y = a.height() / 3; y < a.height(); y += 3) for (int x = 0; x < a.width(); x += 3) {
+            const QRgb p = a.pixel(x, y), q = b.pixel(x, y);
+            sum += std::abs(qRed(p) - qRed(q)) + std::abs(qGreen(p) - qGreen(q)) + std::abs(qBlue(p) - qBlue(q));
+            ++count;
+        }
+        return count ? sum / count / 3 : 255.0;
+    };
+    const QImage cut = still(false, false), alone = still(true, false), under = still(true, true);
+    if (cut.isNull() || alone.size() != cut.size() || under.size() != cut.size()) {
+        CHECK(false, "stills of one size");
+        return;
+    }
+    std::printf("info: datamosh against a cut %.1f, with a title over it %.1f\n", apart(alone, cut), apart(under, alone));
+    CHECK(apart(alone, cut) > 8 && apart(under, alone) < 2, "a datamosh looks the same with a title on the track above");
+    h.markSaved();
+    pass("Datamosh transitions under other tracks");
+}
+
 static void benchmarkLayerPlayback(EditorHarness& h, const QString& dir) {
     const QString hd = dir + "/layers_1080p.mp4";
     if (!QFileInfo::exists(hd)) {
@@ -10736,6 +10793,7 @@ int main(int argc, char** argv) {
             if (h.openProject(writeProjectFile(dir + "/spatial-bench.json", {shot}))) benchSpatialFx(h, dir, QFileInfo(hd).absoluteFilePath(), privateBytes);
         }
         if (wants("timeline")) testTimelineLinkingAndSelection(h, dir, media);
+        if (wants("moshstack")) testMoshUnderTitle(h, dir, media);
         if (wants("cutkeys")) {
             auto picture = track(1);
             auto sound = track(2, TimelineTrackType::Audio);

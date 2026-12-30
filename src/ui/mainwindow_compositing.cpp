@@ -586,7 +586,15 @@ bool MainWindow::buildUnderlay(const TimelineTrack& track, double time, GLWidget
         const double progress = std::clamp((time - start) / std::max(1e-6, transition->duration), 0.0, 1.0);
         clip = progress < 0.5 ? left : right;
         setup = computeLayerEffects(time, track, *clip, true);
-        if (!BuiltinTransitions::isCodecTransition(transition->pluginId)) {
+        if (BuiltinTransitions::isCodecTransition(transition->pluginId)) {
+            DatamoshTransition::Request request;
+            double windowStart = start;
+            const auto* state = codecTransitionRequest(*transition, *left, *right, request, windowStart) ? ensureCodecTransition(request) : nullptr;
+            if (state && state->stage == CodecTransitionState::Stage::Ready) {
+                auto moshed = VideoEngine::instance().getFramePtr(state->mediaId, std::max(0.0, time - windowStart));
+                if (moshed && !moshed->rgbData.empty()) layer.frame = std::move(moshed);
+            }
+        } else {
             const auto frameA = left->generator.empty() ? underlayFrame(clipKeyOf(*left), pictureSourceTime(*left, time, true))
                                                         : layerFrame(*left, time);
             const auto frameB = right->generator.empty() ? underlayFrame(clipKeyOf(*right), pictureSourceTime(*right, time, true))
@@ -600,7 +608,7 @@ bool MainWindow::buildUnderlay(const TimelineTrack& track, double time, GLWidget
                 layer.transitionUniforms = transitionUniformValues(*transition);
             }
         }
-        // a codec (datamosh) transition below the top layer shows a cut
+        // a datamosh that isnt rendered yet is a plain cut
         if (!layer.transition) clip = time < transition->cutTime ? left : right;
     } else {
         for (const auto& c : track.clips) {
@@ -613,7 +621,7 @@ bool MainWindow::buildUnderlay(const TimelineTrack& track, double time, GLWidget
     if (!clip) return false;
     if (!transition) setup = computeLayerEffects(time, track, *clip);
     layer.adjustment = clip->generator == Generators::kAdjustment;
-    if (!layer.transition && !layer.adjustment) {
+    if (!layer.transition && !layer.adjustment && !layer.frame) {
         layer.frame = layerFrame(*clip, time);
         if (!layer.frame) return false;
     }
