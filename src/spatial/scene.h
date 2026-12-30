@@ -117,7 +117,7 @@ struct World {
     double ambient = 0.6;
     QString environment; // equirect picture, .hdr or anything qt reads
     double environmentTurn = 0.0;
-    double reflections = 0.5;
+    double reflections = 0.8;
     bool shadows = true;
     double shadowStrength = 0.7;
     bool occlusion = true; // ambient occlusion between objects
