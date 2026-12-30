@@ -9,7 +9,9 @@
 #include "ui/spatial/spatialpanel.h"
 #include "ui/spatial/spatialview.h"
 
+#include <QApplication>
 #include <QFileInfo>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QStatusBar>
 
@@ -119,7 +121,7 @@ std::shared_ptr<const DecodedVideoFrame> MainWindow::spatialLayer(const ProjectC
     }
     const bool still = !scene->animated();
     for (auto it = spatialPictures.begin(); it != spatialPictures.end(); ++it) {
-        if (it->size != next.size || it->draft != next.draft || it->rect != next.rect || it->footage != next.footage || it->depth != next.depth ||
+        if (it->meshes != spatialMeshes || it->size != next.size || it->draft != next.draft || it->rect != next.rect || it->footage != next.footage || it->depth != next.depth ||
             (!still && (it->time != next.time || it->footageTime != next.footageTime)) || it->settings != next.settings) continue;
         spatialPictures.splice(spatialPictures.begin(), spatialPictures, it);
         return it->picture;
@@ -133,6 +135,8 @@ std::shared_ptr<const DecodedVideoFrame> MainWindow::spatialLayer(const ProjectC
     request.footage = next.footage;
     request.depth = next.depth;
     request.draft = next.draft;
+    request.patient = preparingExportFrame;
+    next.meshes = spatialMeshes;
     next.picture = Spatial::Renderer::renderLayer(request, time);
     if (!next.picture) {
         if (preparingExportFrame) exportLayerError = QString("The graphics card could not draw %1.").arg(QString::fromStdString(clip.name));
@@ -180,6 +184,13 @@ void MainWindow::createSpatialPanels(QDockWidget* left, QDockWidget* right) {
     spatialPanel = new SpatialPanel(spatialEditor, spatialView->viewport(), this);
     dockFor("3D Scene", "panelSpatialScene", spatialPanel, Qt::RightDockWidgetArea, right);
 
+    Spatial::setMeshLoaded([window = QPointer<MainWindow>(this)] {
+        QMetaObject::invokeMethod(qApp, [window] {
+            if (!window) return;
+            ++window->spatialMeshes;
+            emit window->spatialEditor->depthChanged();
+        });
+    });
     spatialPanel->footage()->scanFolder = [this] {
         // next to the project, so it travels with it. these take a while to make again
         if (!currentProjectPath.isEmpty()) return QFileInfo(currentProjectPath).absolutePath() + '/' + QFileInfo(currentProjectPath).completeBaseName() + " 3D";

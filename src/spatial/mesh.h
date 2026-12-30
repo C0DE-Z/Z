@@ -8,6 +8,7 @@
 #include <QVector3D>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -73,6 +74,10 @@ bool savePly(const Mesh& mesh, const QString& path, QString* error);
 // geometry of a mesh object, cached and shared. null with a reason when an asset is missing.
 // safe from any thread
 std::shared_ptr<const Mesh> meshFor(const Object& object, QString* error = nullptr);
+// only what is loaded already. anything else starts loading in the background and shows up
+// after `setMeshLoaded` was told, from whatever thread it loaded on
+std::shared_ptr<const Mesh> meshNow(const Object& object, QString* error = nullptr);
+void setMeshLoaded(std::function<void()> told);
 void clearMeshCache();
 // where a saved project lives, so assets that moved along with it are still found
 void setAssetFolder(const QString& folder);

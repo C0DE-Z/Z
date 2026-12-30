@@ -221,6 +221,7 @@ void SpatialViewport::renderNow() {
     r.footageTime = editor->shot().time;
     r.mode = shading;
     r.draft = drag != Drag::None;
+    r.patient = false;
     r.highlighted = editor->selection();
     r.highlight = ThemeManager::instance().palette().accentHover;
     if (camera) {
@@ -250,7 +251,7 @@ void SpatialViewport::renderNow() {
     trouble = picture.isNull() ? "The graphics card ran out of room for this view." : QString();
     if (trouble.isEmpty()) {
         for (const Object& o : editor->scene().objects) {
-            if (o.fromFile() && !meshFor(o, &why)) trouble = QString("%1: %2").arg(o.name, why);
+            if (o.fromFile() && !meshNow(o, &why) && !why.isEmpty()) trouble = QString("%1: %2").arg(o.name, why);
         }
     }
     stale = false;
@@ -674,7 +675,7 @@ QString SpatialViewport::pick(const QPointF& p) const {
     double front = 1e30;
     for (const Object& o : scene.objects) {
         if (o.type != ObjectType::Mesh || o.locked || !scene.visible(o, now)) continue;
-        const auto mesh = meshFor(o);
+        const auto mesh = meshNow(o);
         if (!mesh) continue;
         QMatrix4x4 world = scene.placement(o, now, then);
         if (o.billboard) {
@@ -746,7 +747,7 @@ void SpatialViewport::frameSelection() {
         const bool wanted = editor->selection().isEmpty() ? o.type == ObjectType::Mesh || o.type == ObjectType::Cloud : editor->selection().contains(o.id);
         if (!wanted) continue;
         const QMatrix4x4 world = scene.placement(o, editor->time(), editor->shot().time);
-        const auto mesh = o.type == ObjectType::Mesh || o.type == ObjectType::Cloud ? meshFor(o) : nullptr;
+        const auto mesh = o.type == ObjectType::Mesh || o.type == ObjectType::Cloud ? meshNow(o) : nullptr;
         for (int c = 0; c < 8; ++c) {
             const QVector3D from = mesh ? mesh->low : QVector3D(-0.5f, -0.5f, -0.5f), to = mesh ? mesh->high : QVector3D(0.5f, 0.5f, 0.5f);
             const QVector3D p = world.map(QVector3D(c & 1 ? to.x() : from.x(), c & 2 ? to.y() : from.y(), c & 4 ? to.z() : from.z()));

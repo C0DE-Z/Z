@@ -628,7 +628,7 @@ bool Engine::draw(const RenderRequest& r, std::vector<uint8_t>& pixels) {
         } else if (o.type == ObjectType::Cloud) {
             clouds.push_back(&o);
         } else if (o.type == ObjectType::Mesh) {
-            const auto mesh = meshFor(o);
+            const auto mesh = r.patient ? meshFor(o) : meshNow(o);
             if (!mesh || mesh->empty()) continue;
             Draw d;
             d.object = &o;
@@ -959,7 +959,7 @@ bool Engine::draw(const RenderRequest& r, std::vector<uint8_t>& pixels) {
         pointProgram->setUniformValue("uView", view);
         pointProgram->setUniformValue("uProjection", lens);
         for (const Object* o : clouds) {
-            const auto mesh = meshFor(*o);
+            const auto mesh = r.patient ? meshFor(*o) : meshNow(*o);
             if (!mesh || mesh->vertices.empty()) continue;
             const QMatrix4x4 model = scene.placement(*o, r.time, r.footageTime);
             pointProgram->setUniformValue("uModel", model);

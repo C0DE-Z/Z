@@ -24,6 +24,7 @@ struct RenderRequest {
     std::shared_ptr<const DepthMap> depth;
     bool showFootage = false; // paint it behind the scene instead of leaving that see-through
     bool draft = false;       // smaller shadows, fewer samples
+    bool patient = true;      // waits for models that arent loaded, or leaves them out for now
 
     // editing view
     ViewMode mode = ViewMode::Rendered;

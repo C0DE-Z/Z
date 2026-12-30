@@ -10,6 +10,8 @@
 #include <QFontMetricsF>
 #include <QHash>
 #include <QMutex>
+#include <QSet>
+#include <QThreadPool>
 
 #include <algorithm>
 #include <cmath>
@@ -427,7 +429,10 @@ QString resolveAsset(const QString& stored) {
     return stored;
 }
 
-std::shared_ptr<const Mesh> meshFor(const Object& o, QString* error) {
+namespace {
+
+// `quick` leaves files that arent loaded alone and says so
+std::shared_ptr<const Mesh> lookUp(const Object& o, QString* error, bool* quick) {
     if (o.type != ObjectType::Mesh && o.type != ObjectType::Cloud) return nullptr;
     QString key, path;
     if (o.fromFile()) {
@@ -454,6 +459,10 @@ std::shared_ptr<const Mesh> meshFor(const Object& o, QString* error) {
             return it->mesh;
         }
     }
+    if (quick && o.fromFile()) {
+        *quick = true;
+        return nullptr;
+    }
     std::shared_ptr<const Mesh> made;
     if (o.fromFile()) made = MeshFile::load(path, error, o.type != ObjectType::Cloud && o.geometry != "scan");
     else if (o.geometry == "text") made = std::make_shared<Mesh>(Geometry::text(o.text, o.font, o.bold, o.depth));
@@ -477,6 +486,49 @@ std::shared_ptr<const Mesh> meshFor(const Object& o, QString* error) {
         }
     }
     return made;
+}
+
+std::function<void()> loadedHook;
+QSet<QString> loading;
+QHash<QString, QString> failed; // why, until the file changes
+
+} // namespace
+
+std::shared_ptr<const Mesh> meshFor(const Object& object, QString* error) { return lookUp(object, error, nullptr); }
+
+void setMeshLoaded(std::function<void()> told) {
+    QMutexLocker lock(&cacheMutex);
+    loadedHook = std::move(told);
+}
+
+std::shared_ptr<const Mesh> meshNow(const Object& object, QString* error) {
+    bool later = false;
+    if (auto mesh = lookUp(object, error, &later)) return mesh;
+    if (!later) return nullptr;
+    const QString path = resolveAsset(object.asset);
+    const QString version = path + '|' + QString::number(QFileInfo(path).lastModified().toMSecsSinceEpoch());
+    {
+        QMutexLocker lock(&cacheMutex);
+        if (const auto it = failed.constFind(version); it != failed.constEnd()) {
+            if (error) *error = *it;
+            return nullptr;
+        }
+        if (loading.contains(version)) return nullptr;
+        loading.insert(version);
+    }
+    QThreadPool::globalInstance()->start([object, version] {
+        QString why;
+        const auto mesh = lookUp(object, &why, nullptr);
+        std::function<void()> told;
+        {
+            QMutexLocker lock(&cacheMutex);
+            loading.remove(version);
+            if (!mesh) failed.insert(version, why);
+            told = loadedHook;
+        }
+        if (told) told();
+    });
+    return nullptr;
 }
 
 } // namespace Spatial

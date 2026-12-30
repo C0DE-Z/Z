@@ -625,7 +625,7 @@ void SpatialPanel::rebuildProperties() {
             connect(box, &QDoubleSpinBox::valueChanged, this, [this, k](double value) {
                 if (updating) return;
                 editor->editSelected("Change dimensions", [&](Object& x) {
-                    const auto shapeOf = meshFor(x);
+                    const auto shapeOf = meshNow(x);
                     const double full = shapeOf ? shapeOf->high[k] - shapeOf->low[k] : 0;
                     if (full > 1e-6 && value > 0) x.set(Property(ScaleX + k), value / full, editor->time());
                 });
@@ -633,7 +633,7 @@ void SpatialPanel::rebuildProperties() {
             connect(box, &QAbstractSpinBox::editingFinished, editor, &SpatialEditor::finishGesture);
             f.updates.push_back([this, box, k] {
                 const Object* x = editor->active();
-                const auto shapeOf = x ? meshFor(*x) : nullptr;
+                const auto shapeOf = x ? meshNow(*x) : nullptr;
                 if (shapeOf) box->setValue(std::abs((shapeOf->high[k] - shapeOf->low[k]) * x->at(Property(ScaleX + k), editor->time())));
             });
             row->addWidget(box, 1);

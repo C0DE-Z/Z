@@ -190,11 +190,13 @@ private:
         double time = 0.0, footageTime = 0.0;
         QSize size;
         bool draft = false;
+        int meshes = 0; // models that were there
         QRectF rect;
         std::shared_ptr<const DecodedVideoFrame> footage;
         std::shared_ptr<const Spatial::DepthMap> depth;
         std::shared_ptr<const DecodedVideoFrame> picture;
     };
+    int spatialMeshes = 0; // goes up when a model has loaded
     std::list<SpatialPicture> spatialPictures; // the last few, newest first
     std::list<std::pair<QJsonObject, std::shared_ptr<const Spatial::Scene>>> spatialScenes;
     void clearProgramPicture();
