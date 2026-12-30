@@ -36,6 +36,7 @@ public:
     void solveCamera();
     void levelFloor();
     void bakeCamera();
+    void matchLight();
     // geometry
     void reconstruct(bool points);
     void exportGeometry();

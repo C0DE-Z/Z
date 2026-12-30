@@ -1,5 +1,6 @@
 #include "ui/spatial/footagepage.h"
 
+#include "spatial/lightmatch.h"
 #include "spatial/mesh.h"
 #include "spatial/planepose.h"
 #include "ui/editorcontrols.h"
@@ -265,6 +266,9 @@ void FootagePage::buildDepth() {
     number("Edge softness", "depthSoftness", [](const Scene& s) { return s.depth.softness; }, [](Scene& s, double v) { s.depth.softness = v; }, 0, 0.5, 0.01, 3);
     toggle("Freeze this frame's map", "depthFreeze", [](const Scene& s) { return s.depth.frozen.has_value(); },
            [this](Scene& s, bool on) { s.depth.frozen = on ? std::optional(editor->shot().time) : std::nullopt; }, "Uses the map of this frame for the whole shot. For a camera that stands still");
+
+    section("LIGHT");
+    form->addRow(action("Match Light to This Frame", "lightMatch", "Takes the colors of the sky, the ground and the sun from the picture. A start to work from", [this] { matchLight(); }));
 
     section("FOOTAGE EFFECT");
     choice("Effect", "footageEffect", {"None", "Depth blur", "Depth displacement", "Depth in grey", "Depth in color"},
@@ -603,6 +607,12 @@ void FootagePage::buildCamera() {
     cameraState->setProperty("zRole", "hint");
     form->addRow(cameraState);
     toggle("Use the solved camera", "cameraUse", [](const Scene& s) { return s.solve.enabled; }, [](Scene& s, bool on) { s.solve.enabled = on; });
+    auto* dots = new QCheckBox("Show its points", this);
+    dots->setObjectName("cameraDots");
+    dots->setChecked(true);
+    dots->setToolTip("The points the solve is made of, in the viewport while nothing is selected");
+    connect(dots, &QCheckBox::toggled, view, &SpatialViewport::setPointsShown);
+    form->addRow(dots);
     auto* floor = action("Level the Floor", "cameraFloor", "Turns the scene so the largest level surface lies at height zero", [this] { levelFloor(); });
     auto* match = action("Match Depth", "cameraDepth", "Sets the distances of the depth maps from the solved points", [this] {
         Scene trial = editor->scene();
@@ -712,6 +722,21 @@ void FootagePage::bakeCamera() {
         s.solve.enabled = false;
     });
     say("The camera has the move as keyframes now. The solve is still there, switch it back on to return to it.");
+}
+
+void FootagePage::matchLight() {
+    const auto frame = editor->footageFrame ? editor->footageFrame() : nullptr;
+    if (!frame || frame->rgbData.empty()) {
+        say("There is no footage under the scene here.");
+        return;
+    }
+    QImage picture(frame->width, frame->height, QImage::Format_RGB888);
+    const size_t row = size_t(frame->width) * 3;
+    for (int y = 0; y < frame->height; ++y) std::copy_n(frame->rgbData.data() + size_t(frame->height - 1 - y) * row, row, picture.scanLine(y));
+    const LightGuess guess = guessLight(picture);
+    editor->finishGesture();
+    editor->edit("Match light", [&](Scene& s) { applyLight(guess, s, editor->time()); });
+    say("The light follows the colors of this frame now. Turn the sun until the shadows fall like the ones in the shot.");
 }
 
 void FootagePage::buildGeometry() {
