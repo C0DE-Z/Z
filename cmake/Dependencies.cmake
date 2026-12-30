@@ -10,6 +10,8 @@ pkg_check_modules(SWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
 pkg_check_modules(PORTAUDIO REQUIRED IMPORTED_TARGET portaudio-2.0)
 
 find_package(SQLite3 REQUIRED)
+# premiere projects are gzipped. qt and FFmpeg already pull zlib in at runtime
+find_package(ZLIB REQUIRED)
 # CMake 4.1+ names the imported target SQLite3::SQLite3 and deprecates
 # SQLite::SQLite3; older CMake only has the latter
 if(TARGET SQLite3::SQLite3)

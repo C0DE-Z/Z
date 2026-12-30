@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "ui/editorcontrols.h"
+#include "core/premiere.h"
 #include "core/shortcutmanager.h"
 #include "ui/preferencesdialog.h"
 #include "ui/thememanager.h"
@@ -96,6 +97,7 @@ public:
     QPushButton* openProject;
     std::function<void(const QStringList&)> importFiles;
     std::function<void(const QString&)> placeItem;
+    std::function<void(const QString&)> importProject;
 
 protected:
     void resizeEvent(QResizeEvent* event) override {
@@ -111,8 +113,9 @@ protected:
 
     void dragEnterEvent(QDragEnterEvent* event) override {
         const QMimeData* data = event->mimeData();
-        if (!data->hasFormat(MediaPool::kMediaMime) && MediaPool::droppedMedia(data).isEmpty()) return;
-        highlight(true);
+        const bool project = !droppedProject(data).isEmpty();
+        if (!project && !data->hasFormat(MediaPool::kMediaMime) && MediaPool::droppedMedia(data).isEmpty()) return;
+        highlight(true, project);
         event->acceptProposedAction();
     }
 
@@ -124,6 +127,13 @@ protected:
     void dropEvent(QDropEvent* event) override {
         highlight(false);
         const QMimeData* data = event->mimeData();
+        const QString project = droppedProject(data);
+        if (!project.isEmpty()) {
+            event->acceptProposedAction();
+            // after the drop finishes, the import may open dialogs
+            QTimer::singleShot(0, this, [this, project] { importProject(project); });
+            return;
+        }
         const QString id = QString::fromUtf8(data->data(MediaPool::kMediaMime));
         if (!id.isEmpty()) {
             event->acceptProposedAction();
@@ -141,8 +151,15 @@ private:
     QLabel* title;
     QLabel* detail;
 
-    void highlight(bool on) {
-        title->setText(on ? "Release to add to timeline" : "Drop media here");
+    // a single premiere project dropped on its own
+    static QString droppedProject(const QMimeData* data) {
+        if (!data || !data->hasUrls() || data->urls().size() != 1 || !data->urls().front().isLocalFile()) return {};
+        const QString path = data->urls().front().toLocalFile();
+        return Premiere::isProjectPath(path) ? path : QString();
+    }
+
+    void highlight(bool on, bool project = false) {
+        title->setText(!on ? "Drop media here" : project ? "Release to import the Premiere Pro project" : "Release to add to timeline");
         card->setProperty("dragging", on);
         card->style()->unpolish(card);
         card->style()->polish(card);
@@ -159,6 +176,7 @@ QWidget* MainWindow::createStartSurface() {
     connect(surface->openProject, &QPushButton::clicked, openAct, &QAction::trigger);
     surface->importFiles = [this](const QStringList& paths) { importMediaFiles(paths); };
     surface->placeItem = [this](const QString& id) { timelinePanel->mediaDropped(-1, 0.0, id, false); };
+    surface->importProject = [this](const QString& path) { importPremiereProject(path); };
     return surface;
 }
 

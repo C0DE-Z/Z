@@ -497,6 +497,82 @@ void testMissingAndCorruptMedia(EditorHarness& h, const QString& dir, const Medi
     pass("Starting a new project releases the previous sources and caches");
 }
 
+// a premiere project with two sequences: the busy one comes in, scaled the
+// way premiere showed it, with its media loaded and its notes reported
+void testPremiereImport(EditorHarness& h, const QString& dir, const Media& media) {
+    const QString xml = QStringLiteral(R"(<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+ <Project ObjectID="1" Version="45"/>
+ <Sequence ObjectUID="empty"><Name>Empty</Name></Sequence>
+ <Sequence ObjectUID="edit"><Name>Edit</Name>
+  <PersistentGroupContainer><LinkContainer><Links><Link Index="0" ObjectRef="90"/></Links></LinkContainer></PersistentGroupContainer>
+  <TrackGroups><TrackGroup Index="0"><Second ObjectRef="10"/></TrackGroup><TrackGroup Index="1"><Second ObjectRef="11"/></TrackGroup></TrackGroups>
+ </Sequence>
+ <VideoTrackGroup ObjectID="10"><TrackGroup><Tracks><Track Index="0" ObjectURef="vt"/></Tracks><FrameRate>8467200000</FrameRate></TrackGroup><FrameRect>0,0,1280,720</FrameRect></VideoTrackGroup>
+ <AudioTrackGroup ObjectID="11"><TrackGroup><Tracks><Track Index="0" ObjectURef="at"/></Tracks></TrackGroup></AudioTrackGroup>
+ <VideoClipTrack ObjectUID="vt"><ClipTrack><Track><Index>0</Index></Track><ClipItems><TrackItems><TrackItem Index="0" ObjectRef="20"/></TrackItems></ClipItems></ClipTrack></VideoClipTrack>
+ <AudioClipTrack ObjectUID="at"><ClipTrack><Track><Index>0</Index></Track><ClipItems><TrackItems><TrackItem Index="0" ObjectRef="21"/></TrackItems></ClipItems></ClipTrack></AudioClipTrack>
+ <VideoClipTrackItem ObjectID="20"><ClipTrackItem><ComponentOwner><Components ObjectRef="70"/></ComponentOwner>
+  <TrackItem><Start>254016000000</Start><End>762048000000</End></TrackItem><SubClip ObjectRef="30"/></ClipTrackItem></VideoClipTrackItem>
+ <AudioClipTrackItem ObjectID="21"><ClipTrackItem><TrackItem><Start>254016000000</Start><End>762048000000</End></TrackItem><SubClip ObjectRef="31"/></ClipTrackItem></AudioClipTrackItem>
+ <SubClip ObjectID="30"><Clip ObjectRef="40"/><Name>Bars</Name></SubClip>
+ <SubClip ObjectID="31"><Clip ObjectRef="41"/><Name>Bars</Name></SubClip>
+ <VideoClip ObjectID="40"><Clip><Source ObjectRef="50"/><InPoint>127008000000</InPoint></Clip></VideoClip>
+ <AudioClip ObjectID="41"><Clip><Source ObjectRef="51"/><InPoint>127008000000</InPoint></Clip></AudioClip>
+ <VideoMediaSource ObjectID="50"><MediaSource><Media ObjectURef="m"/></MediaSource></VideoMediaSource>
+ <AudioMediaSource ObjectID="51"><MediaSource><Media ObjectURef="m"/></MediaSource></AudioMediaSource>
+ <Media ObjectUID="m"><VideoStream ObjectRef="60"/><AudioStream ObjectRef="61"/><FilePath>%1</FilePath><Title>tone.mp4</Title></Media>
+ <VideoStream ObjectID="60"><FrameRect>0,0,640,360</FrameRect><FrameRate>8467200000</FrameRate></VideoStream>
+ <AudioStream ObjectID="61"/>
+ <VideoComponentChain ObjectID="70"><ComponentChain><Components><Component Index="0" ObjectRef="71"/></Components></ComponentChain></VideoComponentChain>
+ <VideoFilterComponent ObjectID="71"><Component><DisplayName>Gaussian Blur</DisplayName></Component><MatchName>AE.ADBE Gaussian Blur 2</MatchName></VideoFilterComponent>
+ <Link ObjectID="90"><TrackItemGroup><TrackItems><TrackItem Index="0" ObjectRef="20"/><TrackItem Index="1" ObjectRef="21"/></TrackItems></TrackItemGroup></Link>
+</PremiereData>
+)").arg(QDir::toNativeSeparators(media.tone).toHtmlEscaped());
+    const QString path = dir + "/edit.prproj";
+    QFile file(path);
+    CHECK(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(xml.toUtf8()) > 0, "write the premiere project");
+    file.close();
+
+    // an import fits the sequence in view; later tests expect the zoom they had
+    const double zoom = h.timeline()->scale();
+    h.markSaved();
+    h.clearDialogLog();
+    h.setDialogPolicy(EditorHarness::DialogPolicy::Accept);
+    const bool opened = h.openProject(path);
+    h.setDialogPolicy(EditorHarness::DialogPolicy::Discard);
+    const QString log = h.dialogLog().join(" | ");
+    CHECK(opened, "a premiere project opens through Open Project");
+    CHECK(log.contains("Dialog: Import Premiere Pro Project"), "two sequences: the user chooses one");
+    CHECK(log.contains("Premiere Pro Import") && !log.contains("Unavailable"), "the notes are shown and the media is found");
+    const auto& tracks = Project::instance().getTracks();
+    CHECK(tracks.size() == 2 && tracks[0].clips.size() == 1 && tracks[1].clips.size() == 1, "the busy sequence came in");
+    if (tracks.size() == 2 && tracks[0].clips.size() == 1 && tracks[1].clips.size() == 1) {
+        const ProjectClip& picture = tracks[0].clips[0];
+        const ProjectClip& sound = tracks[1].clips[0];
+        CHECK(std::abs(picture.timelineStart - 1.0) < 1e-6 && std::abs(picture.sourceStart - 0.5) < 1e-6 &&
+              std::abs(picture.sourceDuration - 2.0) < 1e-6, "place, in-point and length");
+        CHECK(!picture.linkId.empty() && picture.linkId == sound.linkId, "picture and sound stay linked");
+        // premiere showed the 640x360 picture at its own size in a 1280x720 frame
+        CHECK(std::abs(picture.transform.values[ClipTransform::Scale] - 50.0) < 1e-6, "native size becomes z's 50 percent");
+        CHECK(VideoEngine::instance().isLoaded(picture.mediaId), "the media is loaded");
+    }
+    const auto& items = Project::instance().media();
+    CHECK(items.size() == 1 && items[0].width == 640 && items[0].hasAudio, "the project panel lists the media");
+    CHECK(Project::instance().sequence().width == 1280 && std::abs(Project::instance().sequence().fps - 30.0) < 1e-9,
+          "the sequence settings come along");
+    CHECK(h.currentProjectPath().isEmpty() && h.projectModified() && h.window().windowTitle().contains("edit - Edit.json"),
+          "the import is a new unsaved project named after its source");
+    h.scrub(1.5);
+    CHECK(h.waitUntil([&] { return !h.pendingPreview(); }, 5000), "the imported edit previews");
+    const QString saved = dir + "/edit-imported.json";
+    CHECK(h.saveProjectTo(saved) && !h.projectModified(), "the import saves as a z project");
+    CHECK(h.openProject(saved) && Project::instance().getTracks().size() == 2 &&
+          Project::instance().getTracks()[0].clips.size() == 1, "and opens again");
+    h.timeline()->zoomAt(zoom / h.timeline()->scale(), 0);
+    pass("Premiere Pro projects import as a new project");
+}
+
 void testUndoRedo(EditorHarness& h, const QString& dir, const Media& media) {
     CHECK(h.openProject(standardProject(dir, media)), "open");
     auto roundTrip = [&](const char* name, const std::function<void()>& op) {
@@ -10547,6 +10623,7 @@ int main(int argc, char** argv) {
         if (wants("autosave")) testAutosave(h, dir, media);
         if (wants("save")) testSaveFailureAndBackup(h, dir, media);
         if (wants("media")) testMissingAndCorruptMedia(h, dir, media);
+        if (wants("prproj")) testPremiereImport(h, dir, media);
         if (wants("undo")) testUndoRedo(h, dir, media);
         if (wants("exportfaults")) testExportFaults(h, dir, media);
         if (wants("export")) testExportDialog(h, dir, media);

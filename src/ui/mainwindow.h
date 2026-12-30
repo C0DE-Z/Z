@@ -292,6 +292,9 @@ private:
     // the first four audio tracks
     bool exportEdlFile(const QString& path, QString* message);
     void exportEdl();
+    // file > import premiere pro project: one sequence becomes a new unsaved
+    // project. no path asks for the file
+    bool importPremiereProject(QString path = {});
     // file > export markers (csv): name, comment, in, out, duration, colour
     bool exportMarkersFile(const QString& path, QString* message);
     void exportMarkers();
@@ -988,7 +991,8 @@ private:
     // current project when the file cannot be read
     bool openProjectFile(const QString& path);
     bool canSwitchProject();
-    bool switchProject(const QString& path);
+    // `fill` builds the project in memory instead of loading `path` (imports)
+    bool switchProject(const QString& path, const std::function<void(Project&)>& fill = {});
 
     void refreshTrackList();
     void updateEffectsState();

@@ -67,6 +67,7 @@ set(Z_SOURCES
     src/core/audiotimeline.cpp
     src/core/timelineedit.cpp
     src/core/edl.cpp
+    src/core/premiere.cpp
     src/core/autoduck.cpp
     src/media/mediaimporter.cpp
     src/media/mediaexporter.cpp
@@ -143,6 +144,7 @@ set(Z_HEADERS
     src/core/cliptransform.h
     src/core/timelineedit.h
     src/core/edl.h
+    src/core/premiere.h
     src/core/autoduck.h
     src/core/silence.h
     src/core/audiotransitions.h
@@ -301,6 +303,7 @@ target_link_libraries(z PRIVATE
     PkgConfig::SWRESAMPLE
     PkgConfig::PORTAUDIO
     ${Z_SQLITE_TARGET}
+    ZLIB::ZLIB
 )
 
 if(OpenCV_FOUND)

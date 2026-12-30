@@ -102,7 +102,7 @@ jobs:
             qt6-base-dev qt6-declarative-dev libgl1-mesa-dev \
             libavformat-dev libavcodec-dev libavutil-dev \
             libswscale-dev libswresample-dev portaudio19-dev \
-            libsqlite3-dev libopencv-dev pkg-config zip tar
+            libsqlite3-dev libopencv-dev zlib1g-dev pkg-config zip tar
 
       - name: Install macOS Dependencies
         if: matrix.platform == 'macos'

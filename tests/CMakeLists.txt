@@ -239,7 +239,7 @@ function(z_add_editor_executable target_name)
         z_sandbox_plugins
         Qt6::Core Qt6::Widgets Qt6::Gui Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets OpenGL::GL
         PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE
-        PkgConfig::PORTAUDIO ${Z_SQLITE_TARGET})
+        PkgConfig::PORTAUDIO ${Z_SQLITE_TARGET} ZLIB::ZLIB)
     if(OpenCV_FOUND)
         target_include_directories(${target_name} PRIVATE ${OpenCV_INCLUDE_DIRS})
         target_link_libraries(${target_name} PRIVATE ${OpenCV_LIBS})
@@ -296,6 +296,20 @@ add_executable(test_timelineedit
 target_include_directories(test_timelineedit PRIVATE ../src)
 target_link_libraries(test_timelineedit PRIVATE Qt6::Core Qt6::Gui OpenGL::GL)
 add_test(NAME TimelineEditTests COMMAND test_timelineedit)
+
+# premiere pro projects read against real files saved by premiere
+add_executable(test_premiere
+    unit/test_premiere.cpp
+    ../src/core/premiere.cpp
+    ../src/core/project.cpp
+    ../src/core/keyframe.cpp
+    ../src/core/maskpath.cpp
+    ../src/engine/pluginmanager.cpp
+)
+target_include_directories(test_premiere PRIVATE ../src)
+target_compile_definitions(test_premiere PRIVATE Z_PREMIERE_SAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/data/premiere")
+target_link_libraries(test_premiere PRIVATE Qt6::Core Qt6::Gui OpenGL::GL ZLIB::ZLIB)
+add_test(NAME PremiereTests COMMAND test_premiere)
 
 # clip time remapping, volume envelope and the edits that must preserve them
 add_executable(test_cliptime
@@ -380,7 +394,7 @@ endif()
 
 # everything that reads the plugin library may meet sandboxed plugins
 foreach(z_target test_appstate test_project test_render_masks bench_export test_timelineedit
-        test_cliptime test_audio test_plugins)
+        test_cliptime test_audio test_plugins test_premiere)
     target_link_libraries(${z_target} PRIVATE z_sandbox_plugins)
 endforeach()
 

@@ -1,5 +1,7 @@
 #include "mainwindow.h"
 #include "core/appstate.h"
+#include "core/premiere.h"
+#include "core/timecode.h"
 #include "engine/audioengine.h"
 #include "engine/thumbnailcache.h"
 #include "engine/waveformcache.h"
@@ -13,10 +15,12 @@
 #include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QInputDialog>
 #include <QJsonDocument>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QSaveFile>
+#include <QSettings>
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <algorithm>
@@ -45,18 +49,25 @@ void MainWindow::openProject() {
     const QString startPath = currentProjectPath.isEmpty()
         ? QDir::homePath()
         : QFileInfo(currentProjectPath).absolutePath();
-    QString path = QFileDialog::getOpenFileName(this, "Open Project", startPath, "Project Files (*.json)");
+    QString path = QFileDialog::getOpenFileName(this, "Open Project", startPath,
+        "Projects (*.json *.prproj);;Z Projects (*.json);;Premiere Pro Projects (*.prproj)");
     if (path.isEmpty()) return;
+    if (Premiere::isProjectPath(path)) {
+        importPremiereProject(path);
+        return;
+    }
     if (!maybeSaveProject()) return;
     openProjectFile(path);
 }
 
 bool MainWindow::openProjectFile(const QString& path) {
+    if (Premiere::isProjectPath(path)) return importPremiereProject(path);
     return !path.isEmpty() && canSwitchProject() && switchProject(path);
 }
 
-bool MainWindow::switchProject(const QString& path) {
-    const bool blank = path.isEmpty();
+bool MainWindow::switchProject(const QString& path, const std::function<void(Project&)>& fill) {
+    const bool imported = static_cast<bool>(fill);
+    const bool blank = path.isEmpty() && !imported;
     bool opened = false;
     {
         const bool wasPlaying = isPlaying;
@@ -64,8 +75,9 @@ bool MainWindow::switchProject(const QString& path) {
             togglePlayback();
         }
 
-        if (blank) Project::instance().clear();
-        if (blank || Project::instance().load(path.toStdString())) {
+        if (blank || imported) Project::instance().clear();
+        if (imported) fill(Project::instance());
+        if (blank || imported || Project::instance().load(path.toStdString())) {
             clearStackPreviews();
             cancelDatamoshProxy();
             pausedProxies.clear();
@@ -216,7 +228,7 @@ bool MainWindow::switchProject(const QString& path) {
                 backgroundIo->start([manager, previousPath] { manager->removeSnapshot(previousPath); });
             }
             recoveredSuggestedPath.clear();
-            currentProjectPath = blank ? QString() : QFileInfo(path).absoluteFilePath();
+            currentProjectPath = blank || imported ? QString() : QFileInfo(path).absoluteFilePath();
             refreshMediaMetadata();
             savedProjectSnapshot = QJsonDocument(Project::instance().toJson()).toJson(QJsonDocument::Compact);
             ++projectCheckRevision;
@@ -254,16 +266,20 @@ bool MainWindow::switchProject(const QString& path) {
             onTimelineScrubbed(0.0);
             AudioEngine::instance().invalidateSources();
             updateWindowTitle();
-            if (blank) {
+            if (blank || imported) {
                 selectionToolAct->trigger();
                 setLayerScope(false);
                 timelinePanel->fitSequence();
+            }
+            if (blank) {
                 if (auto* first = startSurface->findChild<QPushButton*>("startImport")) {
                     first->setFocus(Qt::ShortcutFocusReason);
                 }
             }
-            statusBar()->showMessage(blank ? QStringLiteral("New project. Drop videos, pictures or audio to start.")
-                                           : QString("Project '%1' opened.").arg(QFileInfo(path).fileName()), 3000);
+            if (!imported) {
+                statusBar()->showMessage(blank ? QStringLiteral("New project. Drop videos, pictures or audio to start.")
+                                               : QString("Project '%1' opened.").arg(QFileInfo(path).fileName()), 3000);
+            }
             updateStatusBar();
             opened = true;
         } else {
@@ -298,9 +314,105 @@ bool MainWindow::switchProject(const QString& path) {
             qWarning() << "[Open] Could not read project" << path;
         }
 
-        if (wasPlaying && !blank) togglePlayback();
+        if (wasPlaying && !blank && !imported) togglePlayback();
     }
     return opened;
+}
+
+bool MainWindow::importPremiereProject(QString path) {
+    if (!canSwitchProject()) return false;
+    QSettings settings;
+    if (path.isEmpty()) {
+        const QString folder = settings.value("Premiere/LastFolder", QDir::homePath()).toString();
+        path = QFileDialog::getOpenFileName(this, "Import Premiere Pro Project", folder, "Premiere Pro Projects (*.prproj)");
+        if (path.isEmpty()) return false;
+    }
+    settings.setValue("Premiere/LastFolder", QFileInfo(path).absolutePath());
+    const QString fileName = QFileInfo(path).fileName();
+
+    // big projects take a moment to unpack, keep the window painting meanwhile
+    auto project = std::make_shared<Premiere::ProjectFile>();
+    QString error;
+    bool readable = false;
+    {
+        auto reading = std::async(std::launch::async, [project, path, &error] { return project->open(path, &error); });
+        QProgressDialog progress(QString("Reading %1…").arg(fileName), QString(), 0, 0, this);
+        progress.setWindowTitle("Import Premiere Pro Project");
+        progress.setWindowModality(Qt::WindowModal);
+        progress.setCancelButton(nullptr);
+        progress.setMinimumDuration(300);
+        QEventLoop loop;
+        QTimer poll;
+        connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (reading.wait_for(std::chrono::seconds(0)) == std::future_status::ready) loop.quit();
+        });
+        poll.start(16);
+        if (reading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) loop.exec(QEventLoop::ExcludeUserInputEvents);
+        poll.stop();
+        readable = reading.get();
+    }
+    if (!readable) {
+        QMessageBox::warning(this, "Import Failed", QString("Z could not read %1.\n\n%2").arg(fileName, error));
+        return false;
+    }
+    const std::vector<Premiere::SequenceInfo> sequences = project->sequences();
+    if (sequences.empty()) {
+        QMessageBox::information(this, "Import Premiere Pro Project", QString("%1 has no sequences to import.").arg(fileName));
+        return false;
+    }
+    size_t chosen = 0;
+    if (sequences.size() > 1) {
+        QStringList labels;
+        for (size_t i = 0; i < sequences.size(); ++i) {
+            const auto& info = sequences[i];
+            const QString name = info.name.isEmpty() ? QStringLiteral("Untitled sequence") : info.name;
+            const double fps = info.fps > 0.0 ? info.fps : 30.0;
+            labels << QString("%1  ·  %2  ·  %3 clip%4").arg(name, Timecode::format(info.duration, fps, timecodeFormat))
+                          .arg(info.clips).arg(info.clips == 1 ? "" : "s");
+            // the list picks by label, so twins need telling apart
+            if (labels.count(labels.back()) > 1) labels.back() += QString("  (%1)").arg(i + 1);
+            if (info.clips > sequences[chosen].clips) chosen = i;
+        }
+        bool ok = false;
+        const QString picked = QInputDialog::getItem(this, "Import Premiere Pro Project",
+            "Z opens one sequence at a time. Choose the sequence to import:", labels, static_cast<int>(chosen), false, &ok);
+        if (!ok) return false;
+        chosen = static_cast<size_t>(std::max<qsizetype>(0, labels.indexOf(picked)));
+    }
+
+    Premiere::ImportOptions options;
+    options.hasTransition = [](const std::string& id) { return PluginManager::instance().findPlugin(id) != nullptr; };
+    auto sequence = std::make_shared<Premiere::Sequence>();
+    if (!project->importSequence(sequences[chosen].id, *sequence, options) || !maybeSaveProject()) return false;
+    const bool opened = switchProject({}, [sequence](Project& target) {
+        target.getTracks() = std::move(sequence->tracks);
+        target.media() = std::move(sequence->media);
+        target.getMarkers() = std::move(sequence->markers);
+        target.sortMarkers();
+        target.sequence() = sequence->settings;
+    });
+    if (!opened) return false;
+
+    // a new unsaved project. save offers a name beside the premiere project
+    QString base = QFileInfo(path).completeBaseName();
+    if (sequences.size() > 1 && !sequence->name.isEmpty()) base += " - " + sequence->name;
+    for (const QChar bad : QStringLiteral("\\/:*?\"<>|")) base.replace(bad, QLatin1Char('-'));
+    recoveredSuggestedPath = QFileInfo(path).absolutePath() + "/" + base + ".json";
+    savedProjectSnapshot.clear();
+    // the next autosave covers it until it is saved
+    ++editCounter;
+    updateWindowTitle();
+    setProjectModified(true);
+    const QString name = sequence->name.isEmpty() ? fileName : sequence->name;
+    const QString clips = QString("%1 clip%2").arg(sequence->clips).arg(sequence->clips == 1 ? "" : "s");
+    statusBar()->showMessage(QString("Imported “%1” from Premiere Pro: %2.").arg(name, clips), 6000);
+    if (!sequence->notes.isEmpty()) {
+        QMessageBox box(QMessageBox::Information, "Premiere Pro Import",
+            QString("“%1” is open with %2. Some of it could not come across:").arg(name, clips), QMessageBox::Ok, this);
+        box.setInformativeText("• " + sequence->notes.join("\n• "));
+        box.exec();
+    }
+    return true;
 }
 
 void MainWindow::saveProject() {

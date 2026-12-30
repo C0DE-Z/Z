@@ -1072,6 +1072,8 @@ void MainWindow::createMenus() {
     fileMenu->addAction("&New Project", this, &MainWindow::newProject)->setProperty("shortcutId", "file.new_project");
     fileMenu->addAction(openAct);
     fileMenu->addAction(importAct);
+    fileMenu->addAction("Import Premiere Pro Project…", this, [this] { importPremiereProject(); })
+        ->setObjectName("importPremiereAction");
     fileMenu->addAction(saveAct);
     saveAsAct->setProperty("shortcutId", "file.save_as");
     fileMenu->addAction(saveAsAct);

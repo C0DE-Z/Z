@@ -4,3 +4,5 @@
 *.desktop text eol=lf
 # compiled sandboxed plugins
 *.wasm binary
+# premiere pro projects used by the import tests
+*.prproj binary
