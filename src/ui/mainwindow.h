@@ -24,6 +24,7 @@
 #include "core/timelineedit.h"
 #include "core/autoduck.h"
 #include "core/silence.h"
+#include "core/workerthread.h"
 #include "media/datamoshtransition.h"
 #include "engine/glwidget.h"
 #include "engine/videoengine.h"
@@ -49,7 +50,6 @@
 #include <QNetworkAccessManager>
 #include <QPointer>
 #include <atomic>
-#include <thread>
 #include <set>
 #include <map>
 #include <memory>
@@ -153,7 +153,7 @@ private:
     bool retryPlaybackSlot = false;
     PreviewPacing previewPacing;
     void samplePreviewPacing(int advance, double fps, double renderMs);
-    std::thread importThread;
+    WorkerThread importThread;
     struct ProxyJob {
         std::string mediaId;
         QString source;

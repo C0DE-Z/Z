@@ -114,7 +114,7 @@ Result runWithProgress(QWidget* parent, const QString& title, const QString& lab
                        const std::function<Result(const std::function<bool(double)>&)>& work) {
     std::atomic<double> fraction{0.0};
     std::atomic<bool> cancel{false};
-    auto future = std::async(std::launch::async, [&work, &fraction, &cancel] {
+    auto future = runAsync([&work, &fraction, &cancel] {
         return work([&fraction, &cancel](double f) {
             fraction.store(f);
             return !cancel.load();

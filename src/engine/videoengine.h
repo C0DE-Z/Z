@@ -10,11 +10,11 @@
 #include <memory>
 #include <map>
 #include <deque>
-#include <thread>
 #include <condition_variable>
 #include <cstdint>
 #include <QThreadPool>
 #include "videodecoder.h"
+#include "core/workerthread.h"
 
 class VideoEngine {
 public:
@@ -163,13 +163,13 @@ private:
 
     // opens the first sources of a project ahead of their first frame
     void warmLoop();
-    std::thread warmThread;
+    WorkerThread warmThread;
     std::mutex warmMutex;
     std::condition_variable warmCv;
     std::deque<std::shared_ptr<VideoDecoder>> warmQueue;
     bool warmStop = false;
 
-    std::thread workerThread;
+    WorkerThread workerThread;
     mutable std::mutex workerMutex;
     std::condition_variable workerCv;
     bool workerStop = false;

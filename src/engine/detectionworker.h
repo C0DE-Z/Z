@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/detector.h"
+#include "core/workerthread.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -11,7 +12,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -172,7 +172,7 @@ private:
     };
 
     Detector m_detector;
-    std::thread m_thread;
+    WorkerThread m_thread;
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     bool m_stopping = false;

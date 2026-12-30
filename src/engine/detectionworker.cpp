@@ -9,8 +9,9 @@
 #include <opencv2/imgproc.hpp>
 #endif
 
-DetectionWorker::DetectionWorker()
-    : m_thread(&DetectionWorker::workerLoop, this) {
+DetectionWorker::DetectionWorker() {
+    // not in the initialiser list, the loop would start before the mutex exists
+    m_thread = WorkerThread([this] { workerLoop(); });
 }
 
 DetectionWorker::~DetectionWorker() {

@@ -25,7 +25,7 @@ ThumbnailCache& ThumbnailCache::instance() {
 }
 
 ThumbnailCache::ThumbnailCache() {
-    worker_ = std::thread([this] { workerLoop(); });
+    worker_ = WorkerThread([this] { workerLoop(); });
 }
 
 ThumbnailCache::~ThumbnailCache() {

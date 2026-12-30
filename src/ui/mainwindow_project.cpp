@@ -130,7 +130,7 @@ bool MainWindow::switchProject(const QString& path, const std::function<void(Pro
             const int mediaCount = static_cast<int>(mediaToLoad.size());
             if (mediaCount > 0) {
                 std::atomic<int> completedMedia{0};
-                auto loadFuture = std::async(std::launch::async, [&mediaToLoad, &completedMedia] {
+                auto loadFuture = runAsync([&mediaToLoad, &completedMedia] {
                     // files are independent: load up to four at a time
                     std::vector<char> loadedFlags(mediaToLoad.size(), 0);
                     std::atomic<size_t> nextIndex{0};
@@ -150,11 +150,11 @@ bool MainWindow::switchProject(const QString& path, const std::function<void(Pro
                             ++completedMedia;
                         }
                     };
-                    std::vector<std::future<void>> workers;
+                    std::vector<WorkerThread> workers;
                     const size_t workerCount = std::min<size_t>(4, mediaToLoad.size());
-                    for (size_t w = 1; w < workerCount; ++w) workers.push_back(std::async(std::launch::async, loadWorker));
+                    for (size_t w = 1; w < workerCount; ++w) workers.emplace_back(loadWorker);
                     loadWorker();
-                    for (auto& worker : workers) worker.get();
+                    for (auto& worker : workers) worker.join();
                     QStringList failures;
                     for (size_t index = 0; index < mediaToLoad.size(); ++index) {
                         if (!loadedFlags[index]) failures.append(QString::fromStdString(mediaToLoad[index].path));
@@ -337,7 +337,7 @@ bool MainWindow::importPremiereProject(QString path) {
     QString error;
     bool readable = false;
     {
-        auto reading = std::async(std::launch::async, [project, path, &error] { return project->open(path, &error); });
+        auto reading = runAsync([project, path, &error] { return project->open(path, &error); });
         QProgressDialog progress(QString("Reading %1…").arg(fileName), QString(), 0, 0, this);
         progress.setWindowTitle("Import Premiere Pro Project");
         progress.setWindowModality(Qt::WindowModal);

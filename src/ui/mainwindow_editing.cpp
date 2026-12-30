@@ -1014,7 +1014,7 @@ void MainWindow::audioGainDialog() {
         clipRanges.emplace_back(clip ? clip->timelineStart : 0.0, clip ? clip->sourceDuration : 0.0);
     }
     auto cancelLoudness = std::make_shared<std::atomic<bool>>(false);
-    std::future<std::vector<double>> loudnessJob = std::async(std::launch::async, [clipSegments, clipRanges, cancelLoudness] {
+    auto loudnessJob = runAsync([clipSegments, clipRanges, cancelLoudness] {
         std::vector<double> values;
         for (size_t i = 0; i < clipSegments.size(); ++i) {
             const Loudness::Result result = Loudness::measure(clipSegments[i], clipRanges[i].first, clipRanges[i].second, 1.0f,

@@ -323,7 +323,7 @@ void MainWindow::startMediaBatch(const QStringList& paths, int targetTrack, doub
         progress->setEnabled(false);
     });
     if (importThread.joinable()) importThread.join();
-    importThread = std::thread([this, batch, paths, progress] {
+    importThread = WorkerThread([this, batch, paths, progress] {
         try {
             prepare(*batch, paths, [this, progress, count = paths.size()](int i, const QString& name) {
                 QMetaObject::invokeMethod(this, [progress, i, count, name] {

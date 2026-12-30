@@ -3,6 +3,8 @@
 
 // peaks are per-channel sample amplitudes in source time. ui lookups never decode
 
+#include "core/workerthread.h"
+
 #include <QObject>
 #include <QString>
 
@@ -15,7 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 class WaveformPeaks {
@@ -103,7 +104,7 @@ private:
     std::deque<std::string> queue_;
     int busy_ = 0;
     bool stopping_ = false;
-    std::vector<std::thread> workers_;
+    std::vector<WorkerThread> workers_;
 };
 
 #endif

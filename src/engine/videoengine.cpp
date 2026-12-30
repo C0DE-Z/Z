@@ -87,7 +87,7 @@ void VideoEngine::requestFrameAsync(const std::string& clipId, double timestamp)
     }
 
     if (!workerThread.joinable()) {
-        workerThread = std::thread(&VideoEngine::workerLoop, this);
+        workerThread = WorkerThread([this] { workerLoop(); });
     }
 
     const bool clipChanged = (workerClipId != clipId);
@@ -242,7 +242,7 @@ bool VideoEngine::installVideo(const std::string& clipId, PreparedVideo video) {
     if (warmStop) return false;
     warmQueue.push_back(std::move(warmMain));
     if (warmAsync) warmQueue.push_back(std::move(warmAsync));
-    if (!warmThread.joinable()) warmThread = std::thread([this] { warmLoop(); });
+    if (!warmThread.joinable()) warmThread = WorkerThread([this] { warmLoop(); });
     warmCv.notify_one();
     return true;
 }
