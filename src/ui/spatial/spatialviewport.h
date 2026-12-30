@@ -29,6 +29,8 @@ public:
     void setWorldAxes(bool on);
     void setOrthographic(bool on);
     void setDepthShown(int kind); // 0 off, 1 grey, 2 colours
+    bool orthographic() const { return ortho; }
+    bool gridShown() const { return grid; }
     void setGridShown(bool on);
     void setPointsShown(bool on) { points = on, update(); } // of the solved camera
     void frameSelection();

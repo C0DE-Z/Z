@@ -404,6 +404,14 @@ void SpatialView::showMenu(const QPoint& global) {
     }
     menu.addSeparator();
     if (view->look() != SpatialViewport::Look::Camera) menu.addAction("Move Camera to This View", view, &SpatialViewport::cameraToView);
+    const auto toggle = [&](const QString& label, bool on, void (SpatialViewport::*set)(bool)) {
+        QAction* action = menu.addAction(label);
+        action->setCheckable(true);
+        action->setChecked(on);
+        connect(action, &QAction::triggered, view, set);
+    };
+    toggle("Show Grid", view->gridShown(), &SpatialViewport::setGridShown);
+    if (view->look() != SpatialViewport::Look::Camera) toggle("Orthographic\t5", view->orthographic(), &SpatialViewport::setOrthographic);
     menu.addAction("Look Through Camera\t0", view, [this] { view->setLook(SpatialViewport::Look::Camera); });
     menu.exec(global);
 }
