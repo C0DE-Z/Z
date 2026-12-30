@@ -347,7 +347,52 @@ std::optional<Matrix> fitHomography(const std::vector<Point>& from, const std::v
 }
 
 namespace {
+
 constexpr int kPatch = 50;
+
+Matrix fitAffine(const std::vector<Point>& from, const std::vector<Point>& to, const std::vector<int>& some) {
+    Point a, b;
+    for (int i : some) {
+        a.x += from[size_t(i)].x / some.size();
+        a.y += from[size_t(i)].y / some.size();
+        b.x += to[size_t(i)].x / some.size();
+        b.y += to[size_t(i)].y / some.size();
+    }
+    double xx = 0, xy = 0, yy = 0, ux = 0, uy = 0, vx = 0, vy = 0;
+    for (int i : some) {
+        const double x = from[size_t(i)].x - a.x, y = from[size_t(i)].y - a.y, u = to[size_t(i)].x - b.x, v = to[size_t(i)].y - b.y;
+        xx += x * x;
+        xy += x * y;
+        yy += y * y;
+        ux += u * x;
+        uy += u * y;
+        vx += v * x;
+        vy += v * y;
+    }
+    const double d = xx * yy - xy * xy;
+    Matrix m{1, 0, b.x - a.x, 0, 1, b.y - a.y, 0, 0, 1};
+    if (std::abs(d) < 1e-9) return m;
+    m[0] = (ux * yy - uy * xy) / d;
+    m[1] = (uy * xx - ux * xy) / d;
+    m[3] = (vx * yy - vy * xy) / d;
+    m[4] = (vy * xx - vx * xy) / d;
+    m[2] = b.x - m[0] * a.x - m[1] * a.y;
+    m[5] = b.y - m[3] * a.x - m[4] * a.y;
+    return m;
+}
+
+// hardly any perspective changes from one frame to the next. making it up from noise bends the shape
+Matrix steady(const Matrix& bent, const std::vector<Point>& from, const std::vector<Point>& to, const std::vector<int>& agree) {
+    const Matrix even = fitAffine(from, to, agree);
+    double missBent = 0, missEven = 0;
+    for (int i : agree) {
+        const Point &t = to[size_t(i)], a = carry(bent, from[size_t(i)]), b = carry(even, from[size_t(i)]);
+        missBent += (a.x - t.x) * (a.x - t.x) + (a.y - t.y) * (a.y - t.y);
+        missEven += (b.x - t.x) * (b.x - t.x) + (b.y - t.y) * (b.y - t.y);
+    }
+    return missEven < missBent * 1.3 ? even : bent;
+}
+
 } // namespace
 
 SurfaceTracker::Look SurfaceTracker::sample(const Pyramid& picture, const std::array<Point, 4>& quad) {
@@ -483,6 +528,7 @@ void SurfaceTracker::begin(const Pyramid& picture, const PlanePose::Corners& c) 
     before = picture;
     for (size_t i = 0; i < 4; ++i) quad[i] = {c[i].x() * picture.base().width - 0.5, c[i].y() * picture.base().height - 0.5};
     first = recent = sample(picture, quad);
+    unsure = 0;
 }
 
 SurfaceTracker::Result SurfaceTracker::next(const Pyramid& picture) {
@@ -502,6 +548,7 @@ SurfaceTracker::Result SurfaceTracker::next(const Pyramid& picture) {
     const auto points = corners(before.base(), 220, std::clamp(std::sqrt(size / 220), 3.0, 14.0), area);
     std::array<Point, 4> moved = quad;
     bool followed = false;
+    double support = 0;
     if (points.size() >= 6) {
         const auto found = follow(before, picture, points);
         std::vector<Point> from, to;
@@ -511,10 +558,22 @@ SurfaceTracker::Result SurfaceTracker::next(const Pyramid& picture) {
             to.push_back(found[i].at);
         }
         std::vector<int> agree;
-        const auto m = fitHomography(from, to, std::max(0.8, w / 900.0), &agree);
+        auto m = fitHomography(from, to, std::max(0.5, w / 2000.0), &agree);
         if (m && agree.size() >= std::max<size_t>(6, from.size() / 4)) {
+            m = steady(*m, from, to, agree);
             for (size_t i = 0; i < 4; ++i) moved[i] = carry(*m, quad[i]);
             followed = true;
+            // agreeing all over the surface counts, not along some branch in front of it
+            const auto h = squareTo(quad);
+            const auto back = h ? inverse(*h) : std::nullopt;
+            const auto cell = [&](const Point& p) {
+                const Point at = back ? carry(*back, p) : Point{};
+                return size_t(std::clamp(int(at.y * 4), 0, 3) * 4 + std::clamp(int(at.x * 4), 0, 3));
+            };
+            std::array<int, 16> any{}, good{};
+            for (const Point& p : points) ++any[cell(p)];
+            for (int i : agree) ++good[cell(from[size_t(i)])];
+            for (size_t i = 0; i < 16; ++i) support += good[i] > 0 && good[i] * 2 >= any[i] ? 1.0 / 16 : 0.0;
         }
     }
     double score = 0;
@@ -527,6 +586,15 @@ SurfaceTracker::Result SurfaceTracker::next(const Pyramid& picture) {
             settled = other;
             score = again;
         }
+    }
+    // faint texture never looks much like itself. points can carry it for a while, not for
+    // long, their errors add up
+    if (score < 0.6 && support > 0.4 && unsure < 20) {
+        ++unsure;
+        settled = moved;
+        score = std::max(score, 0.4 + support * 0.2);
+    } else if (score >= 0.6) {
+        unsure = 0;
     }
     // still a proper four sided shape
     double sign = 0;

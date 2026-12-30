@@ -65,6 +65,7 @@ private:
     Pyramid before;
     std::array<Point, 4> quad{};
     Look first, recent;
+    int unsure = 0; // frames in a row that only points vouch for
     static Look sample(const Pyramid& picture, const std::array<Point, 4>& quad);
     static double compare(const Look& a, const Look& b);
     std::array<Point, 4> settle(const Pyramid& picture, const Look& look, const std::array<Point, 4>& start, double& score) const;
