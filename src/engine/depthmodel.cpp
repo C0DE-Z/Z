@@ -154,7 +154,9 @@ QStringList DepthModel::backends() {
 #if defined(Z_DIRECTML)
     return {"Automatic", "GPU (DirectML)", "CPU"};
 #elif defined(Z_DEPTH_ORT)
-    return {"Automatic", "GPU", "CPU"};
+    const auto have = Ort::GetAvailableProviders();
+    const bool cuda = std::find(have.begin(), have.end(), "CUDAExecutionProvider") != have.end();
+    return {"Automatic", cuda ? "GPU (CUDA)" : "GPU (not in this build)", "CPU"};
 #else
     return {};
 #endif

@@ -83,10 +83,14 @@ jobs:
         if: matrix.platform != 'windows'
         run: echo "WASMTIME_CMAKE_ARGS=$(bash installer/fetch-wasmtime.sh "$RUNNER_TEMP/wasmtime")" >> "$GITHUB_ENV"
 
+      - name: Fetch ONNX Runtime (Linux / macOS)
+        if: matrix.platform != 'windows'
+        run: echo "ONNXRUNTIME_CMAKE_ARGS=$(bash installer/fetch-onnxruntime.sh "$RUNNER_TEMP/onnxruntime")" >> "$GITHUB_ENV"
+
       - name: Configure and Build (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DZ_REQUIRE_SANDBOX_PLUGINS=ON $WASMTIME_CMAKE_ARGS
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DZ_REQUIRE_SANDBOX_PLUGINS=ON $WASMTIME_CMAKE_ARGS $ONNXRUNTIME_CMAKE_ARGS
           cmake --build build
 
       - name: Configure and Build (Windows MSYS2)
@@ -102,6 +106,17 @@ jobs:
         if: matrix.platform != 'windows'
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 600 -LE gpu
 
+      # the small model the app offers, run for real on the cpu
+      - name: Run a Depth Model (Linux / macOS)
+        if: matrix.platform != 'windows'
+        timeout-minutes: 10
+        run: |
+          model="$RUNNER_TEMP/depth.onnx"
+          curl -fsSL --retry 3 -o "$model" https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_uint8.onnx
+          echo "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d  $model" | shasum -a 256 -c -
+          ffmpeg -loglevel error -y -f lavfi -i testsrc2=s=640x360:r=30:d=2 -pix_fmt yuv420p "$RUNNER_TEMP/depth.mp4"
+          Z_TEST_DEPTH_MODEL="$model" Z_TEST_DEPTH_VIDEO="$RUNNER_TEMP/depth.mp4" "$(find build -name test_depth -type f | head -1)"
+
       - name: Run Unit Tests (Windows MSYS2)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
@@ -116,11 +131,13 @@ jobs:
             app=staged/z.app/Contents
             test -x "$app/MacOS/z" && test -d "$app/Resources/plugins"
             test -f "$app/Resources/licenses/wasmtime-LICENSE"
+            ls "$app"/Frameworks/libonnxruntime.*.dylib
             test -n "$(find "$app/Resources/plugins" -name '*.wasm')"
             "$app/MacOS/z" --package-smoke-test
           else
             test -x staged/bin/z && test -d staged/share/z/plugins
             test -f staged/share/licenses/z/wasmtime-LICENSE
+            test -n "$(find staged/lib* -name 'libonnxruntime.so.1')"
             test -n "$(find staged/share/z/plugins -name '*.wasm')"
             staged/bin/z --package-smoke-test
           fi

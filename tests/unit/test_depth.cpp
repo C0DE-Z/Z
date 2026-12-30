@@ -140,6 +140,7 @@ void testModel() {
             clock.start();
             if (!model.load(path, backend, &error)) {
                 std::printf("info: %s\n", qPrintable(error));
+                check(backend == DepthModel::Backend::Gpu, "every machine can run it on the processor");
                 continue;
             }
             const double loading = clock.elapsed();
