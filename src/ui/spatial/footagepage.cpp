@@ -558,7 +558,6 @@ void FootagePage::findSurfaces() {
             Object& o = s.add(ObjectType::Mesh, "plane", name);
             made << o.id;
             o.shading = Shading::ShadowCatcher;
-            o.occluded = false;
             o.castShadow = false;
             if (solved) {
                 // the camera is known, so it can stand in the scene by itself

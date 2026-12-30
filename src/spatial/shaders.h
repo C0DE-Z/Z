@@ -166,7 +166,9 @@ void main() {
     vec2 seen = footageUv();
     if (uDepthOn && uOccluded && onFootage(seen)) {
         float wall = footageDistance(seen), edge = max(1e-4, wall * uDepthSoftness);
-        cover = 1.0 - smoothstep(wall - edge, wall + edge, i.distance - uOcclusionBias);
+        // a catcher lies on the footage itself so only things well in front of it count
+        float mine = uShading == 5 ? i.distance * 0.82 : i.distance;
+        cover = 1.0 - smoothstep(wall - edge, wall + edge, mine - uOcclusionBias);
         if (cover < 0.004) discard;
     }
     oGlow = vec4(0.0);

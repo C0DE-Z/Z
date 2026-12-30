@@ -128,14 +128,26 @@ void testShadow() {
     floor.shading = Shading::ShadowCatcher;
     Object& ball = s.add(ObjectType::Mesh, "sphere", "Ball");
     ball.values[PositionY] = 1.0;
+    RenderRequest r = ask(s);
     const auto strongest = [&] {
-        const QImage a = Renderer::render(ask(s));
+        const QImage a = Renderer::render(r);
         int most = 0;
         for (int y = 230; y < 360; ++y) for (int x = 0; x < 640; ++x) if (light(a.pixel(x, y)) < 4) most = std::max(most, qAlpha(a.pixel(x, y)));
         return most;
     };
     check(strongest() > 100, "a shadow lands on the catcher");
-    keep(Renderer::render(ask(s)), "shadow");
+    keep(Renderer::render(r), "shadow");
+
+    // the ball stands about 6 away
+    ball.occluded = false;
+    r.depth = halves();
+    s.depth.nearest = 5.3;
+    s.depth.farthest = 5.4;
+    check(strongest() > 100, "ground that was guessed a bit too near keeps its shadow");
+    s.depth.nearest = 2.9;
+    s.depth.farthest = 3.0;
+    check(strongest() < 10, "a shadow doesnt fall on people in front of it");
+    r.depth.reset();
     s.world.shadows = false;
     s.world.occlusion = false;
     check(strongest() < 10, "and only the shadow, the catcher itself is clear");

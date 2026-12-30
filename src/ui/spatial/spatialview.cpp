@@ -295,7 +295,6 @@ void SpatialView::fillAddMenu(QMenu* menu, SpatialEditor* editor, QWidget* paren
     shape(effects, "Shadow Catcher", "plane", [](Object& o) {
         o.shading = Shading::ShadowCatcher;
         o.castShadow = false;
-        o.occluded = false;
         o.values[RotationX] = -90;
         o.values[PositionY] = 0;
         o.values[ScaleX] = o.values[ScaleY] = 12;

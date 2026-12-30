@@ -771,7 +771,6 @@ void testDepth(EditorHarness& h, const QString& dir, const QString& footage) {
             }
             Object& ground = s.add(ObjectType::Mesh, "plane", "Ground");
             ground.shading = Shading::ShadowCatcher;
-            ground.occluded = false;
             ground.values[RotationX] = -90;
             ground.values[ScaleX] = ground.values[ScaleY] = 20;
         });
