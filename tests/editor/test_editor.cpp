@@ -2489,6 +2489,10 @@ static void testClipScan(EditorHarness& h, const QString& dir) {
     shape->setCurrentIndex(shape->findData(int(DetectionShape::Rectangle)));
     CHECK(matte()[15*100+15] && matte()[50*100+50], "Box fills corners instead of following the contour");
     CHECK(scan().value("effectMask").toObject().value("shape").toInt(-1) == int(DetectionShape::Rectangle), "Box changes the actual clip setting");
+    auto* shown = h.window().findChild<QCheckBox*>("showDetectionGuides");
+    shown->setChecked(false);
+    guides->setCurrentIndex(guides->findData(int(DetectionOverlayStyle::CornerBrackets)));
+    CHECK(!scan().value("guides").toObject().value("show").toBool(true), "guides are kept with the scan they belong to");
     const auto saved = scan();
     const auto beforeMasks = Project::instance().getTracks().front().clips.front().masks;
     const auto path = dir + "/scanned.json";
@@ -2498,6 +2502,10 @@ static void testClipScan(EditorHarness& h, const QString& dir) {
     h.scrub(0.1);
     h.pump(200);
     CHECK(maskOn->isChecked() && shape->currentData().toInt() == int(DetectionShape::Rectangle), "automatic box mask restored");
+    CHECK(!shown->isChecked() && guides->currentData().toInt() == int(DetectionOverlayStyle::CornerBrackets), "guides come back with the project");
+    shown->setChecked(true);
+    guides->setCurrentIndex(0);
+    Project::instance().getTracks().front().clips.front().detectionScan = saved;
     const auto& reopened = Project::instance().getTracks().front().clips.front().masks;
     CHECK(reopened.size() == beforeMasks.size(), "subject mask count round trips");
     if (!beforeMasks.empty() && !reopened.empty()) {
@@ -5196,6 +5204,39 @@ static void testMarkersPanel(EditorHarness& h, const QString& dir, const Media& 
     pass("Markers panel: list, jump, edit, search, color filter, delete, range markers");
 }
 
+static void testGuideColors(EditorHarness& h) {
+    DetectionBox walker;
+    walker.label = "person";
+    walker.trackId = 7;
+    walker.x = 0.55f;
+    walker.y = 0.2f;
+    walker.w = 0.3f;
+    walker.h = 0.6f;
+    DetectionBox other = walker;
+    other.trackId = 3;
+    other.x = 0.05f;
+    const bool shown = h.gl()->showDetections();
+    DetectionOverlayOptions options;
+    options.style = DetectionOverlayStyle::Rectangle;
+    options.lineWidth = 6;
+    options.showLabels = options.showConfidence = false;
+    h.gl()->setDetectionOverlayOptions(options);
+    h.gl()->setShowDetections(true);
+    const auto edge = [&](const std::vector<DetectionBox>& boxes) {
+        h.gl()->setDetections(boxes);
+        std::vector<uint8_t> out;
+        h.gl()->renderExportFrame(640, 360, out);
+        const size_t at = (size_t(180) * 640 + size_t(0.55 * 640)) * 4;
+        return out.size() > at + 2 ? qRgb(out[at], out[at + 1], out[at + 2]) : 0;
+    };
+    const auto alone = edge({walker});
+    CHECK(qRed(alone) + qGreen(alone) + qBlue(alone) > 100 && alone == edge({other, walker}), "a subject keeps its colour when somebody else walks in");
+    h.gl()->setDetections({});
+    h.gl()->setDetectionOverlayOptions({});
+    h.gl()->setShowDetections(shown);
+    pass("guide colours stay with their subject");
+}
+
 static void testLayerSubjectMask(EditorHarness& h, const QString& dir, const Media& media) {
     auto lower = track(1), upper = track(2);
     auto base = clip(media.flash, "base", 0, 1.5, 0);
@@ -5253,6 +5294,18 @@ static void testLayerSubjectMask(EditorHarness& h, const QString& dir, const Med
     CHECK(empty.valid() && empty.at(80, 90)[2] < 8 && empty.at(240, 90)[2] < 8, "hidden subject leaves no stale matte");
     h.markSaved();
     pass("tracked clip effects below a translucent layer, filters, invert and empty selection");
+
+    auto title = clip("", "title", 0, 1.5, 0);
+    title.generator = Generators::kText;
+    title.generatorSettings = {{"text", "above"}, {"size", 40}, {"y", 0.9}};
+    title.transform = {};
+    auto titles = track(2);
+    titles.clips = {title};
+    CHECK(h.openProject(writeProjectFile(dir + "/title-scan.json", {lower, titles})), "open a title over a scan");
+    h.scrub(0.4);
+    h.pump(150);
+    CHECK(h.window().findChild<QListWidget*>("scanObjects")->count() == 1, "guides of the footage stay up under a title");
+    h.markSaved();
 
     lower.locked = true;
     CHECK(h.openProject(writeProjectFile(dir + "/locked-scan.json", {lower})), "open a locked, scanned clip");
@@ -10708,6 +10761,7 @@ int main(int argc, char** argv) {
         if (wants("monitor")) testProgramMonitor(h, dir, media);
         if (wants("markers")) testMarkersPanel(h, dir, media);
         if (wants("undermask")) testLayerSubjectMask(h, dir, media);
+        if (wants("guidecolors")) testGuideColors(h);
         if (wants("frontlayer")) testFrontLayer(h, dir, media);
         if (wants("alphastack")) testAlphaStack(h, dir);
         if (wants("shadows")) testShadowDecoders(h, dir, media);

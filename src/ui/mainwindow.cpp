@@ -2981,7 +2981,8 @@ void MainWindow::presentTimeline(double time) {
         if (front && tryStackPreview(time, *front)) {
             const double sourceTime = front->generator.empty()
                 ? pictureSourceTime(*front, time, activeTrans != nullptr) : front->contentAtTimeline(time);
-            updateDetectionFrame(*front, sourceTime, {});
+            const auto* below = activeTrans ? nullptr : scannedBelow(topTrack, *front, time);
+            updateDetectionFrame(below ? *below : *front, below ? pictureSourceTime(*below, time) : sourceTime, {});
             refreshMotionPanel();
             return;
         }
@@ -3073,7 +3074,8 @@ void MainWindow::presentTimeline(double time) {
         setPreviewPending(false);
         if (auto generated = layerFrame(*topClip, time)) {
             glWidget->updateFrame(generated);
-            updateDetectionFrame(*topClip, topClip->contentAtTimeline(time), std::move(generated));
+            const auto* below = scannedBelow(topTrack, *topClip, time);
+            updateDetectionFrame(below ? *below : *topClip, below ? pictureSourceTime(*below, time) : topClip->contentAtTimeline(time), std::move(generated));
         }
     } else if (topClip) {
         const double localTime = pictureSourceTime(*topClip, time);

@@ -521,6 +521,11 @@ private:
     QJsonObject automaticMaskSettings() const;
     void saveAutomaticMask();
     void restoreAutomaticMask(const ProjectClip& clip);
+    QJsonObject guideSettings() const;
+    void showGuides(const QJsonObject& settings);
+    void saveGuides();
+    const ProjectClip* scannedBelow(const TimelineTrack* top, const ProjectClip& front, double time) const;
+    QJsonObject looseGuides; // for everything without a saved scan
     QComboBox* detectionShapeCombo = nullptr;
     QComboBox* detectionOverlayStyleCombo = nullptr;
     QComboBox* detectionColorModeCombo = nullptr;
