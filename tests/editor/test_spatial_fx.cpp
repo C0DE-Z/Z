@@ -31,6 +31,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <QTabWidget>
+#include <QTransform>
 
 #include <cmath>
 #include <cstdio>
@@ -302,6 +303,295 @@ void testPresets(EditorHarness& h) {
     check(Project::instance().getTracks().size() == before, "and one undo takes it away");
 }
 
+// the inside of four corners, straightened out
+std::vector<double> cutOut(const DecodedVideoFrame& frame, std::array<QPointF, 4> corners, const QPointF& shift = {}) {
+    for (QPointF& c : corners) c += shift;
+    QTransform t;
+    const QPolygonF square{QPointF(0, 0), QPointF(1, 0), QPointF(1, 1), QPointF(0, 1)};
+    const QPolygonF quad{corners[0], corners[1], corners[2], corners[3]};
+    std::vector<double> out;
+    if (!QTransform::quadToQuad(square, quad, t)) return out;
+    for (int y = 0; y < 24; ++y) for (int x = 0; x < 24; ++x) {
+        const QPointF at = t.map(QPointF((x + 0.5) / 24, (y + 0.5) / 24));
+        const int px = std::clamp(int(at.x() * frame.width), 0, frame.width - 1), py = std::clamp(int((1 - at.y()) * frame.height), 0, frame.height - 1); // stored bottom up
+        out.push_back(frame.rgbData[(size_t(py) * frame.width + px) * 3 + 1]);
+    }
+    return out;
+}
+
+double likeness(const std::vector<double>& a, const std::vector<double>& b) {
+    if (a.empty() || a.size() != b.size()) return 0;
+    double ma = 0, mb = 0, ab = 0, aa = 0, bb = 0;
+    for (size_t i = 0; i < a.size(); ++i) ma += a[i] / a.size(), mb += b[i] / b.size();
+    for (size_t i = 0; i < a.size(); ++i) {
+        ab += (a[i] - ma) * (b[i] - mb);
+        aa += (a[i] - ma) * (a[i] - ma);
+        bb += (b[i] - mb) * (b[i] - mb);
+    }
+    return aa > 0 && bb > 0 ? ab / std::sqrt(aa * bb) : 0;
+}
+
+// drags the four corners over the footage like a person would
+void placeCorners(EditorHarness& h, const std::array<QPointF, 4>& to) {
+    SpatialViewport* view = h.spatialView()->viewport();
+    for (size_t i = 0; i < 4; ++i) {
+        h.drag(view, view->footageToScreen(view->cornerPoints()[i]).toPoint(), view->footageToScreen(to[i]).toPoint());
+    }
+}
+
+void testSurfaces(EditorHarness& h) {
+    h.workspace("Spatial FX");
+    h.scrub(1.0);
+    h.pump(150);
+    SpatialEditor* editor = h.spatialEditor();
+    SpatialViewport* view = h.spatialView()->viewport();
+    FootagePage* page = h.spatialPanel()->footage();
+    h.spatialPanel()->pages()->setCurrentIndex(2);
+    const size_t before = editor->scene().objects.size();
+    const auto press = [&](const char* name) { if (auto* b = page->findChild<QPushButton*>(name)) b->click(); };
+    press("surfaceMark");
+    check(view->placingCorners(), "marking puts corners on the footage");
+    const std::array<QPointF, 4> wanted{QPointF(0.2, 0.05), QPointF(0.6, 0.05), QPointF(0.6, 0.4), QPointF(0.2, 0.4)};
+    placeCorners(h, wanted);
+    double off = 0;
+    for (size_t i = 0; i < 4; ++i) off = std::max(off, std::hypot(view->cornerPoints()[i].x() - wanted[i].x(), view->cornerPoints()[i].y() - wanted[i].y()));
+    check(off < 0.01, "the corners go where they are dragged");
+    press("surfaceKeep");
+    check(h.waitUntil([&] { return !page->task()->running(); }, 30000), "tracking ends");
+    check(editor->scene().tracks.size() == 1 && editor->scene().objects.size() == before + 1, "a tracked surface comes with a plane on it");
+    if (editor->scene().tracks.empty()) return;
+    const auto track = [&]() -> const SurfaceTrack& { return editor->scene().tracks.front(); };
+    if (track().frames.size() < 85) std::printf("info: %zu frames, %s\n", track().frames.size(), qPrintable(page->findChild<QLabel*>("spatialStatus")->text()));
+    check(track().frames.size() >= 85, "it is followed through the whole shot");
+    shoot(h, "pattern");
+    // the plane lands on the corners it was made from
+    const Object plane = *editor->active();
+    const QMatrix4x4 world = editor->scene().placement(plane, editor->time(), editor->shot().time);
+    double worst = 0;
+    const auto now = track().cornersAt(editor->shot().time);
+    for (int i = 0; i < 4; ++i) {
+        const QVector3D corner((i == 1 || i == 2) ? 0.5f : -0.5f, i < 2 ? 0.5f : -0.5f, 0);
+        const auto at = view->toScreen(world.map(corner));
+        const QPointF d = at.value_or(QPointF(1e6, 0)) - view->footageToScreen(now[size_t(i)]);
+        worst = std::max(worst, std::hypot(d.x(), d.y()));
+    }
+    std::printf("info: the plane's corners are %.2f pixels from the footage's\n", worst);
+    check(worst < view->width() * 0.01, "the plane covers the surface it stands for");
+
+    h.scrub(2.0);
+    h.pump(80);
+    press("surfaceFix");
+    check(view->placingCorners(), "a drifting surface can be fixed");
+    const QPointF from = view->cornerPoints()[0];
+    h.drag(view, view->footageToScreen(from).toPoint(), view->footageToScreen(from + QPointF(0.05, 0)).toPoint());
+    press("surfaceKeep");
+    check(!view->placingCorners() && std::abs(track().cornersAt(2.0)[0].x() - from.x() - 0.05) < 0.006 && track().frames.size() >= 85, "the fix holds on that frame");
+    h.undo()->trigger();
+    h.pump(50);
+    check(std::abs(track().cornersAt(2.0)[0].x() - from.x()) < 1e-6, "and undo takes it back");
+    editor->select({plane.id});
+    const QVector3D stood = editor->scene().placement(plane, editor->time(), editor->shot().time).column(3).toVector3D();
+    press("surfaceDelete");
+    const Object* left = editor->scene().find(plane.id);
+    check(editor->scene().tracks.empty() && left && (editor->scene().placement(*left, editor->time(), editor->shot().time).column(3).toVector3D() - stood).length() < 0.01,
+          "what was attached stays where it is when the surface goes");
+    if (left) editor->removeSelected();
+}
+
+// the whole job on real footage, from an empty project to the finished movie
+void testWorkflow(EditorHarness& h, const QString& dir, const QString& video) {
+    QElapsedTimer total;
+    total.start();
+    h.workspace("Editing");
+    h.markSaved();
+    if (auto* fresh = h.action("&New Project")) fresh->trigger();
+    h.pump(100);
+    h.importMedia(video);
+    check(h.waitUntil([&] { return !h.importBusy(); }, 20000), "footage imports");
+    h.pump(150);
+    const ProjectClip* shot = nullptr;
+    for (const auto& t : Project::instance().getTracks()) for (const auto& c : t.clips) if (t.type == TimelineTrackType::Video) shot = &c;
+    check(shot && shot->generator.empty(), "and lands on the timeline");
+    if (!shot) return;
+    h.scrub(1.0);
+    h.window().findChild<QAction*>("newSpatialAction")->trigger();
+    h.workspace("Spatial FX");
+    h.pump(200);
+    SpatialEditor* editor = h.spatialEditor();
+    SpatialViewport* view = h.spatialView()->viewport();
+    FootagePage* page = h.spatialPanel()->footage();
+    check(editor->open() && editor->shot().media.endsWith(QFileInfo(video).fileName()), "a scene opens over it");
+    if (!editor->open()) return;
+    const auto done = [&](int ms = 120000) { return h.waitUntil([&] { return !page->task()->running(); }, ms); };
+    const auto say = [&](const char* step) { std::printf("[AI] %-9s %s\n", step, qPrintable(page->findChild<QLabel*>("spatialStatus")->text())); };
+    const auto press = [&](const char* name) {
+        auto* b = page->findChild<QPushButton*>(name);
+        check(b && b->isEnabled(), name);
+        if (b) b->click();
+    };
+    h.spatialPanel()->pages()->setCurrentIndex(2);
+    editor->edit("Depth", [](Scene& s) { s.depth.detail = 294; });
+
+    page->makeDepth(false);
+    check(done() && !editor->scene().depth.maps.isEmpty(), "depth maps are made");
+    say("depth");
+    view->setDepthShown(2);
+    shoot(h, "job-1-depth");
+    view->setDepthShown(0);
+
+    page->solveCamera();
+    check(done() && !editor->scene().solve.empty(), "the camera is solved");
+    say("camera");
+    page->matchLight();
+    say("light");
+
+    editor->edit("Whole", [](Scene& s) { s.scan.whole = true; });
+    page->reconstruct(false);
+    check(done() && editor->active() && editor->active()->geometry == "scan", "a surface is rebuilt");
+    say("geometry");
+    const QString scan = editor->active() ? editor->active()->id : QString();
+    shoot(h, "job-2-scan");
+    const QString model = dir + "/workflow-scan.obj";
+    h.setDialogHandler([model](QWidget* modal) {
+        auto* files = qobject_cast<QFileDialog*>(modal);
+        if (!files) return false;
+        if (auto* name = files->findChild<QLineEdit*>("fileNameEdit")) name->setText(model);
+        QMetaObject::invokeMethod(files, "accept", Qt::QueuedConnection);
+        return true;
+    });
+    page->exportGeometry();
+    h.setDialogHandler({});
+    check(QFileInfo(model).size() > 10000, "and it can be exported");
+    editor->editSelected("Occluder", [](Object& o) { o.shading = Shading::Holdout; o.hidden = true; });
+
+    h.scrub(1.0);
+    h.pump(100);
+    press("surfaceMark");
+    placeCorners(h, {QPointF(0.757, 0.26), QPointF(0.853, 0.288), QPointF(0.812, 0.375), QPointF(0.765, 0.375)});
+    shoot(h, "job-3-corners");
+    press("surfaceKeep");
+    check(done() && editor->scene().tracks.size() == 1, "a roof is tracked");
+    say("surface");
+    if (editor->scene().tracks.empty()) return;
+    const SurfaceTrack track = editor->scene().tracks.front();
+    const QString plane = editor->active() ? editor->active()->id : QString();
+    {
+        VideoDecoder decoder;
+        DecodedVideoFrame frame;
+        decoder.openFile(video.toStdString(), false, false);
+        // the top of the roof against the sky is easy to find again without any tracker
+        const auto peak = [&](const QPointF& shift) { return cutOut(frame, {QPointF(0.71, 0.2), QPointF(0.78, 0.2), QPointF(0.78, 0.29), QPointF(0.71, 0.29)}, shift); };
+        decoder.decodeFrameAt(1.0, frame);
+        const auto first = peak({});
+        QPointF lastOff;
+        const auto measure = [&] {
+            const SurfaceTrack& now = *editor->scene().track(track.id);
+            double worst = 0;
+            for (double t : {0.2, 0.6, 1.5, 2.2, 3.0, 3.4}) {
+                if (!decoder.decodeFrameAt(t, frame)) continue;
+                const QPointF went = now.cornersAt(t)[0] - now.cornersAt(1.0)[0];
+                double best = -1;
+                for (int y = -10; y <= 10; ++y) for (int x = -10; x <= 10; ++x) {
+                    const QPointF d(x * 0.003, y * 0.003);
+                    const double same = likeness(first, peak(went + d));
+                    if (same > best) best = same, lastOff = d;
+                }
+                worst = std::max(worst, std::hypot(lastOff.x(), lastOff.y()));
+            }
+            return worst;
+        };
+        const double alone = measure();
+        check(track.frames.size() >= 113 && alone < 0.016, "the tracked corners stay on the same piece of roof");
+        // then a person puts it right near the end
+        h.scrub(3.4);
+        h.pump(60);
+        page->fixSurface();
+        auto right = view->cornerPoints();
+        for (QPointF& c : right) c += lastOff;
+        placeCorners(h, right);
+        press("surfaceKeep");
+        h.scrub(1.0);
+        h.pump(60);
+        press("surfaceTrack");
+        check(done(), "tracking again ends");
+        const double fixed = measure();
+        std::printf("info: the surface is at most %.1f%% of the picture off its roof, %.1f%% after one fix by hand\n", alone * 100, fixed * 100);
+        check(fixed < 0.01, "one fix by hand puts the rest right");
+    }
+    h.scrub(1.0);
+    h.pump(60);
+    {
+        const Object* cover = editor->scene().find(plane);
+        const auto now = editor->scene().track(track.id)->cornersAt(editor->shot().time);
+        const auto edge = view->toScreen(editor->scene().placement(*cover, editor->time(), editor->shot().time).map(QVector3D(-0.5f, 0.5f, 0)));
+        const QPointF d = edge.value_or(QPointF(1e6, 0)) - view->footageToScreen(now[0]);
+        check(std::hypot(d.x(), d.y()) < view->width() * 0.02, "and its plane still covers it");
+    }
+    editor->editSelected("Color", [](Object& o) { o.values[Opacity] = 0.6; });
+
+    h.spatialPanel()->pages()->setCurrentIndex(0);
+    const QString box = editor->add(ObjectType::Mesh, "torus", "Ring", [&](Object& o) {
+        o.values[PositionX] = -0.3;
+        o.values[PositionY] = 1.0;
+        o.values[PositionZ] = -1;
+        o.values[Red] = 1;
+        o.values[Green] = 0.55;
+        o.values[Blue] = 0.1;
+        o.values[Metallic] = 0.7;
+        o.values[Roughness] = 0.3;
+    });
+    view->setTool(SpatialViewport::Tool::Move);
+    h.waitUntil([&] { return view->settled(); }, 3000);
+    const double was = editor->scene().find(box)->values[PositionY];
+    if (const auto arrow = view->handle(1)) h.drag(view, arrow->toPoint(), arrow->toPoint() - QPoint(0, 12));
+    check(editor->scene().find(box)->values[PositionY] > was + 0.01, "the object is moved in the viewport");
+    editor->add(ObjectType::Light, {}, "Lamp", [](Object& o) {
+        o.light = LightKind::Point;
+        o.values[PositionX] = 1;
+        o.values[PositionY] = 2.5;
+        o.values[Intensity] = 4;
+    });
+    editor->select({box});
+    editor->editSelected("Turn", [&](Object& o) {
+        o.setAnimated(RotationY, true, 0);
+        o.set(RotationY, 0, 0);
+        o.set(RotationY, 270, 2.5);
+    });
+    for (const double t : {0.2, 1.0, 1.8, 3.4}) {
+        h.scrub(t);
+        shoot(h, qPrintable(QString("job-4-%1").arg(int(t * 10))));
+    }
+
+    h.scrub(1.8);
+    const QImage before = still(h, dir);
+    const QString path = dir + "/workflow.json";
+    const QJsonObject kept = Project::instance().toJson();
+    check(h.saveProjectTo(path) && h.openProject(path) && Project::instance().toJson() == kept, "the project comes back as it was saved");
+    std::printf("[AI] project file %lld KB\n", static_cast<long long>(QFileInfo(path).size() / 1024));
+    h.pump(150);
+    h.scrub(1.8);
+    const QImage after = still(h, dir);
+    check(!before.isNull() && before == after, "and draws the same picture");
+    check(!scan.isEmpty() && !plane.isEmpty(), "every step left its object");
+
+    const QString movie = dir + "/workflow.mp4";
+    QElapsedTimer clock;
+    clock.start();
+    exportTo(h, movie);
+    std::printf("[AI] export took %.1f s, the whole job %.1f s\n", clock.elapsed() / 1000.0, total.elapsed() / 1000.0);
+    VideoDecoder decoder;
+    check(decoder.openFile(movie.toStdString(), false, false), "the finished movie opens");
+    DecodedVideoFrame last;
+    check(decoder.decodeFrameAt(3.5, last) && !last.rgbData.empty(), "and runs to its end");
+    const QString keep = qEnvironmentVariable("Z_EDITOR_SCREENSHOTS");
+    if (!keep.isEmpty()) {
+        QFile::remove(keep + "/workflow.mp4");
+        QFile::copy(movie, keep + "/workflow.mp4");
+        QFile::remove(keep + "/workflow.json");
+        QFile::copy(path, keep + "/workflow.json");
+    }
+}
+
 void testDepth(EditorHarness& h, const QString& dir, const QString& footage) {
     DepthStore::setRoot(dir + "/depth-cache");
     h.workspace("Spatial FX");
@@ -475,6 +765,8 @@ void testDepth(EditorHarness& h, const QString& dir, const QString& footage) {
         std::printf("[AI] %s\n", qPrintable(status()));
         shoot(h, "surfaces");
     }
+    const QString sound = qEnvironmentVariable("Z_TEST_WORKFLOW_VIDEO");
+    if (!real.isEmpty() && !sound.isEmpty()) testWorkflow(h, dir, sound);
     QObject::disconnect(link);
     DepthModels::setFolder({});
     DepthStore::setRoot({});
@@ -493,6 +785,7 @@ int testSpatialFx(EditorHarness& h, const QString& dir, const QString& footage) 
     testLayer(h, dir);
     testWorkspace(h);
     testPresets(h);
+    testSurfaces(h);
     testDepth(h, dir, footage);
     return failures;
 }
