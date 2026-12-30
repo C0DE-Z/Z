@@ -47,10 +47,25 @@ enum class Type {
     TrackSelectForwardTool,
     TrackSelectBackwardTool,
     HandTool,
-    ZoomTool
+    ZoomTool,
+    MoveTool,
+    RotateTool,
+    ScaleTool,
+    World,
+    Cube,
+    Light,
+    Axes,
+    Sparkles,
+    Points,
+    Folder,
+    Eye,
+    EyeOff,
+    Lock,
+    Unlock
 };
 
-enum class Tone { Normal, OnAccent };
+// rows keep their ink when selected, faint is for a mark that is mostly off
+enum class Tone { Normal, OnAccent, Row, Faint };
 QIcon create(Type type, Tone tone = Tone::Normal);
 QCursor razorCursor(qreal scale);
 

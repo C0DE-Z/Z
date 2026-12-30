@@ -490,7 +490,7 @@ double Scene::fov(double time) const {
 }
 
 bool Scene::animated() const {
-    if ((solve.enabled && !solve.empty()) || depth.enabled || footage != FootageEffect::None) return true;
+    if (solve.enabled && !solve.empty()) return true;
     return std::any_of(objects.begin(), objects.end(), [](const Object& o) {
         return o.anyAnimation() || o.type == ObjectType::Particles || !o.track.isEmpty() || o.shading == Shading::Hologram ||
                o.shading == Shading::Portal;

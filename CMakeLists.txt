@@ -104,6 +104,9 @@ set(Z_SOURCES
     src/ui/mainwindow_effectstack.cpp
     src/ui/mainwindow_compositing.cpp
     src/ui/mainwindow_spatial.cpp
+    src/ui/spatial/spatialeditor.cpp
+    src/ui/spatial/spatialviewport.cpp
+    src/ui/spatial/spatialview.cpp
     src/ui/mainwindow_prerender.cpp
     src/ui/mainwindow_media.cpp
     src/ui/mainwindow_import.cpp
@@ -195,6 +198,9 @@ set(Z_HEADERS
     src/ui/components/programmonitor.h
     src/ui/components/motionpanel.h
     src/ui/components/generatorpanel.h
+    src/ui/spatial/spatialeditor.h
+    src/ui/spatial/spatialviewport.h
+    src/ui/spatial/spatialview.h
     src/ui/components/audiomixerpanel.h
     src/ui/components/sourcemonitor.h
     src/ui/components/transformoverlay.h

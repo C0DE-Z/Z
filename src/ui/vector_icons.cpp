@@ -384,6 +384,95 @@ static void renderVectorShape(QPainter& p, Type type, const QRectF& r, const QCo
         p.drawLine(10, 7, 10, 13);
         break;
     }
+    case Type::MoveTool: {
+        p.drawLine(3, 12, 21, 12);
+        p.drawLine(12, 3, 12, 21);
+        for (int turn = 0; turn < 4; ++turn) {
+            p.translate(12, 12);
+            p.rotate(90);
+            p.translate(-12, -12);
+            chevron(p, 21, 12, 2.75);
+        }
+        break;
+    }
+    case Type::RotateTool: {
+        p.drawArc(QRectF(4, 4, 16, 16), 60 * 16, 290 * 16);
+        p.drawPolyline(QPolygonF{{20.5, 3.5}, {20, 9}, {14.5, 8.5}});
+        break;
+    }
+    case Type::ScaleTool: {
+        p.drawRect(QRectF(3, 13, 8, 8));
+        p.drawLine(12, 12, 20, 4);
+        p.drawPolyline(QPolygonF{{14, 3.5}, {20.5, 3.5}, {20.5, 10}});
+        break;
+    }
+    case Type::World: {
+        p.drawEllipse(QPointF(12, 12), 9, 9);
+        p.drawEllipse(QPointF(12, 12), 4, 9);
+        p.drawLine(3, 12, 21, 12);
+        break;
+    }
+    case Type::Cube: {
+        p.drawPolygon(QPolygonF{{12, 2.5}, {20.5, 7}, {20.5, 17}, {12, 21.5}, {3.5, 17}, {3.5, 7}});
+        p.drawPolyline(QPolygonF{{3.5, 7}, {12, 11.5}, {20.5, 7}});
+        p.drawLine(QPointF(12, 11.5), QPointF(12, 21.5));
+        break;
+    }
+    case Type::Light: {
+        p.drawEllipse(QPointF(12, 12), 4, 4);
+        p.translate(12, 12);
+        for (int ray = 0; ray < 8; ++ray) {
+            p.drawLine(QPointF(7.5, 0), QPointF(10, 0));
+            p.rotate(45);
+        }
+        break;
+    }
+    case Type::Axes: {
+        p.drawLine(QPointF(9, 15), QPointF(9, 3));
+        p.drawLine(QPointF(9, 15), QPointF(21, 15));
+        p.drawLine(QPointF(9, 15), QPointF(3, 21));
+        break;
+    }
+    case Type::Sparkles: {
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        for (const auto& [at, size] : {std::pair{QPointF(7, 7), 2.6}, {QPointF(17, 5), 1.6}, {QPointF(15, 13), 3.0}, {QPointF(6, 17), 2.0}, {QPointF(19, 20), 1.6}}) {
+            p.drawEllipse(at, size, size);
+        }
+        break;
+    }
+    case Type::Points: {
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        for (int row = 0; row < 4; ++row) for (int column = 0; column < 4; ++column) p.drawEllipse(QPointF(4.5 + column * 5, 4.5 + row * 5), 1.4, 1.4);
+        break;
+    }
+    case Type::Folder: {
+        p.drawPolygon(QPolygonF{{3, 5}, {9, 5}, {11, 8}, {21, 8}, {21, 19}, {3, 19}});
+        break;
+    }
+    case Type::Eye:
+    case Type::EyeOff: {
+        QPainterPath eye;
+        eye.moveTo(2, 12);
+        eye.cubicTo(6, 4.5, 18, 4.5, 22, 12);
+        eye.cubicTo(18, 19.5, 6, 19.5, 2, 12);
+        p.drawPath(eye);
+        p.drawEllipse(QPointF(12, 12), 3, 3);
+        if (type == Type::EyeOff) p.drawLine(4, 21, 20, 3);
+        break;
+    }
+    case Type::Lock:
+    case Type::Unlock: {
+        p.drawRoundedRect(QRectF(5, 11, 14, 10), 2, 2);
+        QPainterPath shackle;
+        shackle.moveTo(8, 11);
+        shackle.lineTo(8, 7.5);
+        shackle.cubicTo(8, 2, 16, 2, 16, 7.5);
+        if (type == Type::Lock) shackle.lineTo(16, 11);
+        p.drawPath(shackle);
+        break;
+    }
     case Type::Snap: {
         p.setPen(QPen(color, 3.5, Qt::SolidLine, Qt::FlatCap));
         QPainterPath magnet;
@@ -444,7 +533,8 @@ public:
         const auto& colors = ThemeManager::instance().palette();
         QColor ink = colors.ink;
         if (mode == QIcon::Disabled) ink = colors.inkDisabled;
-        else if (tone == Tone::OnAccent || mode == QIcon::Selected) ink = colors.accentInk;
+        else if (tone == Tone::Faint) ink = colors.inkDisabled;
+        else if (tone == Tone::OnAccent || (mode == QIcon::Selected && tone != Tone::Row)) ink = colors.accentInk;
         else if (state == QIcon::On || mode == QIcon::Active) ink = colors.accentLight;
         const qreal scale = qMin(rect.width(), rect.height()) / 24.0;
         painter->save();
@@ -457,6 +547,7 @@ public:
 
     QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override {
         QPixmap result(size);
+        if (result.isNull()) return result;
         result.fill(Qt::transparent);
         QPainter painter(&result);
         paint(&painter, result.rect(), mode, state);

@@ -232,7 +232,7 @@ struct Scene {
     // camera to world
     QMatrix4x4 cameraPose(double time, double footageTime) const;
     double fov(double time) const;
-    // needs a new picture every frame
+    // needs a new picture every frame even over the same footage
     bool animated() const;
 
     QJsonObject toJson() const;
