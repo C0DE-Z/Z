@@ -187,7 +187,10 @@ DepthMap DepthLine::next(const std::vector<float>& raw, int width, int height, d
     alignedWidth = width;
     alignedHeight = height;
 
-    const int w = std::max(2, settings.refineEdges ? std::max(width, settings.width) : width), h = std::max(2, int(std::lround(double(w) * height / width)));
+    // some networks squash the picture into a square, the map goes back to the shape of the picture
+    const double shape = luma.empty() ? double(height) / width : double(lumaHeight) / lumaWidth;
+    const int across = int(std::lround(std::sqrt(double(width) * height / shape)));
+    const int w = std::max(2, settings.refineEdges ? std::max(across, settings.width) : across), h = std::max(2, int(std::lround(w * shape)));
     resize(aligned, width, height, w, h, depth);
     guide.clear();
     if (!luma.empty()) resize(luma, lumaWidth, lumaHeight, w, h, guide);

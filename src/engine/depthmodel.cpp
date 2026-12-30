@@ -18,6 +18,8 @@
 namespace {
 
 constexpr int kPatch = 14;
+// depth anything 3 comes as one file with these built in, and answers anything else with a single number
+constexpr int kSquares[] = {252, 364, 518, 728, 1036};
 
 // ieee half, for models stored at half precision
 uint16_t toHalf(float value) {
@@ -115,12 +117,13 @@ struct DepthModel::Impl {
 #ifdef Z_DEPTH_ORT
     std::filesystem::path file;
     std::string heightName, widthName;
-    bool gpu = false;
+    bool gpu = false, squares = false;
     int builtWidth = 0, builtHeight = 0;
 
-    // a graph with open sizes cant be compiled for the card and runs many times slower
+    // a graph with open sizes cant be compiled for the card and runs many times slower.
+    // the ones with squares are fixed inside, and onnx runtime 1.24 breaks them when told the size
     void build(int width, int height) {
-        if (session && (!gpu || (width == builtWidth && height == builtHeight))) return;
+        if (session && (!gpu || squares || (width == builtWidth && height == builtHeight))) return;
         session.reset();
         Ort::SessionOptions options;
         if (gpu) {
@@ -143,6 +146,32 @@ struct DepthModel::Impl {
         session = std::make_unique<Ort::Session>(*env, file.c_str(), options);
         builtWidth = width;
         builtHeight = height;
+    }
+
+    Ort::Value run(std::vector<float>& pixels, int width, int height) {
+        const std::array<int64_t, 4> dims{1, 3, height, width};
+        const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        Ort::Value input{nullptr};
+        if (half) {
+            halves.resize(pixels.size());
+            std::transform(pixels.begin(), pixels.end(), halves.begin(), toHalf);
+            input = Ort::Value::CreateTensor(memory, static_cast<void*>(halves.data()), halves.size() * 2, dims.data(), dims.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+        } else {
+            input = Ort::Value::CreateTensor<float>(memory, pixels.data(), pixels.size(), dims.data(), dims.size());
+        }
+        const char* in = inputName.c_str();
+        const char* name = outputName.c_str();
+        auto results = session->Run(Ort::RunOptions{nullptr}, &in, &input, 1, &name, 1);
+        return std::move(results.front());
+    }
+
+    bool onlySquares() {
+        try {
+            std::vector<float> tiny(size_t(3) * 56 * 56);
+            return run(tiny, 56, 56).GetTensorTypeAndShapeInfo().GetElementCount() == 1;
+        } catch (const std::exception&) {
+            return false;
+        }
     }
 #endif
 };
@@ -204,6 +233,7 @@ bool DepthModel::load(const QString& path, Backend backend, QString* error) {
             }
             if (shape[2] > 0) made->fixedHeight = int(shape[2]);
             if (shape[3] > 0) made->fixedWidth = int(shape[3]);
+            if (!made->fixedWidth && !made->fixedHeight) made->squares = made->onlySquares();
             impl = std::move(made);
             where = device;
             return true;
@@ -225,28 +255,23 @@ bool DepthModel::infer(const DecodedVideoFrame& frame, int detail, Raw& out, QSt
     if (frame.width < 2 || frame.height < 2 || frame.rgbData.size() < size_t(frame.width) * frame.height * 3) return fail("The frame is empty.");
     const double scale = double(detail) / std::min(frame.width, frame.height);
     const auto patches = [](double size) { return std::clamp(int(std::lround(size / kPatch)), 4, 148) * kPatch; };
-    const int width = impl->fixedWidth ? impl->fixedWidth : patches(frame.width * scale);
-    const int height = impl->fixedHeight ? impl->fixedHeight : patches(frame.height * scale);
+    int width = impl->fixedWidth ? impl->fixedWidth : patches(frame.width * scale);
+    int height = impl->fixedHeight ? impl->fixedHeight : patches(frame.height * scale);
+#ifdef Z_DEPTH_ORT
+    if (impl->squares) {
+        // about as many pixels as the picture would have had
+        const double side = std::sqrt(double(width) * height);
+        width = height = *std::min_element(std::begin(kSquares), std::end(kSquares), [&](int a, int b) { return std::abs(a - side) < std::abs(b - side); });
+    }
+#endif
     std::vector<float>& tensor = impl->tensor;
     prepare(frame, width, height, impl->narrow, tensor);
     try {
 #ifdef Z_DEPTH_ORT
         if (impl->env) {
             impl->build(width, height);
-            const std::array<int64_t, 4> dims{1, 3, height, width};
-            const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-            Ort::Value input{nullptr};
-            if (impl->half) {
-                impl->halves.resize(tensor.size());
-                std::transform(tensor.begin(), tensor.end(), impl->halves.begin(), toHalf);
-                input = Ort::Value::CreateTensor(memory, static_cast<void*>(impl->halves.data()), impl->halves.size() * 2, dims.data(), dims.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
-            } else {
-                input = Ort::Value::CreateTensor<float>(memory, tensor.data(), tensor.size(), dims.data(), dims.size());
-            }
-            const char* in = impl->inputName.c_str();
-            const char* name = impl->outputName.c_str();
-            auto results = impl->session->Run(Ort::RunOptions{nullptr}, &in, &input, 1, &name, 1);
-            const auto info = results.front().GetTensorTypeAndShapeInfo();
+            const Ort::Value result = impl->run(tensor, width, height);
+            const auto info = result.GetTensorTypeAndShapeInfo();
             const auto shape = info.GetShape();
             if (shape.size() < 2) return fail("The model returned something that is not a depth map.");
             out.height = int(shape[shape.size() - 2]);
@@ -255,10 +280,10 @@ bool DepthModel::infer(const DecodedVideoFrame& frame, int detail, Raw& out, QSt
             if (out.width < 2 || out.height < 2 || info.GetElementCount() != count) return fail("The model returned something that is not a depth map.");
             out.values.resize(count);
             if (info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-                const auto* from = static_cast<const uint16_t*>(results.front().GetTensorRawData());
+                const auto* from = static_cast<const uint16_t*>(result.GetTensorRawData());
                 std::transform(from, from + count, out.values.begin(), fromHalf);
             } else if (info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                std::copy_n(results.front().GetTensorData<float>(), count, out.values.begin());
+                std::copy_n(result.GetTensorData<float>(), count, out.values.begin());
             } else {
                 return fail("The model returned an unknown number format.");
             }

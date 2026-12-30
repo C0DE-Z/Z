@@ -88,6 +88,9 @@ void testLine() {
     const double jump = at(385) - at(382), whole = at(760) - at(8);
     std::printf("info: %.0f%% of the step sits on the edge, the network had %.0f%%\n", jump / whole * 100, 3.0 / (4.0 * 768 / W) * 100);
     check(crisp.width == 768 && jump > whole * 0.4, "edges follow the footage");
+    sharp.width = 0;
+    const DepthMap wide = DepthLine(sharp).next(std::vector<float>(size_t(96) * 96, 0.5f), 96, 96, 0, luma, 768, 432);
+    check(wide.width == 128 && wide.height == 72, "a square map gets the shape of the footage back");
 }
 
 void testStore() {

@@ -21,7 +21,7 @@ public:
         const char* file;
         const char* name;
         const char* about;
-        const char* remote;
+        const char* url;
         qint64 bytes;
         const char* sha256;
     };

@@ -26,8 +26,6 @@
 
 namespace {
 
-constexpr auto kSource = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/";
-
 QString& folderOverride() {
     static QString path;
     return path;
@@ -35,11 +33,18 @@ QString& folderOverride() {
 
 } // namespace
 
+#define Z_DEPTH_V3 "https://huggingface.co/Jens-Duttke/Depth-Anything-3-MONO-ONNX/resolve/17ee0593a09b26b69e0922f1e794fa32b025349e/"
+#define Z_DEPTH_V2 "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/"
+
 const std::vector<DepthModels::Known>& DepthModels::known() {
     static const std::vector<Known> list = {
-        {"depth-anything-v2-small.onnx", "Depth Anything V2 Small", "Best on a graphics card. Apache 2.0 license", "model.onnx", 99060839,
+        {"depth-anything-v3-large.onnx", "Depth Anything V3 Large", "The most exact. Wants a graphics card, it takes seconds a frame without one. Apache 2.0 license",
+         Z_DEPTH_V3 "da-v3-mono-large_fp16_opset21_optimized.onnx", 687732291, "33f7e4e609bb13ba7874edcc274a92a6ca5cbea8d1c54abeb1dbb2e7441fb764"},
+        {"depth-anything-v3-large-q4.onnx", "Depth Anything V3 Large, compact", "Half the download and half the graphics memory, nearly the same maps. Apache 2.0 license",
+         Z_DEPTH_V3 "da-v3-mono-large_q4f16_opset21_optimized.onnx", 352473291, "a910dddbae9572da268efba6cf3d3c0cca83cffcfabfa6b31d13debf4cab268d"},
+        {"depth-anything-v2-small.onnx", "Depth Anything V2 Small", "Older and much smaller. The one to take without a graphics card. Apache 2.0 license", Z_DEPTH_V2 "model.onnx", 99060839,
          "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"},
-        {"depth-anything-v2-small-int8.onnx", "Depth Anything V2 Small, compact", "A quarter of the size, a little less exact. Apache 2.0 license", "model_uint8.onnx",
+        {"depth-anything-v2-small-int8.onnx", "Depth Anything V2 Small, compact", "A quarter of the size, a little less exact. Apache 2.0 license", Z_DEPTH_V2 "model_uint8.onnx",
          27258801, "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d"},
     };
     return list;
@@ -99,7 +104,7 @@ void DepthModels::download(int which, const QUrl& from) {
     }
     hash = std::make_unique<QCryptographicHash>(QCryptographicHash::Sha256);
     if (!network) network = new QNetworkAccessManager(this);
-    QNetworkRequest request(from.isEmpty() ? QUrl(QString::fromLatin1(kSource) + QString::fromLatin1(k.remote)) : from);
+    QNetworkRequest request(from.isEmpty() ? QUrl(QString::fromLatin1(k.url)) : from);
     request.setTransferTimeout(60000);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     reply = network->get(request);

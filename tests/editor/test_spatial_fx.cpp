@@ -695,7 +695,9 @@ void testDepth(EditorHarness& h, const QString& dir, const QString& footage) {
     const QString real = qEnvironmentVariable("Z_TEST_DEPTH_MODEL"), video = qEnvironmentVariable("Z_TEST_DEPTH_VIDEO");
     if (!real.isEmpty() && !video.isEmpty()) {
         finished = false;
-        models->download(0, QUrl::fromLocalFile(real));
+        int which = 0;
+        while (which + 1 < int(DepthModels::known().size()) && DepthModels::known()[size_t(which)].bytes != QFileInfo(real).size()) ++which;
+        models->download(which, QUrl::fromLocalFile(real));
         h.waitUntil([&] { return finished; }, 20000);
         check(!got.isEmpty() && models->installed() == QStringList{got}, "the right model installs");
         for (auto& track : Project::instance().getTracks()) for (auto& c : track.clips) if (c.generator.empty()) {
