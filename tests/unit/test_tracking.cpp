@@ -260,10 +260,106 @@ void testSolver() {
 
 } // namespace
 
+void testCarry() {
+    using namespace Spatial;
+    // a poster on a wall, tracked for a moment only while the camera walks past
+    CameraSolve solve;
+    solve.fov = 40;
+    solve.scale = 2;
+    for (int i = 0; i < 90; ++i) {
+        Pose p;
+        p.time = i / 30.0;
+        p.position = {float(-1 + i * 0.02), 0.1f * float(std::sin(i * 0.1)), float(-i * 0.005)};
+        p.rotation = QQuaternion::fromEulerAngles(0, float(4 - i * 0.08), 0);
+        solve.poses.push_back(p);
+    }
+    const QQuaternion lean = QQuaternion::fromEulerAngles(0, 25, 0);
+    const QVector3D middle{0.6f, 0.3f, -5};
+    const auto seen = [&](double time, float w, float h) {
+        const Pose eye = solve.at(time);
+        QMatrix4x4 pose;
+        pose.translate(eye.rotation.inverted().rotatedVector(middle - eye.position));
+        pose.rotate(eye.rotation.inverted() * lean);
+        return PlanePose::project(pose, solve.fov, 16.0 / 9, w, h);
+    };
+    std::mt19937 rng(3);
+    std::normal_distribution<double> noise(0, 0.0003);
+    for (const double guess : {1.0, 4.0}) {
+        SurfaceTrack t;
+        t.fov = 40;
+        t.aspect = 1.5;
+        t.width = guess; // really 1.5 by 1, times the scale
+        for (int i = 25; i <= 45; ++i) {
+            SurfaceFrame f;
+            f.time = i / 30.0;
+            f.corners = seen(f.time, 1.5f, 1.0f);
+            f.manual = i == 35;
+            if (!f.manual) for (auto& c : f.corners) c += QPointF(noise(rng), noise(rng));
+            // the last ones have slipped
+            if (i > 42) {
+                f.confidence = 0.5f;
+                for (auto& c : f.corners) c += QPointF(0.05, 0);
+            }
+            t.frames.push_back(f);
+        }
+        const bool ok = Solver::carry(solve, t, 0, 3);
+        double worst = 0;
+        for (const SurfaceFrame& f : t.frames) {
+            const auto truth = seen(f.time, 1.5f, 1.0f);
+            for (size_t i = 0; i < 4; ++i) worst = std::max(worst, std::hypot(truth[i].x() - f.corners[i].x(), truth[i].y() - f.corners[i].y()) * 1000);
+        }
+        std::printf("info: carried from 18 frames to %zu, worst corner %.2f thousandths of the picture, width %.2f for 3\n", t.frames.size(), worst, t.width);
+        check(ok && t.frames.size() == 90 && worst < 5 && std::abs(t.width - 3) < 0.25, "a still surface goes along with the solved camera where tracking lost it");
+    }
+    {
+        // hardly any frames to go by, but the solve knows some points on it, and one in front
+        CameraSolve known = solve;
+        for (int i = 0; i < 9; ++i) {
+            const QVector3D on = middle + lean.rotatedVector(QVector3D((i % 3 - 1) * 0.5f, (i / 3 - 1) * 0.35f, 0));
+            known.points.push_back({on, 0xffffffff});
+        }
+        known.points.push_back({middle * 0.5f, 0xffffffff});
+        double worst[2] = {};
+        for (int with = 0; with < 2; ++with) {
+            SurfaceTrack t;
+            t.width = 4;
+            t.aspect = 1.5;
+            for (int i = 33; i <= 37; ++i) {
+                SurfaceFrame f;
+                f.time = i / 30.0;
+                f.corners = seen(f.time, 1.5f, 1.0f);
+                f.manual = i == 35;
+                if (!f.manual) for (auto& c : f.corners) c += QPointF(noise(rng), noise(rng));
+                t.frames.push_back(f);
+            }
+            Solver::carry(with ? known : solve, t, 0, 3);
+            for (const SurfaceFrame& f : t.frames) {
+                const auto truth = seen(f.time, 1.5f, 1.0f);
+                for (size_t i = 0; i < 4; ++i) worst[with] = std::max(worst[with], std::hypot(truth[i].x() - f.corners[i].x(), truth[i].y() - f.corners[i].y()) * 1000);
+            }
+        }
+        std::printf("info: from 5 frames, worst corner %.1f thousandths without the solved points, %.1f with them\n", worst[0], worst[1]);
+        check(worst[1] < 5 && worst[1] < worst[0], "points of the solve help to place it");
+    }
+    SurfaceTrack moving;
+    moving.width = 3;
+    moving.aspect = 1.5;
+    for (int i = 0; i <= 40; ++i) {
+        SurfaceFrame f;
+        f.time = i / 30.0;
+        f.corners = seen(f.time, 1.5f, 1.0f);
+        for (auto& c : f.corners) c += QPointF(0, i * 0.004);
+        f.manual = i == 0;
+        moving.frames.push_back(f);
+    }
+    check(!Solver::carry(solve, moving, 0, 3) && moving.frames.size() == 41, "one that moves by itself is left alone");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     testPoints();
     testSurface();
+    testCarry();
     testSolver();
     if (ZTest::failures) std::printf("%d FAILURE(S)\n", ZTest::failures);
     return ZTest::failures ? 1 : 0;

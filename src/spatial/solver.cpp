@@ -2,6 +2,8 @@
 
 #include "spatial/linear.h"
 
+#include <QPolygonF>
+
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -958,6 +960,167 @@ bool level(CameraSolve& solve) {
     const float lift = -QVector3D::dotProduct(normal, mean);
     solve.scale = 1.2 / std::max(1e-6f, lift);
     solve.offset = {0, 1.2f, 6};
+    return true;
+}
+
+bool carry(const CameraSolve& solve, SurfaceTrack& track, double start, double end) {
+    if (solve.poses.size() < 2 || solve.rotationOnly || track.frames.empty()) return false;
+    constexpr double sure = 0.65;
+    std::vector<const SurfaceFrame*> good;
+    const SurfaceFrame* anchor = nullptr;
+    for (const SurfaceFrame& f : track.frames) {
+        if (!f.manual && f.confidence < sure) continue;
+        good.push_back(&f);
+        if (f.manual && !anchor) anchor = &f;
+    }
+    if (!anchor) return false;
+    while (good.size() > 40) {
+        std::vector<const SurfaceFrame*> half;
+        for (size_t i = 0; i < good.size(); i += 2) half.push_back(good[i]);
+        good = half;
+    }
+    const double tall = std::tan(solve.fov * 3.14159265358979 / 360.0), wide = tall * track.footageAspect;
+    const auto sight = [&](const QPointF& c) { return QVector3D(float((c.x() * 2 - 1) * wide), float((1 - c.y() * 2) * tall), -1.0f); };
+    const Pose from = solve.at(anchor->time);
+    const auto pose = PlanePose::fromCorners(anchor->corners, solve.fov, track.footageAspect, track.width, track.width / std::max(1e-6, track.aspect));
+    if (!pose) return false;
+    // over the picture one over the distance is a flat slope, so three numbers place it
+    const float w = float(track.width / 2), h = float(track.width / std::max(1e-6, track.aspect) / 2);
+    const std::array<QVector3D, 4> shape{QVector3D(-w, h, 0), {w, h, 0}, {w, -h, 0}, {-w, -h, 0}};
+    std::array<double, 4> near{};
+    for (size_t i = 0; i < 4; ++i) near[i] = solve.scale / std::max(1e-6, -double(pose->map(shape[i]).z()));
+    const std::array<QVector3D, 4> rays{sight(anchor->corners[0]), sight(anchor->corners[1]), sight(anchor->corners[2]), sight(anchor->corners[3])};
+    const double unit = (near[0] + near[1] + near[2] + near[3]) / 4;
+    std::vector<double> guess(3, 0.0), rows(9, 0.0), side(3, 0.0);
+    for (size_t i = 0; i < 4; ++i) {
+        const double v[3] = {1, rays[i].x(), rays[i].y()};
+        for (int a = 0; a < 3; ++a) {
+            side[size_t(a)] += v[a] * near[i] / unit;
+            for (int b = 0; b < 3; ++b) rows[size_t(a * 3 + b)] += v[a] * v[b];
+        }
+    }
+    for (int a = 0; a < 3; ++a) rows[size_t(a * 4)] += 1e-9;
+    if (!Linear::cholesky(rows, side, 3)) return false;
+    guess = side;
+    const auto placed = [&](const double* p) {
+        std::array<QVector3D, 4> out;
+        for (size_t i = 0; i < 4; ++i) {
+            const double inverse = std::max(1e-3, p[0] + p[1] * rays[i].x() + p[2] * rays[i].y()) * unit;
+            out[i] = from.position + from.rotation.rotatedVector(rays[i] / float(inverse));
+        }
+        return out;
+    };
+    const auto seen = [&](const Pose& eye, const QVector3D& at) -> std::optional<QPointF> {
+        const QVector3D p = eye.rotation.inverted().rotatedVector(at - eye.position);
+        if (p.z() > -1e-6f) return std::nullopt;
+        return QPointF((p.x() / -p.z() / wide + 1) / 2, (1 - p.y() / -p.z() / tall) / 2);
+    };
+    constexpr double pixels = 1000;
+    // points the camera solve has on it. they were followed for longer than the surface was
+    struct Known {
+        double x, y, depth, weight;
+    };
+    std::vector<Known> known;
+    int m = int(good.size()) * 8 + 3;
+    const auto residual = [&](const double* p, double* r) {
+        const auto corners = placed(p);
+        for (size_t k = 0; k < good.size(); ++k) {
+            const Pose eye = solve.at(good[k]->time);
+            for (size_t i = 0; i < 4; ++i) {
+                const QPointF off = seen(eye, corners[i]).value_or(QPointF(5, 5)) - good[k]->corners[i];
+                r[k * 8 + i * 2] = off.x() * pixels;
+                r[k * 8 + i * 2 + 1] = off.y() * pixels / track.footageAspect;
+            }
+        }
+        // without much movement there is only the guess to go by
+        const size_t rest = good.size() * 8;
+        for (int i = 0; i < 3; ++i) r[rest + size_t(i)] = p[i] - guess[size_t(i)];
+        for (size_t i = 0; i < known.size(); ++i) {
+            const Known& k = known[i];
+            r[rest + 3 + i] = ((p[0] + p[1] * k.x + p[2] * k.y) * unit * k.depth - 1) * k.weight;
+        }
+    };
+    // the guess can be a long way out, start from the best of a few distances
+    double best[3] = {guess[0], guess[1], guess[2]}, least = 1e300;
+    std::vector<double> r(static_cast<size_t>(m));
+    for (double power = -3; power <= 3.01; power += 0.5) {
+        const double size = std::pow(2.0, power), p[3] = {guess[0] * size, guess[1] * size, guess[2] * size};
+        residual(p, r.data());
+        const double cost = std::inner_product(r.begin(), r.end(), r.begin(), 0.0);
+        if (cost < least) least = cost, std::copy(p, p + 3, best);
+    }
+    Linear::minimize(3, m, best, residual, 40);
+    {
+        QPolygonF outline;
+        QPointF middle;
+        for (const QVector3D& ray : rays) middle += QPointF(ray.x(), ray.y()) / 4;
+        for (const QVector3D& ray : rays) outline << middle + (QPointF(ray.x(), ray.y()) - middle) * 1.15;
+        std::vector<Known> inside;
+        for (const CloudPoint& c : solve.points) {
+            const QVector3D p = from.rotation.inverted().rotatedVector(c.position - from.position);
+            if (p.z() > -1e-6f || !outline.containsPoint(QPointF(p.x() / -p.z(), p.y() / -p.z()), Qt::OddEvenFill)) continue;
+            inside.push_back({p.x() / -p.z(), p.y() / -p.z(), -double(p.z()), 1});
+        }
+        for (int round = 0; round < 4 && inside.size() >= 3; ++round) {
+            known = inside;
+            const double loose = round ? 0.03 : 0.12;
+            for (Known& k : known) {
+                // some are on things in front of it or behind
+                const double off = ((best[0] + best[1] * k.x + best[2] * k.y) * unit * k.depth - 1) / loose;
+                k.weight = 60 / (1 + off * off);
+            }
+            m = int(good.size() * 8 + 3 + known.size());
+            Linear::minimize(3, m, best, residual, 20);
+        }
+    }
+    const auto corners = placed(best);
+    const auto at = [&](double time) -> std::optional<std::array<QPointF, 4>> {
+        std::array<QPointF, 4> out;
+        const Pose eye = solve.at(time);
+        for (size_t i = 0; i < 4; ++i) {
+            const auto p = seen(eye, corners[i]);
+            if (!p) return std::nullopt;
+            out[i] = *p;
+        }
+        return out;
+    };
+    double miss = 0;
+    for (const SurfaceFrame* f : good) {
+        const auto here = at(f->time);
+        if (!here) return false;
+        for (size_t i = 0; i < 4; ++i) miss += std::hypot((*here)[i].x() - f->corners[i].x(), ((*here)[i].y() - f->corners[i].y()) / track.footageAspect) * pixels / 4 / good.size();
+    }
+    if (miss > 6) return false;
+
+    std::vector<SurfaceFrame> kept;
+    for (const SurfaceFrame& f : track.frames) if (f.manual || f.confidence >= sure) kept.push_back(f);
+    std::vector<SurfaceFrame> all = kept;
+    for (const Pose& p : solve.poses) {
+        if (p.time < start - 0.004 || p.time > end + 0.004) continue;
+        const auto next = std::lower_bound(kept.begin(), kept.end(), p.time, [](const SurfaceFrame& f, double t) { return f.time < t; });
+        if ((next != kept.end() && next->time - p.time < 0.004) || (next != kept.begin() && p.time - (next - 1)->time < 0.004)) continue;
+        auto here = at(p.time);
+        if (!here) continue;
+        // meets the frames that were tracked without a jump
+        double sum = 0;
+        std::array<QPointF, 4> shift{};
+        for (const SurfaceFrame* f : {next != kept.begin() ? &*(next - 1) : nullptr, next != kept.end() ? &*next : nullptr}) {
+            const auto there = f ? at(f->time) : std::nullopt;
+            if (!there) continue;
+            const double weight = std::max(0.0, 1 - std::abs(f->time - p.time) / 0.4);
+            sum += weight;
+            for (size_t i = 0; i < 4; ++i) shift[i] += (f->corners[i] - (*there)[i]) * weight;
+        }
+        for (size_t i = 0; i < 4; ++i) (*here)[i] += shift[i] / std::max(1.0, sum);
+        SurfaceFrame f;
+        f.time = p.time;
+        f.corners = *here;
+        f.confidence = 0.6f;
+        all.push_back(f);
+    }
+    std::sort(all.begin(), all.end(), [](const SurfaceFrame& a, const SurfaceFrame& b) { return a.time < b.time; });
+    track.frames = std::move(all);
+    track.width = double((corners[1] - corners[0]).length()) * solve.scale;
     return true;
 }
 

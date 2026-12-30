@@ -232,6 +232,8 @@ struct Scene {
     const Object* find(const QString& id) const;
     const SurfaceTrack* track(const QString& id) const;
     SurfaceTrack* track(const QString& id);
+    // how wide a surface really is. the plane that covers it stays the right size
+    void setSurfaceWidth(const QString& id, double width);
     const Object* camera() const;
     Object& add(ObjectType type, const QString& geometry, const QString& name);
     // with everything parented to it

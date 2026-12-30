@@ -52,4 +52,8 @@ Result solve(const Tracks& tracks, const Options& options, const std::function<b
 // turns and lifts the solve so the largest level surface is the floor. false when there is none
 bool level(CameraSolve& solve);
 
+// a surface that stands still, where tracking couldnt hold on to it: works out where it is
+// from the frames that are sure and puts it into the rest. false when it moves by itself
+bool carry(const CameraSolve& solve, SurfaceTrack& track, double start, double end);
+
 } // namespace Spatial::Solver

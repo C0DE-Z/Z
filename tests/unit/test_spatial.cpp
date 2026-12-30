@@ -326,6 +326,20 @@ void testSurfaceFixes() {
     check(near(x(5), 0.3) && near(x(10), x(8)) && x(7) < 0.3, "a second fix leaves the first one alone");
 }
 
+void testSurfaceWidth() {
+    Scene s = Scene::starter();
+    SurfaceTrack t;
+    t.id = "wall";
+    t.width = 2;
+    s.tracks.push_back(t);
+    const QString cover = s.add(ObjectType::Mesh, "plane", "Cover").id, box = s.add(ObjectType::Mesh, "cube", "Box").id;
+    for (const QString& id : {cover, box}) s.find(id)->track = "wall";
+    s.find(cover)->values[ScaleX] = 2;
+    s.setSurfaceWidth("wall", 5);
+    check(near(s.track("wall")->width, 5) && near(s.find(cover)->values[ScaleX], 5) && near(s.find(cover)->values[ScaleY], 2.5) && near(s.find(box)->values[ScaleX], 1),
+          "the plane on a surface grows with it, things attached to it keep their size");
+}
+
 void testBackgroundLoading() {
     QTemporaryDir dir;
     const QString path = dir.filePath("later.obj");
@@ -403,6 +417,7 @@ int main(int argc, char** argv) {
     testModels();
     testParticles();
     testSurfaceFixes();
+    testSurfaceWidth();
     testBackgroundLoading();
     testLight();
     testPresets();

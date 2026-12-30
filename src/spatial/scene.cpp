@@ -387,6 +387,18 @@ SurfaceTrack* Scene::track(const QString& id) {
 
 const SurfaceTrack* Scene::track(const QString& id) const { return const_cast<Scene*>(this)->track(id); }
 
+void Scene::setSurfaceWidth(const QString& id, double width) {
+    SurfaceTrack* t = track(id);
+    if (!t || t->width <= 0 || width <= 0) return;
+    const double was = t->width;
+    t->width = width;
+    for (Object& o : objects) {
+        if (o.track != id || o.geometry != "plane" || std::abs(o.values[ScaleX] - was) > was * 0.01) continue;
+        o.values[ScaleX] *= width / was;
+        o.values[ScaleY] *= width / was;
+    }
+}
+
 const Object* Scene::camera() const {
     const Object* chosen = find(activeCamera);
     if (chosen && chosen->type == ObjectType::Camera) return chosen;

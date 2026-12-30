@@ -385,7 +385,7 @@ void FootagePage::buildSurfaces() {
     number("Width", "surfaceWidth", [this](const Scene& s) {
         const SurfaceTrack* t = s.track(currentSurface());
         return t ? t->width : 2.0;
-    }, [this](Scene& s, double v) { if (SurfaceTrack* t = s.track(currentSurface())) t->width = v; }, 0.01, 10000, 0.1, 2,
+    }, [this](Scene& s, double v) { s.setSurfaceWidth(currentSurface(), v); }, 0.01, 10000, 0.1, 2,
            "How wide the selected surface really is. It sets how far away it stands");
 }
 
@@ -504,14 +504,23 @@ void FootagePage::trackSurface(const QString& id, bool backwards) {
             }
             if (editor->clipId() != clip || !editor->scene().track(id)) return;
             editor->finishGesture();
+            bool carried = false;
             editor->edit("Track surface", [&](Scene& s) {
                 SurfaceTrack* t = s.track(id);
                 const double from = out.track.front().time - 0.004, to = out.track.back().time + 0.004;
                 std::erase_if(t->frames, [&](const SurfaceFrame& f) { return (f.time >= from && f.time <= to) || (!f.manual && f.time >= work.start - 0.01 && f.time <= work.end + 0.01); });
                 t->frames.insert(t->frames.end(), out.track.begin(), out.track.end());
                 std::sort(t->frames.begin(), t->frames.end(), [](const SurfaceFrame& a, const SurfaceFrame& b) { return a.time < b.time; });
+                const bool weak = std::any_of(t->frames.begin(), t->frames.end(), [](const SurfaceFrame& f) { return !f.manual && f.confidence < 0.65f; });
+                const double was = t->width;
+                carried = !out.cancelled && (out.lostAt >= 0 || weak) && s.solve.enabled && Solver::carry(s.solve, *t, work.start, work.end);
+                if (carried) {
+                    const double wide = std::exchange(t->width, was);
+                    s.setSurfaceWidth(id, wide);
+                }
             });
             if (out.cancelled) say(QString("Stopped after %1 frames.").arg(out.frames));
+            else if (carried) say(QString("The surface was followed over %1 frames. Where it was hard to see it goes along with the solved camera.").arg(editor->scene().track(id)->frames.size()));
             else if (out.lostAt >= 0) say(QString("The surface was lost at %1 s. Go there, press Fix Here, and track again.").arg(out.lostAt, 0, 'f', 2));
             else say(QString("The surface was followed over %1 frames.").arg(out.frames));
         };
