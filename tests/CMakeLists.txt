@@ -311,6 +311,11 @@ target_compile_definitions(test_premiere PRIVATE Z_PREMIERE_SAMPLES="${CMAKE_CUR
 target_link_libraries(test_premiere PRIVATE Qt6::Core Qt6::Gui OpenGL::GL ZLIB::ZLIB)
 add_test(NAME PremiereTests COMMAND test_premiere)
 
+# 3d scenes, geometry, model files and surface poses. no graphics card needed
+add_executable(test_spatial unit/test_spatial.cpp)
+target_link_libraries(test_spatial PRIVATE z_spatial)
+add_test(NAME SpatialTests COMMAND test_spatial)
+
 # clip time remapping, volume envelope and the edits that must preserve them
 add_executable(test_cliptime
     unit/test_cliptime.cpp

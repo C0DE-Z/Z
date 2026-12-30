@@ -236,6 +236,17 @@ endif()
 include(CompilerOptions)
 
 # private lossless frame store. use qt compression on systems without zstd
+add_library(z_spatial STATIC
+    src/spatial/scene.cpp
+    src/spatial/planepose.cpp
+    src/spatial/mesh.cpp
+    src/spatial/meshfile.cpp
+    # shared with the editor, the linker only takes it when nobody else has it
+    src/core/keyframe.cpp
+)
+target_include_directories(z_spatial PUBLIC src)
+target_link_libraries(z_spatial PUBLIC Qt6::Core Qt6::Gui)
+
 add_library(z_stack_preview STATIC src/engine/stackpreview.cpp src/engine/stackpreview.h)
 target_include_directories(z_stack_preview PUBLIC src)
 target_link_libraries(z_stack_preview PUBLIC Qt6::Core Qt6::Gui)
