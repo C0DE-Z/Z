@@ -315,6 +315,14 @@ add_test(NAME PremiereTests COMMAND test_premiere)
 add_executable(test_spatial unit/test_spatial.cpp)
 target_link_libraries(test_spatial PRIVATE z_spatial)
 add_test(NAME SpatialTests COMMAND test_spatial)
+add_executable(test_spatial_render unit/test_spatial_render.cpp)
+target_link_libraries(test_spatial_render PRIVATE z_spatial)
+add_test(NAME SpatialRenderTests COMMAND test_spatial_render)
+set_tests_properties(SpatialRenderTests PROPERTIES LABELS "gpu")
+if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
+    set_tests_properties(SpatialRenderTests PROPERTIES ENVIRONMENT
+        "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
+endif()
 
 # clip time remapping, volume envelope and the edits that must preserve them
 add_executable(test_cliptime

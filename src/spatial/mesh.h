@@ -64,7 +64,7 @@ std::vector<int> triangulate(const std::vector<QPointF>& ring);
 } // namespace Geometry
 
 namespace MeshFile {
-// obj, gltf and glb. centred on its base and sized to about two units when `fit`
+// obj, gltf, glb and ply. centred on its base and sized to about two units when `fit`
 std::shared_ptr<Mesh> load(const QString& path, QString* error, bool fit = true);
 bool saveObj(const Mesh& mesh, const QString& path, QString* error);
 bool savePly(const Mesh& mesh, const QString& path, QString* error);

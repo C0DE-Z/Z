@@ -1,4 +1,5 @@
 #include "spatial/mesh.h"
+#include "spatial/particles.h"
 #include "spatial/planepose.h"
 #include "spatial/scene.h"
 #include "test_checks.h"
@@ -260,6 +261,14 @@ void testModels() {
     const QString saved = dir.filePath("out.obj");
     check(MeshFile::saveObj(Geometry::cube(), saved, &error) && near(volume(*MeshFile::load(saved, &error, false)), 1), "exported obj reads back");
     check(MeshFile::savePly(Geometry::cube(), dir.filePath("out.ply"), &error) && QFileInfo(dir.filePath("out.ply")).size() > 24 * 15, "ply export");
+    const auto ply = MeshFile::load(dir.filePath("out.ply"), &error, false);
+    check(ply && near(volume(*ply), 1), "exported ply reads back");
+    survived = true;
+    QFile whole(dir.filePath("out.ply"));
+    const bool opened = whole.open(QIODevice::ReadOnly);
+    const QByteArray plyBytes = whole.readAll();
+    for (int cut = 0; cut < plyBytes.size() - 1; cut += 41) survived = survived && !MeshFile::load(write("cut.ply", plyBytes.left(cut)), &error);
+    check(opened && survived, "cut short ply files are refused");
 
     Object asset;
     asset.geometry = "asset";
@@ -270,6 +279,27 @@ void testModels() {
     setAssetFolder(dir.path());
     check(meshFor(asset, &error) != nullptr, "an asset that moved with the project is found");
     setAssetFolder({});
+}
+
+void testParticles() {
+    for (const char* kind : {"dust", "snow", "rain", "sparks"}) {
+        Object o;
+        o.type = ObjectType::Particles;
+        o.particles = kind;
+        o.floor = 0;
+        QMatrix4x4 place;
+        place.translate(0, 2, 0);
+        const auto a = particlesAt(o, place, 2.5), later = particlesAt(o, place, 2.6), again = particlesAt(o, place, 2.5);
+        bool same = a.size() == again.size() && !a.empty(), above = true, moved = false;
+        for (size_t i = 0; same && i < a.size(); ++i) {
+            same = near(a[i].position, again[i].position, 0);
+            above = above && std::isfinite(a[i].position.y()) && (o.particles == "dust" || a[i].position.y() >= -0.01f);
+            moved = moved || (i < later.size() && !near(a[i].position, later[i].position));
+        }
+        check(same && above && moved, kind);
+        o.values[Amount] = 0;
+        check(particlesAt(o, place, 2.5).empty(), "none at zero");
+    }
 }
 
 void testText() {
@@ -292,6 +322,7 @@ int main(int argc, char** argv) {
     testMatrices();
     testPlanePose();
     testModels();
+    testParticles();
     testText();
     if (ZTest::failures) std::printf("%d FAILURE(S)\n", ZTest::failures);
     return ZTest::failures ? 1 : 0;

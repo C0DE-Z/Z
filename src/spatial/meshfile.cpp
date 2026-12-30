@@ -14,6 +14,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -423,6 +424,120 @@ private:
     }
 };
 
+// ---- ply
+
+bool loadPly(const QString& path, Mesh& mesh, QString* error) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return fail(error, "The file could not be opened.");
+    if (file.size() > kMaxFile) return fail(error, "The file is too large.");
+    if (file.readLine(64).trimmed() != "ply") return fail(error, "This is not a PLY file.");
+    struct Field {
+        QByteArray name;
+        int size = 0;
+        char kind = 'f'; // f float, d double, i signed, u unsigned
+        int listSize = 0;
+    };
+    const auto sizeOf = [](const QByteArray& type, char& kind) {
+        kind = type.startsWith('u') ? 'u' : type.startsWith("float") ? 'f' : type.startsWith("double") ? 'd' : 'i';
+        if (type.contains("64") || type == "double") {
+            if (kind == 'f') kind = 'd';
+            return 8;
+        }
+        return type.contains("char") || type.endsWith("int8") ? 1 : type.contains("short") || type.contains("16") ? 2 : 4;
+    };
+    std::vector<Field> vertexFields, faceFields;
+    qint64 vertices = 0, faces = 0;
+    int section = 0;
+    bool ascii = false;
+    for (int lines = 0;; ++lines) {
+        const QByteArray line = file.readLine(1024).trimmed();
+        if (lines > 500 || (line.isEmpty() && file.atEnd())) return fail(error, "The file is damaged.");
+        const QList<QByteArray> w = line.simplified().split(' ');
+        if (w[0] == "end_header") break;
+        if (w[0] == "format") {
+            if (w.value(1) == "binary_big_endian") return fail(error, "Big endian PLY files cannot be read.");
+            ascii = w.value(1) == "ascii";
+        } else if (w[0] == "element") {
+            section = w.value(1) == "vertex" ? 1 : w.value(1) == "face" ? 2 : 3;
+            if (section == 1) vertices = w.value(2).toLongLong();
+            else if (section == 2) faces = w.value(2).toLongLong();
+        } else if (w[0] == "property" && (section == 1 || section == 2)) {
+            Field f;
+            char count = 'u';
+            if (w.value(1) == "list") f.listSize = sizeOf(w.value(2), count);
+            f.size = sizeOf(w.value(f.listSize ? 3 : 1), f.kind);
+            f.name = w.last();
+            (section == 1 ? vertexFields : faceFields).push_back(f);
+        }
+    }
+    if (vertices <= 0 || size_t(vertices) > kMaxVertices || faces < 0 || size_t(faces) > kMaxVertices) return fail(error, "The file has no points Z can read.");
+    const QByteArray data = file.readAll();
+    qsizetype at = 0;
+    bool ok = true;
+    const auto take = [&](int size, char kind) {
+        if (ascii) {
+            while (at < data.size() && std::isspace(static_cast<unsigned char>(data[at]))) ++at;
+            char* end = nullptr;
+            const double v = at < data.size() ? std::strtod(data.constData() + at, &end) : 0.0;
+            if (!end || end == data.constData() + at) ok = false;
+            else at = end - data.constData();
+            return v;
+        }
+        if (at + size > data.size()) {
+            ok = false;
+            return 0.0;
+        }
+        const char* p = data.constData() + at;
+        at += size;
+        const auto as = [p](auto v) {
+            std::memcpy(&v, p, sizeof v);
+            return double(v);
+        };
+        if (kind == 'f') return as(float());
+        if (kind == 'd') return as(double());
+        if (kind == 'u') return size == 1 ? as(uint8_t()) : size == 2 ? as(uint16_t()) : as(uint32_t());
+        return size == 1 ? as(int8_t()) : size == 2 ? as(int16_t()) : as(int32_t());
+    };
+    mesh.vertices.resize(size_t(vertices));
+    bool normals = false;
+    for (Vertex& v : mesh.vertices) {
+        double c[3] = {1, 1, 1};
+        for (const Field& f : vertexFields) {
+            const double value = take(f.size, f.kind);
+            const double shade = f.kind == 'u' ? value / 255.0 : value;
+            if (f.name == "x") v.position.setX(float(value));
+            else if (f.name == "y") v.position.setY(float(value));
+            else if (f.name == "z") v.position.setZ(float(value));
+            else if (f.name == "nx") v.normal.setX(float(value)), normals = true;
+            else if (f.name == "ny") v.normal.setY(float(value));
+            else if (f.name == "nz") v.normal.setZ(float(value));
+            else if (f.name == "red") c[0] = shade;
+            else if (f.name == "green") c[1] = shade;
+            else if (f.name == "blue") c[2] = shade;
+        }
+        if (!ok || !std::isfinite(v.position.lengthSquared())) return fail(error, "The file is damaged or cut short.");
+        v.color = packed(c[0], c[1], c[2]);
+    }
+    std::vector<uint32_t> ring;
+    for (qint64 i = 0; i < faces && ok; ++i) {
+        for (const Field& f : faceFields) {
+            const int count = f.listSize ? int(take(f.listSize, 'u')) : 1;
+            if (count < 0 || count > 255) return fail(error, "The file is damaged.");
+            ring.clear();
+            for (int k = 0; k < count && ok; ++k) {
+                const double index = take(f.size, f.kind);
+                if (!f.name.startsWith("vertex_ind")) continue;
+                if (index < 0 || index >= double(vertices)) return fail(error, "A face points at a vertex that does not exist.");
+                ring.push_back(uint32_t(index));
+            }
+            for (size_t k = 2; k < ring.size(); ++k) mesh.indices.insert(mesh.indices.end(), {ring[0], ring[k - 1], ring[k]});
+        }
+    }
+    if (!ok) return fail(error, "The file is cut short.");
+    if (!normals && !mesh.indices.empty()) mesh.computeNormals();
+    return true;
+}
+
 } // namespace
 
 std::shared_ptr<Mesh> load(const QString& path, QString* error, bool fit) {
@@ -436,10 +551,12 @@ std::shared_ptr<Mesh> load(const QString& path, QString* error, bool fit) {
         if (!file.open(QIODevice::ReadOnly)) fail(error, "The file could not be opened.");
         else if (file.size() > kMaxFile) fail(error, "The file is too large.");
         else ok = Gltf(path, *mesh).read(file.readAll(), error);
+    } else if (suffix == "ply") {
+        ok = loadPly(path, *mesh, error);
     } else if (suffix == "fbx" || suffix == "blend") {
         fail(error, "FBX and Blend files cannot be read. Export the model as GLB instead.");
     } else {
-        fail(error, "Z reads GLB, glTF and OBJ models.");
+        fail(error, "Z reads GLB, glTF, OBJ and PLY models.");
     }
     if (!ok) return nullptr;
     if (mesh->empty() && mesh->vertices.empty()) {
