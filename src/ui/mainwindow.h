@@ -70,6 +70,7 @@ class SpatialPanel;
 namespace Spatial {
 struct Scene;
 struct DepthMap;
+class DepthStore;
 }
 
 class MainWindow : public QMainWindow {
@@ -255,6 +256,9 @@ private:
     };
     SpatialFootage spatialFootageAt(const ProjectClip& scene, double time) const;
     std::shared_ptr<const Spatial::Scene> spatialScene(const ProjectClip& clip);
+    std::shared_ptr<const Spatial::DepthMap> spatialDepth(const Spatial::Scene& scene, const SpatialFootage& footage);
+    std::shared_ptr<Spatial::DepthStore> spatialMaps;
+    QString spatialMapsKey;
     std::shared_ptr<const DecodedVideoFrame> spatialLayer(const ProjectClip& clip, double time);
     QString addSpatialScene(Spatial::Scene scene);
     void createSpatialPanels(QDockWidget* left, QDockWidget* right);

@@ -141,6 +141,8 @@ struct DepthSettings {
     bool refineEdges = true;
     double smoothing = 0.5; // towards the previous frames when generating
     double interval = 0.0;  // seconds between maps, 0 every frame
+    int detail = 518;       // short side the network sees
+    QString maps;           // which stored maps belong to this, set when they are made
     std::optional<double> frozen; // hold the map of this footage time
 
     // view distance for a map value of 0 (far) to 1 (near)

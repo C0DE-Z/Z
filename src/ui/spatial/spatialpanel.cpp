@@ -3,6 +3,7 @@
 #include "spatial/mesh.h"
 #include "ui/dialoglayout.h"
 #include "ui/editorcontrols.h"
+#include "ui/spatial/footagepage.h"
 #include "ui/spatial/spatialview.h"
 #include "ui/thememanager.h"
 #include "ui/vector_icons.h"
@@ -117,7 +118,7 @@ const char* kAxisNames[3] = {"X", "Y", "Z"};
 
 } // namespace
 
-SpatialPanel::SpatialPanel(SpatialEditor* e, QWidget* parent) : QWidget(parent), editor(e) {
+SpatialPanel::SpatialPanel(SpatialEditor* e, SpatialViewport* view, QWidget* parent) : QWidget(parent), editor(e) {
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     auto* split = new QSplitter(Qt::Vertical, this);
@@ -207,6 +208,8 @@ SpatialPanel::SpatialPanel(SpatialEditor* e, QWidget* parent) : QWidget(parent),
     world->setObjectName("spatialWorld");
     tabs->addTab(DialogLayout::scrollPage(world, "spatialWorldPage"), "World");
     buildWorld();
+    footagePage = new FootagePage(editor, view, tabs);
+    tabs->addTab(DialogLayout::scrollPage(footagePage, "spatialFootagePage"), "Footage");
     split->setStretchFactor(0, 2);
     split->setStretchFactor(1, 5);
     split->setSizes({180, 420});

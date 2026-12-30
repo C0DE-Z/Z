@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "core/appstate.h"
 #include "engine/generators.h"
+#include "spatial/depthstore.h"
 #include "spatial/mesh.h"
 #include "spatial/renderer.h"
 #include "ui/components/generatorpanel.h"
@@ -42,6 +43,21 @@ MainWindow::SpatialFootage MainWindow::spatialFootageAt(const ProjectClip& scene
     const double w = fit.width() * motion.scaleX / canvas.width(), h = fit.height() * motion.scaleY / canvas.height();
     if (w > 1e-4 && h > 1e-4) found.rect = {motion.positionX - motion.anchorX * w, motion.positionY - motion.anchorY * h, w, h};
     return found;
+}
+
+std::shared_ptr<const Spatial::DepthMap> MainWindow::spatialDepth(const Spatial::Scene& scene, const SpatialFootage& footage) {
+    const auto& d = scene.depth;
+    if (!footage.clip || d.maps.isEmpty()) return nullptr;
+    const std::string key = footage.clip->mediaId.empty() ? footage.clip->id : footage.clip->mediaId;
+    const double frame = 1.0 / std::max(1.0, VideoEngine::instance().getFps(key));
+    // stills and holds have one map for all of it
+    const double reach = VideoEngine::instance().isPicture(key) ? 1e9 : std::max(frame, d.interval) + frame * 0.5;
+    const QString media = QString::fromStdString(footage.clip->filePath);
+    if (!spatialMaps || spatialMapsKey != media + '|' + d.maps) {
+        spatialMaps = Spatial::DepthStore::open(media, d.maps);
+        spatialMapsKey = media + '|' + d.maps;
+    }
+    return spatialMaps->at(d.frozen.value_or(footage.time), reach);
 }
 
 std::shared_ptr<const Spatial::Scene> MainWindow::spatialScene(const ProjectClip& clip) {
@@ -88,6 +104,15 @@ std::shared_ptr<const DecodedVideoFrame> MainWindow::spatialLayer(const ProjectC
     next.footageTime = footage.clip ? footage.time : next.time;
     if (footage.clip && scene->footage != Spatial::FootageEffect::None) {
         next.footage = underlayFrame(footage.clip->mediaId.empty() ? footage.clip->id : footage.clip->mediaId, footage.time);
+    }
+    const bool usesDepth = scene->depth.enabled || scene->footage != Spatial::FootageEffect::None || scene->world.fog;
+    if (usesDepth && !scene->depth.maps.isEmpty()) {
+        next.depth = spatialDepth(*scene, footage);
+        if (!next.depth && footage.clip && preparingExportFrame) {
+            exportLayerError = QString("%1 has no depth map at %2 s. Make the depth maps again in Spatial FX, or switch off \"Footage hides what is behind it\".")
+                                   .arg(QString::fromStdString(clip.name)).arg(footage.time, 0, 'f', 2);
+            return nullptr;
+        }
     }
     const bool still = !scene->animated();
     for (auto it = spatialPictures.begin(); it != spatialPictures.end(); ++it) {
@@ -149,7 +174,7 @@ void MainWindow::createSpatialPanels(QDockWidget* left, QDockWidget* right) {
     };
     spatialView = new SpatialView(spatialEditor, this);
     dockFor("3D Viewport", "panelSpatialView", spatialView, Qt::LeftDockWidgetArea, left);
-    spatialPanel = new SpatialPanel(spatialEditor, this);
+    spatialPanel = new SpatialPanel(spatialEditor, spatialView->viewport(), this);
     dockFor("3D Scene", "panelSpatialScene", spatialPanel, Qt::RightDockWidgetArea, right);
 
     spatialEditor->footageFrame = [this]() -> std::shared_ptr<const DecodedVideoFrame> {
@@ -158,6 +183,11 @@ void MainWindow::createSpatialPanels(QDockWidget* left, QDockWidget* right) {
         if (!footage.clip) return nullptr;
         return underlayFrame(footage.clip->mediaId.empty() ? footage.clip->id : footage.clip->mediaId, footage.time);
     };
+    spatialEditor->depthMap = [this]() -> std::shared_ptr<const Spatial::DepthMap> {
+        const auto* clip = findClipById(spatialEditor->clipId());
+        return clip ? spatialDepth(spatialEditor->scene(), spatialFootageAt(*clip, currentPlayhead)) : nullptr;
+    };
+    connect(spatialEditor, &SpatialEditor::depthChanged, this, [this] { if (!isPlaying) onTimelineScrubbed(currentPlayhead); });
     connect(generatorPanel, &GeneratorPanel::spatialRequested, this, [this] { applyWorkspacePreset("Spatial FX"); });
     connect(spatialEditor, &SpatialEditor::edited, this, &MainWindow::onSpatialEdited);
     connect(spatialEditor, &SpatialEditor::message, this, [this](const QString& text) { statusBar()->showMessage(text, 6000); });

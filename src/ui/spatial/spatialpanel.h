@@ -15,7 +15,8 @@ class QTreeWidgetItem;
 class SpatialPanel : public QWidget {
     Q_OBJECT
 public:
-    explicit SpatialPanel(SpatialEditor* editor, QWidget* parent = nullptr);
+    SpatialPanel(SpatialEditor* editor, class SpatialViewport* view, QWidget* parent = nullptr);
+    class FootagePage* footage() const { return footagePage; }
     // the footage page belongs to the analysis tools
     QTabWidget* pages() const { return tabs; }
 
@@ -34,6 +35,7 @@ private:
     QTabWidget* tabs;
     QWidget* properties = nullptr;
     QWidget* world = nullptr;
+    class FootagePage* footagePage = nullptr;
     Form objectForm, worldForm;
     QString builtFor;
     bool updating = false;

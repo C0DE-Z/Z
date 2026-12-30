@@ -79,6 +79,7 @@ set(Z_SOURCES
     src/engine/cpueffects.cpp
     src/engine/detector.cpp
     src/engine/depthmodel.cpp
+    src/engine/spatialjobs.cpp
     src/engine/yolomodel.cpp
     src/engine/detectionworker.cpp
     src/engine/videoengine.cpp
@@ -109,6 +110,9 @@ set(Z_SOURCES
     src/ui/spatial/spatialviewport.cpp
     src/ui/spatial/spatialview.cpp
     src/ui/spatial/spatialpanel.cpp
+    src/ui/spatial/footagepage.cpp
+    src/ui/spatial/spatialtask.cpp
+    src/ui/spatial/depthmodels.cpp
     src/ui/mainwindow_prerender.cpp
     src/ui/mainwindow_media.cpp
     src/ui/mainwindow_import.cpp
@@ -205,6 +209,9 @@ set(Z_HEADERS
     src/ui/spatial/spatialviewport.h
     src/ui/spatial/spatialview.h
     src/ui/spatial/spatialpanel.h
+    src/ui/spatial/footagepage.h
+    src/ui/spatial/spatialtask.h
+    src/ui/spatial/depthmodels.h
     src/ui/components/audiomixerpanel.h
     src/ui/components/sourcemonitor.h
     src/ui/components/transformoverlay.h

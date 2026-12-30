@@ -3,8 +3,10 @@
 #include "core/project.h"
 #include "engine/generators.h"
 #include "engine/videodecoder.h"
+#include "spatial/depthstore.h"
 #include "spatial/renderer.h"
 #include "spatial/scene.h"
+#include "ui/spatial/footagepage.h"
 #include "ui/spatial/spatialpanel.h"
 #include "ui/spatial/spatialview.h"
 
@@ -22,6 +24,12 @@
 #include <QDoubleSpinBox>
 #include <QDir>
 #include <QDockWidget>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QLabel>
+#include <QPointer>
+#include <QTimer>
+#include <QUrl>
 #include <QTabWidget>
 
 #include <cmath>
@@ -271,9 +279,152 @@ void testWorkspace(EditorHarness& h) {
     check(!h.spatialView()->isVisible(), "the editing workspace puts the 3d panels away");
 }
 
+QImage still(EditorHarness& h, const QString& dir, QString* error = nullptr) {
+    const QString path = dir + "/spatial-still.png";
+    QFile::remove(path);
+    h.exportFrameTo(path, error);
+    return QImage(path).convertToFormat(QImage::Format_RGB32);
+}
+
+void testDepth(EditorHarness& h, const QString& dir, const QString& footage) {
+    DepthStore::setRoot(dir + "/depth-cache");
+    h.workspace("Spatial FX");
+    h.scrub(1.0);
+    h.pump(100);
+    SpatialEditor* editor = h.spatialEditor();
+    editor->edit("Start over", [](Scene& s) {
+        s = Scene::starter();
+        Object& card = s.add(ObjectType::Mesh, "plane", "Card");
+        card.shading = Shading::Unlit;
+        card.values[Red] = 200 / 255.0;
+        card.values[Green] = 90 / 255.0;
+        card.values[Blue] = 160 / 255.0;
+        card.values[PositionY] = 1.2;
+        card.values[ScaleX] = 6;
+        s.depth.nearest = 2;
+        s.depth.farthest = 30;
+        s.depth.maps = "made by hand";
+    });
+    const double fps = 30;
+    {
+        // the left half of the shot is close
+        const auto store = DepthStore::open(footage, "made by hand");
+        for (int i = 0; i < 90; ++i) {
+            DepthMap map;
+            map.width = 64;
+            map.height = 36;
+            map.time = i / fps;
+            map.values.assign(64 * 36, 0);
+            for (int y = 0; y < 36; ++y) for (int x = 0; x < 32; ++x) map.values[size_t(y) * 64 + x] = 65535;
+            check(i % 30 || store->put(map), "store a depth map");
+            if (i % 30) store->put(map);
+        }
+    }
+    emit editor->depthChanged();
+    const auto pinkAt = [](const QImage& image, int x) {
+        if (image.isNull()) return false;
+        const QRgb p = image.pixel(x * image.width() / 640, image.height() / 2);
+        return std::abs(qRed(p) - 200) < 14 && std::abs(qGreen(p) - 90) < 14 && std::abs(qBlue(p) - 160) < 14;
+    };
+    QImage picture = still(h, dir);
+    check(!picture.isNull() && !pinkAt(picture, 200) && pinkAt(picture, 440), "near footage covers the object in the export");
+    editor->edit("Off", [](Scene& s) { s.depth.enabled = false; });
+    picture = still(h, dir);
+    check(pinkAt(picture, 200) && pinkAt(picture, 440), "until it is switched off");
+    editor->edit("On", [](Scene& s) { s.depth.enabled = true; });
+
+    const QString path = dir + "/spatial-depth.json";
+    check(h.saveProjectTo(path) && QFileInfo(path).size() < 200 * 1024, "maps stay out of the project file");
+    DepthStore::open(footage, "made by hand")->erase(0, 10);
+    const QString error = h.prepareExport(1.0);
+    check(error.contains("depth map"), "an export without its maps stops instead of coming out wrong");
+    editor->edit("Clear", [](Scene& s) { s.depth.maps.clear(); });
+
+    // models: checked before they are used, whatever the source
+    FootagePage* page = h.spatialPanel()->footage();
+    DepthModels* models = page->models();
+    DepthModels::setFolder(dir + "/depth-models");
+    check(models->installed().isEmpty(), "no models to start with");
+    QFile fake(dir + "/fake.onnx");
+    check(fake.open(QIODevice::WriteOnly) && fake.write(QByteArray(5000, 'x')) == 5000, "write a fake model");
+    fake.close();
+    QString got, why;
+    bool finished = false;
+    const auto link = QObject::connect(models, &DepthModels::finished, [&](const QString& file, const QString& problem) {
+        got = file;
+        why = problem;
+        finished = true;
+    });
+    models->download(0, QUrl::fromLocalFile(fake.fileName()));
+    h.waitUntil([&] { return finished; }, 5000);
+    check(finished && got.isEmpty() && why.contains("damaged") && models->installed().isEmpty(), "a model with the wrong contents is not installed");
+
+    const QString real = qEnvironmentVariable("Z_TEST_DEPTH_MODEL"), video = qEnvironmentVariable("Z_TEST_DEPTH_VIDEO");
+    if (!real.isEmpty() && !video.isEmpty()) {
+        finished = false;
+        models->download(0, QUrl::fromLocalFile(real));
+        h.waitUntil([&] { return finished; }, 20000);
+        check(!got.isEmpty() && models->installed() == QStringList{got}, "the right model installs");
+        for (auto& track : Project::instance().getTracks()) for (auto& c : track.clips) if (c.generator.empty()) {
+            c.filePath = video.toStdString();
+        }
+        const QString other = dir + "/spatial-real.json";
+        check(h.saveProjectTo(other) && h.openProject(other), "put real footage under the scene");
+        h.pump(200);
+        h.scrub(1.0);
+        h.pump(100);
+        editor->edit("Text", [](Scene& s) {
+            s.remove(s.objects.back().id);
+            Object& text = s.add(ObjectType::Mesh, "text", "Title");
+            text.text = "BEHIND";
+            text.values[PositionY] = 1.3;
+            text.values[PositionX] = -0.4;
+            text.values[ScaleX] = text.values[ScaleY] = text.values[ScaleZ] = 1.6;
+            text.values[Red] = 1;
+            text.values[Green] = 0.85;
+            text.values[Blue] = 0.3;
+            text.values[Metallic] = 0.6;
+            s.depth.nearest = 3;
+            s.depth.farthest = 40;
+            s.depth.detail = 294;
+        });
+        h.spatialPanel()->pages()->setCurrentIndex(2);
+        QPointer<QObject> guard(page);
+        page->makeDepth(false);
+        check(page->task()->running(), "depth runs in the background");
+        double worst = 0;
+        QElapsedTimer since;
+        QTimer beat;
+        since.start();
+        QObject::connect(&beat, &QTimer::timeout, [&] { worst = std::max(worst, since.nsecsElapsed() / 1e6); since.restart(); });
+        beat.start(10);
+        QElapsedTimer clock;
+        clock.start();
+        while (page->task()->running() && clock.elapsed() < 120000) {
+            h.pump(5);
+        }
+        beat.stop();
+        std::printf("[AI] depth for 3 s took %.1f s, the window never waited longer than %.0f ms: %s\n", clock.elapsed() / 1000.0, worst,
+                    qPrintable(page->findChild<QLabel*>("spatialStatus")->text()));
+        check(DepthStore::open(video, editor->scene().depth.maps)->times().size() >= 88, "every frame has a map");
+        shoot(h, "depth");
+        h.spatialView()->viewport()->setDepthShown(2);
+        shoot(h, "depth-colors");
+        h.spatialView()->viewport()->setDepthShown(0);
+        page->makeDepth(false);
+        h.pump(400);
+        page->task()->cancel();
+        check(h.waitUntil([&] { return !page->task()->running(); }, 8000), "a running job stops when told");
+    }
+    QObject::disconnect(link);
+    DepthModels::setFolder({});
+    DepthStore::setRoot({});
+    h.workspace("Editing");
+}
+
 } // namespace
 
-int testSpatialFx(EditorHarness& h, const QString& dir) {
+int testSpatialFx(EditorHarness& h, const QString& dir, const QString& footage) {
     failures = 0;
     QString why;
     if (!Renderer::available(&why)) {
@@ -282,5 +433,6 @@ int testSpatialFx(EditorHarness& h, const QString& dir) {
     }
     testLayer(h, dir);
     testWorkspace(h);
+    testDepth(h, dir, footage);
     return failures;
 }
