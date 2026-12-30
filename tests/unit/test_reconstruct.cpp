@@ -120,6 +120,14 @@ int main() {
         samples.push_back({truth.valueAt(z) + (int(rng() % 100) - 50) / 20000.0, i % 5 ? z : z * 3});
     }
     check(Reconstruct::matchRange(samples, fit) && std::abs(fit.nearest - 2.5) < 0.1 && std::abs(fit.farthest - 60) < 12, "distances are matched to a solved camera");
+    // a map where the horizon sits at 0.2 instead of at the bottom
+    samples.clear();
+    for (int i = 0; i < 80; ++i) {
+        const double z = 3 + (rng() % 3000) / 100.0;
+        samples.push_back({0.2 + 0.8 * 2.5 / z, z});
+    }
+    check(Reconstruct::matchRange(samples, fit) && std::abs(fit.distance(0.2 + 0.8 * 2.5 / 20) - 20) < 0.5 && std::abs(fit.distance(0.2 + 0.8 * 2.5 / 4) - 4) < 0.1,
+          "a horizon above the bottom of the map keeps far things far");
     for (auto& s : samples) s.value = double(rng() % 1000) / 1000;
     check(!Reconstruct::matchRange(samples, fit), "but not when the maps say something else");
     if (ZTest::failures) std::printf("%d FAILURE(S)\n", ZTest::failures);

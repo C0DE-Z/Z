@@ -517,7 +517,8 @@ bool matchRange(const std::vector<Sample>& samples, DepthSettings& range) {
             base = b;
         }
     }
-    range.low = 0;
+    // the sky isnt always at zero in the map
+    range.low = base < 0 ? std::clamp(-base / slope, 0.0, 0.9) : 0.0;
     range.high = 1;
     range.gamma = 1;
     range.bias = 0;
