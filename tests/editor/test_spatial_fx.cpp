@@ -4,6 +4,7 @@
 #include "engine/generators.h"
 #include "engine/videodecoder.h"
 #include "spatial/depthstore.h"
+#include "spatial/mesh.h"
 #include "spatial/renderer.h"
 #include "spatial/scene.h"
 #include "ui/spatial/footagepage.h"
@@ -286,6 +287,31 @@ QImage still(EditorHarness& h, const QString& dir, QString* error = nullptr) {
     QFile::remove(path);
     h.exportFrameTo(path, error);
     return QImage(path).convertToFormat(QImage::Format_RGB32);
+}
+
+// models load in the background for the preview. a still has to wait for them
+void testStillWaits(EditorHarness& h, const QString& dir) {
+    ProjectClip* clip = sceneClip();
+    if (!clip) return;
+    const QJsonObject before = clip->generatorSettings;
+    QFile model(dir + "/late.obj");
+    check(model.open(QIODevice::WriteOnly) && model.write("v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nf 1 2 3 4\n") > 0, "write a model");
+    model.close();
+    Scene scene = Scene::starter();
+    Object& card = scene.add(ObjectType::Mesh, "asset", "Late");
+    card.asset = model.fileName();
+    card.shading = Shading::Unlit;
+    card.values[Red] = 200 / 255.0;
+    card.values[Green] = 90 / 255.0;
+    card.values[Blue] = 160 / 255.0;
+    card.values[PositionY] = 1.2;
+    clearMeshCache();
+    clip->generatorSettings = scene.toJson();
+    h.scrub(1.2);
+    check(pink(still(h, dir)) > 0, "a still waits for models that arent loaded yet");
+    if ((clip = sceneClip())) clip->generatorSettings = before;
+    h.scrub(1.0);
+    h.pump(60);
 }
 
 void testPresets(EditorHarness& h) {
@@ -784,6 +810,7 @@ int testSpatialFx(EditorHarness& h, const QString& dir, const QString& footage) 
         return 0;
     }
     testLayer(h, dir);
+    testStillWaits(h, dir);
     testWorkspace(h);
     testPresets(h);
     testSurfaces(h);

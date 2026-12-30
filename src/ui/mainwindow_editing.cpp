@@ -851,7 +851,9 @@ bool MainWindow::exportFrameTo(const QString& path, QString* error) {
     const bool asyncDecode = VideoEngine::instance().isAsyncDecodeEnabled();
     VideoEngine::instance().setPlaybackQuality(1);
     VideoEngine::instance().setAsyncDecodeEnabled(false);
+    waitForModels = true;
     onTimelineScrubbed(currentPlayhead);
+    waitForModels = false;
     std::vector<uint8_t> rgba;
     const bool rendered = glWidget->renderExportFrame(width, height, rgba);
     glWidget->releaseExportTargets();

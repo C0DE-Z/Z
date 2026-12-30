@@ -191,12 +191,14 @@ private:
         QSize size;
         bool draft = false;
         int meshes = 0; // models that were there
+        bool whole = false; // waited for all of them
         QRectF rect;
         std::shared_ptr<const DecodedVideoFrame> footage;
         std::shared_ptr<const Spatial::DepthMap> depth;
         std::shared_ptr<const DecodedVideoFrame> picture;
     };
     int spatialMeshes = 0; // goes up when a model has loaded
+    bool waitForModels = false; // for a still, the preview shows up without them first
     std::list<SpatialPicture> spatialPictures; // the last few, newest first
     std::list<std::pair<QJsonObject, std::shared_ptr<const Spatial::Scene>>> spatialScenes;
     void clearProgramPicture();

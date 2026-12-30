@@ -122,6 +122,7 @@ std::shared_ptr<const DecodedVideoFrame> MainWindow::spatialLayer(const ProjectC
     }
     const bool still = !scene->animated();
     for (auto it = spatialPictures.begin(); it != spatialPictures.end(); ++it) {
+        if ((preparingExportFrame || waitForModels) && !it->whole) continue;
         if (it->meshes != spatialMeshes || it->size != next.size || it->draft != next.draft || it->rect != next.rect || it->footage != next.footage || it->depth != next.depth ||
             (!still && (it->time != next.time || it->footageTime != next.footageTime)) || it->settings != next.settings) continue;
         spatialPictures.splice(spatialPictures.begin(), spatialPictures, it);
@@ -136,8 +137,9 @@ std::shared_ptr<const DecodedVideoFrame> MainWindow::spatialLayer(const ProjectC
     request.footage = next.footage;
     request.depth = next.depth;
     request.draft = next.draft;
-    request.patient = preparingExportFrame;
+    request.patient = preparingExportFrame || waitForModels;
     next.meshes = spatialMeshes;
+    next.whole = request.patient;
     next.picture = Spatial::Renderer::renderLayer(request, time);
     if (!next.picture) {
         if (preparingExportFrame) exportLayerError = QString("The graphics card could not draw %1.").arg(QString::fromStdString(clip.name));
