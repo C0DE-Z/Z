@@ -3,6 +3,7 @@
 #include "core/audiotransitions.h"
 #include "engine/builtineffects.h"
 #include "engine/pluginmanager.h"
+#include "spatial/presets.h"
 #include <QHBoxLayout>
 #include <QPushButton>
 #include <QWheelEvent>
@@ -195,6 +196,17 @@ void EffectsBrowser::populateEffects() {
         addItem(getOrCreateFolder(transitionsFolder, entry.category.section('/', 1)), entry.name, entry.id, entry.description);
     }
 
+    // scenes come with their own clip, so there is nothing to drag them onto
+    auto* scenesFolder = new QTreeWidgetItem(effectsTree);
+    scenesFolder->setText(0, "3D Scenes");
+    for (const auto& preset : Spatial::Presets::all()) {
+        auto* item = new QTreeWidgetItem(scenesFolder);
+        item->setText(0, QString::fromLatin1(preset.name));
+        item->setData(0, Qt::UserRole, QString::fromLatin1(preset.id));
+        item->setToolTip(0, QString("%1%2\n\nDouble-click to put it over the shot at the playhead").arg(QString::fromLatin1(preset.description), preset.wantsDepth ? ". Needs depth maps" : ""));
+        item->setFlags(item->flags() & ~Qt::ItemIsDragEnabled);
+    }
+
     // audio transitions (crossfades) are built in, applied to audio edits
     QTreeWidgetItem* audioTransitionsFolder = new QTreeWidgetItem(effectsTree);
     audioTransitionsFolder->setText(0, "Audio Transitions");
@@ -285,10 +297,13 @@ void EffectsBrowser::updateApplyButton() {
     auto* root = item;
     while (root && root->parent()) root = root->parent();
     const bool transition = selected && root->text(0).endsWith("Transitions");
-    applyButton->setText(transition ? "Apply at cut" : "Apply effect");
-    applyButton->setEnabled(selected && (transition || (hasTarget && !targetLocked)));
+    const bool scene = selected && item->data(0, Qt::UserRole).toString().startsWith("spatial:");
+    applyButton->setText(transition ? "Apply at cut" : scene ? "Add to timeline" : "Apply effect");
+    applyButton->setEnabled(selected && (transition || scene || (hasTarget && !targetLocked)));
     if (!selected && !searchBar->text().trimmed().isEmpty() && !item) {
         hint->setText("No matches. Try a shorter name or clear the search.");
+    } else if (scene) {
+        hint->setText("Goes on a track above the shot at the playhead. Change it in the Spatial FX workspace.");
     } else if (transition) {
         hint->setText("Move the playhead to a cut, or drag the transition between two clips.");
     } else if (targetLocked) {

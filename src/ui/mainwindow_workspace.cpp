@@ -35,7 +35,7 @@
 
 namespace {
 constexpr int kLayoutVersion = 2;
-const QStringList kPresetWorkspaces = {"Editing", "Effects", "Timeline Focus"};
+const QStringList kPresetWorkspaces = {"Editing", "Effects", "Spatial FX", "Timeline Focus"};
 
 int defaultTimelineHeight(int windowHeight) {
     return std::clamp(windowHeight - 350, 180, 240);
@@ -52,7 +52,9 @@ QSettings appSettings() { return QSettings(); }
 
 // place docks missing from older layouts at their defaults
 const QStringList kPanelsAddedLater = {"panelEffectControls", "panelHistory", "panelMarkers", "panelSourceMonitor", "panelScopes",
-                                       "panelAudioMixer"};
+                                       "panelAudioMixer", "panelSpatialView", "panelSpatialScene"};
+// these only come out in their own workspace, or from the window menu
+const QStringList kSpatialPanels = {"panelSpatialView", "panelSpatialScene"};
 }
 
 namespace {
@@ -226,7 +228,7 @@ void MainWindow::placePanelsMissingFrom(const QStringList& known) {
         if (dock == inspector || known.contains(dock->objectName())) continue;
         dock->setFloating(false);
         tabifyDockWidget(inspector, dock);
-        dock->show();
+        dock->setVisible(!kSpatialPanels.contains(dock->objectName()));
         placed = true;
     }
     if (placed) inspector->raise();
@@ -696,7 +698,7 @@ void MainWindow::applyWorkspacePreset(const QString& preset) {
     if (!defaultWorkspaceState.isEmpty()) restoreState(defaultWorkspaceState, kLayoutVersion);
     for (QDockWidget* dock : panelDocks) {
         dock->setFloating(false);
-        dock->show();
+        dock->setVisible(!kSpatialPanels.contains(dock->objectName()));
     }
 
     QDockWidget* inspector = panelByName("panelInspector");
@@ -715,6 +717,20 @@ void MainWindow::applyWorkspacePreset(const QString& preset) {
         inspector->raise();
         if (QDockWidget* effects = panelByName("panelEffects")) effects->raise();
         resizeDocks({project, inspector}, {320, 420}, Qt::Horizontal);
+    } else if (preset == "Spatial FX" && inspector && project) {
+        auto* view = panelByName("panelSpatialView");
+        auto* scene = panelByName("panelSpatialScene");
+        // the viewport takes the project's side, the monitor stays next to it
+        for (QDockWidget* dock : panelDocks) {
+            if (dockWidgetArea(dock) == Qt::LeftDockWidgetArea && dock != view) dock->hide();
+        }
+        view->show();
+        scene->show();
+        scene->raise();
+        const int side = std::clamp(width() / 5, UiMetrics::inspectorMin, 360);
+        resizeDocks({view, scene}, {std::max(320, (width() - side) * 3 / 5), side}, Qt::Horizontal);
+        if (timeline) resizeDocks({timeline}, {defaultTimelineHeight(height())}, Qt::Vertical);
+        refreshSpatialEditor();
     } else if (preset == "Timeline Focus" && timeline) {
         for (QDockWidget* dock : panelDocks) {
             if (dock != timeline) dock->hide();

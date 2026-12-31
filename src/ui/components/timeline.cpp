@@ -1088,6 +1088,20 @@ void Timeline::paintGeneratorPreview(QPainter& painter, const ProjectClip& clip,
         painter.restore();
         return;
     }
+    if (clip.generator == Generators::kSpatial) {
+        // a cube. the real picture needs the footage and a 3d renderer
+        const double r = std::clamp(area.height() * 0.3, 3.0, 14.0);
+        const QPointF c(area.left() + r * 1.6, area.center().y() + 0.5), side(r * 0.87, r * 0.5), down(0, r);
+        const QPointF across(-side.x(), side.y());
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(QColor(255, 255, 255, 170), 1.2));
+        painter.drawPolygon(QPolygonF({c - down, c - down + side, c - down + side + down, c + down, c - down + across + down, c - down + across}));
+        painter.drawLine(c, c + down);
+        painter.drawLine(c, c - down + side);
+        painter.drawLine(c, c - down + across);
+        painter.restore();
+        return;
+    }
     const int height = area.height();
     const int width = std::max(8, static_cast<int>(std::lround(height * 16.0 / 9.0)));
     static QCache<QString, QImage> previews(48);
@@ -2857,6 +2871,8 @@ void Timeline::addSpeedPointAt(int trackIndex, int clipIndex, double timelineTim
     auto& tracks = Project::instance().getTracks();
     if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || trackLocked(trackIndex)) return;
     const ProjectClip& clip = tracks[trackIndex].clips[clipIndex];
+    // the edit moves clips around, the reference is dead after it
+    const std::string id = clip.id;
     const ClipTimeMap map = clip.timeMap();
     const double local = std::clamp(timelineTime - clip.timelineStart, 0.0, clip.sourceDuration);
     ClipSpeed speed = clip.speed;
@@ -2864,11 +2880,11 @@ void Timeline::addSpeedPointAt(int trackIndex, int clipIndex, double timelineTim
     // keep the current speed there; a first point keeps the constant speed
     speed.points.push_back({source, std::abs(map.speedAt(local))});
     speed = ClipTime::sanitized(speed);
-    emit speedEditStarted(QString::fromStdString(clip.id));
-    emit speedEditRequested(QString::fromStdString(clip.id), speed);
+    emit speedEditStarted(QString::fromStdString(id));
+    emit speedEditRequested(QString::fromStdString(id), speed);
     emit speedEditFinished();
     selectedPart = Part::SpeedPoint;
-    selectedPartClip = clip.id;
+    selectedPartClip = id;
     selectedPartIndex = -1;
     for (int i = 0; i < static_cast<int>(speed.points.size()); ++i) {
         if (std::abs(speed.points[static_cast<size_t>(i)].sourceTime - source) < 1e-9) selectedPartIndex = i;
@@ -2916,8 +2932,9 @@ void Timeline::deleteSelectedPart() {
         const SpeedPoint removed = speed.points[static_cast<size_t>(selectedPartIndex)];
         speed.points.erase(speed.points.begin() + selectedPartIndex);
         if (speed.points.empty()) speed.speed = removed.speed;
-        emit speedEditStarted(QString::fromStdString(clip.id));
-        emit speedEditRequested(QString::fromStdString(clip.id), speed);
+        const QString id = QString::fromStdString(clip.id);
+        emit speedEditStarted(id);
+        emit speedEditRequested(id, speed);
         emit speedEditFinished();
         selectedPart = Part::None;
         break;
@@ -2988,8 +3005,9 @@ void Timeline::nudgeSelectedPart(int key, Qt::KeyboardModifiers modifiers) {
         SpeedPoint& point = speed.points[static_cast<size_t>(selectedPartIndex)];
         const double factor = big ? 1.25 : 1.05;
         point.speed = ClipTime::clampSpeed(key == Qt::Key_Up ? point.speed * factor : point.speed / factor);
-        emit speedEditStarted(QString::fromStdString(clip.id));
-        emit speedEditRequested(QString::fromStdString(clip.id), speed);
+        const QString id = QString::fromStdString(clip.id);
+        emit speedEditStarted(id);
+        emit speedEditRequested(id, speed);
         emit speedEditFinished();
         hoverLabel = QString("Speed %1").arg(speedText(point.speed));
         break;

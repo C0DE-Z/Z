@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 namespace {
 
@@ -59,7 +60,7 @@ void AudioEngine::initInBackground() {
     if (initThread.joinable() || isInitialized.load(std::memory_order_acquire)) return;
     initFinished = false;
     teardownRequested = false;
-    initThread = std::thread([this] {
+    initThread = WorkerThread([this] {
         const bool ok = initNow();
         std::unique_lock<std::mutex> lock(initMutex);
         initSucceeded = ok;
@@ -106,7 +107,7 @@ bool AudioEngine::initNow() {
         openStreamLocked(requestedDevice);
     }
     mixerRunning.store(true, std::memory_order_release);
-    mixerThread = std::thread([this] { mixerLoop(); });
+    mixerThread = WorkerThread([this] { mixerLoop(); });
     return true;
 }
 

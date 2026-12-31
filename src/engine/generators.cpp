@@ -212,7 +212,7 @@ constexpr size_t kCacheSize = 12;
 } // namespace
 
 bool isGenerator(const std::string& id) {
-    return id == kText || id == kColor || id == kBars || id == kCountdown || id == kAdjustment || id == kShape;
+    return id == kText || id == kColor || id == kBars || id == kCountdown || id == kAdjustment || id == kShape || id == kSpatial;
 }
 
 QString displayName(const std::string& id) {
@@ -222,6 +222,7 @@ QString displayName(const std::string& id) {
     if (id == kCountdown) return "Counting Leader";
     if (id == kAdjustment) return "Adjustment Layer";
     if (id == kShape) return "Shape";
+    if (id == kSpatial) return "3D Scene";
     return "Generator";
 }
 
@@ -284,7 +285,7 @@ QImage renderImage(const std::string& id, const QJsonObject& settings, double co
     size = size.expandedTo(QSize(2, 2));
     QImage image(size, QImage::Format_RGBA8888);
     image.fill(Qt::transparent);
-    if (id == kAdjustment) return image;
+    if (id == kAdjustment || id == kSpatial) return image;
     QPainter painter(&image);
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setRenderHint(QPainter::TextAntialiasing);

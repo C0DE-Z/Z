@@ -188,7 +188,7 @@ void WaveformCache::shutdown() {
         queue_.clear();
     }
     wake_.notify_all();
-    for (std::thread& worker : workers_) {
+    for (WorkerThread& worker : workers_) {
         if (worker.joinable()) worker.join();
     }
     workers_.clear();

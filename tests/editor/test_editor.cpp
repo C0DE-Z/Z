@@ -111,6 +111,8 @@ int testInteractionFlows(EditorHarness& h, const QString& dir, const QString& fi
 int testCutShortcuts(EditorHarness& h, const QString& dir);
 int testCutContinuity(EditorHarness& h, const QString& dir, const QString& source, const QString& flash);
 QString editDemoByKeyboard(EditorHarness& h, const QString& source, const QString& saveAs);
+int testSpatialFx(EditorHarness& h, const QString& dir, const QString& footage);
+void benchSpatialFx(EditorHarness& h, const QString& dir, const QString& wide, const std::function<qint64()>& memory);
 int testProductPolish(EditorHarness& h, const QString& dir, const QString& first, const QString& second);
 
 namespace {
@@ -2487,6 +2489,10 @@ static void testClipScan(EditorHarness& h, const QString& dir) {
     shape->setCurrentIndex(shape->findData(int(DetectionShape::Rectangle)));
     CHECK(matte()[15*100+15] && matte()[50*100+50], "Box fills corners instead of following the contour");
     CHECK(scan().value("effectMask").toObject().value("shape").toInt(-1) == int(DetectionShape::Rectangle), "Box changes the actual clip setting");
+    auto* shown = h.window().findChild<QCheckBox*>("showDetectionGuides");
+    shown->setChecked(false);
+    guides->setCurrentIndex(guides->findData(int(DetectionOverlayStyle::CornerBrackets)));
+    CHECK(!scan().value("guides").toObject().value("show").toBool(true), "guides are kept with the scan they belong to");
     const auto saved = scan();
     const auto beforeMasks = Project::instance().getTracks().front().clips.front().masks;
     const auto path = dir + "/scanned.json";
@@ -2496,6 +2502,10 @@ static void testClipScan(EditorHarness& h, const QString& dir) {
     h.scrub(0.1);
     h.pump(200);
     CHECK(maskOn->isChecked() && shape->currentData().toInt() == int(DetectionShape::Rectangle), "automatic box mask restored");
+    CHECK(!shown->isChecked() && guides->currentData().toInt() == int(DetectionOverlayStyle::CornerBrackets), "guides come back with the project");
+    shown->setChecked(true);
+    guides->setCurrentIndex(0);
+    Project::instance().getTracks().front().clips.front().detectionScan = saved;
     const auto& reopened = Project::instance().getTracks().front().clips.front().masks;
     CHECK(reopened.size() == beforeMasks.size(), "subject mask count round trips");
     if (!beforeMasks.empty() && !reopened.empty()) {
@@ -5194,6 +5204,39 @@ static void testMarkersPanel(EditorHarness& h, const QString& dir, const Media& 
     pass("Markers panel: list, jump, edit, search, color filter, delete, range markers");
 }
 
+static void testGuideColors(EditorHarness& h) {
+    DetectionBox walker;
+    walker.label = "person";
+    walker.trackId = 7;
+    walker.x = 0.55f;
+    walker.y = 0.2f;
+    walker.w = 0.3f;
+    walker.h = 0.6f;
+    DetectionBox other = walker;
+    other.trackId = 3;
+    other.x = 0.05f;
+    const bool shown = h.gl()->showDetections();
+    DetectionOverlayOptions options;
+    options.style = DetectionOverlayStyle::Rectangle;
+    options.lineWidth = 6;
+    options.showLabels = options.showConfidence = false;
+    h.gl()->setDetectionOverlayOptions(options);
+    h.gl()->setShowDetections(true);
+    const auto edge = [&](const std::vector<DetectionBox>& boxes) {
+        h.gl()->setDetections(boxes);
+        std::vector<uint8_t> out;
+        h.gl()->renderExportFrame(640, 360, out);
+        const size_t at = (size_t(180) * 640 + size_t(0.55 * 640)) * 4;
+        return out.size() > at + 2 ? qRgb(out[at], out[at + 1], out[at + 2]) : 0;
+    };
+    const auto alone = edge({walker});
+    CHECK(qRed(alone) + qGreen(alone) + qBlue(alone) > 100 && alone == edge({other, walker}), "a subject keeps its colour when somebody else walks in");
+    h.gl()->setDetections({});
+    h.gl()->setDetectionOverlayOptions({});
+    h.gl()->setShowDetections(shown);
+    pass("guide colours stay with their subject");
+}
+
 static void testLayerSubjectMask(EditorHarness& h, const QString& dir, const Media& media) {
     auto lower = track(1), upper = track(2);
     auto base = clip(media.flash, "base", 0, 1.5, 0);
@@ -5251,6 +5294,18 @@ static void testLayerSubjectMask(EditorHarness& h, const QString& dir, const Med
     CHECK(empty.valid() && empty.at(80, 90)[2] < 8 && empty.at(240, 90)[2] < 8, "hidden subject leaves no stale matte");
     h.markSaved();
     pass("tracked clip effects below a translucent layer, filters, invert and empty selection");
+
+    auto title = clip("", "title", 0, 1.5, 0);
+    title.generator = Generators::kText;
+    title.generatorSettings = {{"text", "above"}, {"size", 40}, {"y", 0.9}};
+    title.transform = {};
+    auto titles = track(2);
+    titles.clips = {title};
+    CHECK(h.openProject(writeProjectFile(dir + "/title-scan.json", {lower, titles})), "open a title over a scan");
+    h.scrub(0.4);
+    h.pump(150);
+    CHECK(h.window().findChild<QListWidget*>("scanObjects")->count() == 1, "guides of the footage stay up under a title");
+    h.markSaved();
 
     lower.locked = true;
     CHECK(h.openProject(writeProjectFile(dir + "/locked-scan.json", {lower})), "open a locked, scanned clip");
@@ -7592,6 +7647,63 @@ static void benchmarkSameSource(EditorHarness& h, const QString& dir, bool coldC
     h.qualityCombo()->setCurrentIndex(quality);
     h.markSaved();
     pass("same-source playback benchmark");
+}
+
+// a title on the track above used to turn a datamosh back into a plain cut
+static void testMoshUnderTitle(EditorHarness& h, const QString& dir, const Media& media) {
+    const auto still = [&](bool mosh, bool title) {
+        auto picture = track(1), words = track(2);
+        picture.clips.push_back(clip(media.tone, "a", 0, 2, 0));
+        picture.clips.push_back(clip(media.flash, "b", 2, 2, 1.5));
+        picture.clips.back().mediaId = "m_other";
+        if (mosh) {
+            ProjectTransition melt;
+            melt.id = "melt";
+            melt.pluginId = "datamosh_melt";
+            melt.leftClipId = "a";
+            melt.rightClipId = "b";
+            melt.duration = 2.0;
+            melt.cutTime = 2.0;
+            picture.transitions.push_back(melt);
+        }
+        ProjectClip label;
+        label.id = label.mediaId = "label";
+        label.generator = Generators::kText;
+        label.generatorSettings = Generators::defaultSettings(Generators::kText);
+        label.generatorSettings["text"] = "up here";
+        label.generatorSettings["size"] = 40;
+        label.generatorSettings["y"] = 0.06;
+        label.sourceDuration = 4.0;
+        if (title) words.clips.push_back(label);
+        CHECK(h.openProject(writeProjectFile(dir + "/moshstack.json", title ? std::vector<TimelineTrack>{picture, words} : std::vector<TimelineTrack>{picture})),
+              "open a datamosh project");
+        h.pump(200);
+        h.scrub(2.3);
+        CHECK(h.waitUntil([&] { return h.codecsIdle(); }, 60000), "the datamosh renders");
+        h.pump(200);
+        const QString path = dir + "/moshstack.png";
+        CHECK(h.exportFrameTo(path), "export a still");
+        return QImage(path).convertToFormat(QImage::Format_RGB32);
+    };
+    const auto apart = [](const QImage& a, const QImage& b) {
+        double sum = 0;
+        int count = 0;
+        for (int y = a.height() / 3; y < a.height(); y += 3) for (int x = 0; x < a.width(); x += 3) {
+            const QRgb p = a.pixel(x, y), q = b.pixel(x, y);
+            sum += std::abs(qRed(p) - qRed(q)) + std::abs(qGreen(p) - qGreen(q)) + std::abs(qBlue(p) - qBlue(q));
+            ++count;
+        }
+        return count ? sum / count / 3 : 255.0;
+    };
+    const QImage cut = still(false, false), alone = still(true, false), under = still(true, true);
+    if (cut.isNull() || alone.size() != cut.size() || under.size() != cut.size()) {
+        CHECK(false, "stills of one size");
+        return;
+    }
+    std::printf("info: datamosh against a cut %.1f, with a title over it %.1f\n", apart(alone, cut), apart(under, alone));
+    CHECK(apart(alone, cut) > 8 && apart(under, alone) < 2, "a datamosh looks the same with a title on the track above");
+    h.markSaved();
+    pass("Datamosh transitions under other tracks");
 }
 
 static void benchmarkLayerPlayback(EditorHarness& h, const QString& dir) {
@@ -10649,6 +10761,7 @@ int main(int argc, char** argv) {
         if (wants("monitor")) testProgramMonitor(h, dir, media);
         if (wants("markers")) testMarkersPanel(h, dir, media);
         if (wants("undermask")) testLayerSubjectMask(h, dir, media);
+        if (wants("guidecolors")) testGuideColors(h);
         if (wants("frontlayer")) testFrontLayer(h, dir, media);
         if (wants("alphastack")) testAlphaStack(h, dir);
         if (wants("shadows")) testShadowDecoders(h, dir, media);
@@ -10723,7 +10836,18 @@ int main(int argc, char** argv) {
         if (only.contains("sourcebench")) benchmarkSource(h, dir);
         if (only.contains("pressurebench")) benchmarkEffectPressure(h, dir);
         if (only.contains("layersbench")) benchmarkLayerPlayback(h, dir);
+        if (only.contains("spatialbench")) {
+            const QString hd = dir + "/layers_1080p.mp4";
+            if (!QFileInfo::exists(hd)) {
+                ffmpeg({"-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=8", "-c:v", "libx264", "-preset", "veryfast", "-g", "30",
+                        "-pix_fmt", "yuv420p", hd}, nullptr, 300000);
+            }
+            auto shot = track(1);
+            shot.clips.push_back(clip(hd, "base", 0.0, 7.0, 0.0));
+            if (h.openProject(writeProjectFile(dir + "/spatial-bench.json", {shot}))) benchSpatialFx(h, dir, QFileInfo(hd).absoluteFilePath(), privateBytes);
+        }
         if (wants("timeline")) testTimelineLinkingAndSelection(h, dir, media);
+        if (wants("moshstack")) testMoshUnderTitle(h, dir, media);
         if (wants("cutkeys")) {
             auto picture = track(1);
             auto sound = track(2, TimelineTrackType::Audio);
@@ -10734,6 +10858,13 @@ int main(int argc, char** argv) {
             if (h.openProject(path)) failures += testCutShortcuts(h, dir);
             else CHECK(false, "open linked video and audio for keyboard edits");
             pass("Keyboard routing: Split, Razor, selection and saved bindings");
+        }
+        if (wants("spatial")) {
+            auto shot = track(1);
+            shot.clips.push_back(clip(media.tone, "shot", 0, 3, 0));
+            if (h.openProject(writeProjectFile(dir + "/spatial-start.json", {shot}))) failures += testSpatialFx(h, dir, QFileInfo(media.tone).absoluteFilePath());
+            else CHECK(false, "open a shot for the 3d scene");
+            pass("Spatial FX: scenes in the preview, the project and the export");
         }
         if (wants("continuity")) {
             failures += testCutContinuity(h, dir, media.tone, media.flash);

@@ -565,6 +565,7 @@ bool MainWindow::clipFrameAt(const ProjectClip& clip, double timelineTime, doubl
 }
 
 std::shared_ptr<const DecodedVideoFrame> MainWindow::layerFrame(const ProjectClip& clip, double time) {
+    if (clip.generator == Generators::kSpatial) return spatialLayer(clip, time);
     if (!clip.generator.empty()) {
         const auto clock = clip.generatorTimeAt(time);
         return Generators::renderFrame(clip.generator, clip.generatorSettings, clock.position, clock.duration, sequenceFrameSize());
@@ -585,7 +586,15 @@ bool MainWindow::buildUnderlay(const TimelineTrack& track, double time, GLWidget
         const double progress = std::clamp((time - start) / std::max(1e-6, transition->duration), 0.0, 1.0);
         clip = progress < 0.5 ? left : right;
         setup = computeLayerEffects(time, track, *clip, true);
-        if (!BuiltinTransitions::isCodecTransition(transition->pluginId)) {
+        if (BuiltinTransitions::isCodecTransition(transition->pluginId)) {
+            DatamoshTransition::Request request;
+            double windowStart = start;
+            const auto* state = codecTransitionRequest(*transition, *left, *right, request, windowStart) ? ensureCodecTransition(request) : nullptr;
+            if (state && state->stage == CodecTransitionState::Stage::Ready) {
+                auto moshed = VideoEngine::instance().getFramePtr(state->mediaId, std::max(0.0, time - windowStart));
+                if (moshed && !moshed->rgbData.empty()) layer.frame = std::move(moshed);
+            }
+        } else {
             const auto frameA = left->generator.empty() ? underlayFrame(clipKeyOf(*left), pictureSourceTime(*left, time, true))
                                                         : layerFrame(*left, time);
             const auto frameB = right->generator.empty() ? underlayFrame(clipKeyOf(*right), pictureSourceTime(*right, time, true))
@@ -599,7 +608,7 @@ bool MainWindow::buildUnderlay(const TimelineTrack& track, double time, GLWidget
                 layer.transitionUniforms = transitionUniformValues(*transition);
             }
         }
-        // a codec (datamosh) transition below the top layer shows a cut
+        // a datamosh that isnt rendered yet is a plain cut
         if (!layer.transition) clip = time < transition->cutTime ? left : right;
     } else {
         for (const auto& c : track.clips) {
@@ -612,7 +621,7 @@ bool MainWindow::buildUnderlay(const TimelineTrack& track, double time, GLWidget
     if (!clip) return false;
     if (!transition) setup = computeLayerEffects(time, track, *clip);
     layer.adjustment = clip->generator == Generators::kAdjustment;
-    if (!layer.transition && !layer.adjustment) {
+    if (!layer.transition && !layer.adjustment && !layer.frame) {
         layer.frame = layerFrame(*clip, time);
         if (!layer.frame) return false;
     }
@@ -975,6 +984,7 @@ void MainWindow::onDirectEdited(const TransformOverlay::State& state) {
 }
 
 void MainWindow::refreshGeneratorPanel() {
+    refreshSpatialEditor();
     if (!generatorPanel) return;
     const ProjectClip* clip = motionTargetClip();
     if (!clip || clip->generator.empty()) {
@@ -1220,17 +1230,17 @@ void MainWindow::onMotionKeysDeleted(const QVector<QPair<int, double>>& keys) {
     refreshMotionPanel();
 }
 
-QString MainWindow::addGeneratorClip(const std::string& generator, QJsonObject settings) {
+QString MainWindow::addGeneratorClip(const std::string& generator, QJsonObject settings, std::optional<std::pair<double, double>> range) {
     if (!Generators::isGenerator(generator)) return {};
     const QJsonObject defaults = Generators::defaultSettings(generator);
     for (auto it = defaults.begin(); it != defaults.end(); ++it) {
         if (!settings.contains(it.key())) settings.insert(it.key(), it.value());
     }
     // the counting leader runs for its full duration
-    const double duration = generator == Generators::kCountdown
+    const double duration = range ? range->second : generator == Generators::kCountdown
         ? std::max(1.0, settings.value("start").toDouble(8.0) - 1.0) : 5.0;
     auto& tracks = Project::instance().getTracks();
-    const double start = std::max(0.0, currentPlayhead);
+    const double start = range ? range->first : std::max(0.0, currentPlayhead);
     const double end = start + duration;
     const auto freeAt = [&](const TimelineTrack& track) {
         if (track.type != TimelineTrackType::Video || track.locked) return false;
@@ -1261,6 +1271,7 @@ QString MainWindow::addGeneratorClip(const std::string& generator, QJsonObject s
     clip.generatorSettings = settings;
     clip.name = Generators::clipName(generator, settings).toStdString();
     clip.label = generator == Generators::kText || generator == Generators::kShape ? "#A690E0" // violet (graphics)
+               : generator == Generators::kSpatial ? "#5FB8B0"       // teal
                : generator == Generators::kAdjustment ? "#E384E3"    // lavender
                                                       : "#CEC195";   // tan
     clip.sourceStart = 0.0;

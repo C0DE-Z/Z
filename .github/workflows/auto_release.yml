@@ -134,10 +134,14 @@ jobs:
         if: matrix.platform != 'windows'
         run: echo "WASMTIME_CMAKE_ARGS=$(bash installer/fetch-wasmtime.sh "$RUNNER_TEMP/wasmtime")" >> "$GITHUB_ENV"
 
+      - name: Fetch ONNX Runtime (Linux / macOS)
+        if: matrix.platform != 'windows'
+        run: echo "ONNXRUNTIME_CMAKE_ARGS=$(bash installer/fetch-onnxruntime.sh "$RUNNER_TEMP/onnxruntime")" >> "$GITHUB_ENV"
+
       - name: Build Executable (Linux / macOS)
         if: matrix.platform != 'windows'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_REQUIRE_SANDBOX_PLUGINS=ON $WASMTIME_CMAKE_ARGS -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZ_BUILD_TESTS=OFF -DZ_REQUIRE_SANDBOX_PLUGINS=ON $WASMTIME_CMAKE_ARGS $ONNXRUNTIME_CMAKE_ARGS -DZ_DEVELOPER_BUILD=${{ needs.version.outputs.channel == 'dev' && 'ON' || 'OFF' }} -DZ_BUILD_LABEL="${{ needs.version.outputs.label }}"
           cmake --build build --config Release --target z
 
       - name: Build Executable (Windows)
@@ -229,6 +233,8 @@ jobs:
           test -x release_pkg/bin/z
           test -f release_pkg/share/licenses/z/LICENSE
           test -f release_pkg/share/licenses/z/wasmtime-LICENSE
+          test -f release_pkg/share/licenses/z/onnxruntime-LICENSE
+          test -n "$(find release_pkg/lib* -name 'libonnxruntime.so.1')"
           for kind in frag wasm; do
             expected=$(find plugins -type f -name "*.$kind" | wc -l)
             staged=$(find release_pkg/share/z/plugins -type f -name "*.$kind" | wc -l)
@@ -257,6 +263,8 @@ jobs:
           test -x "$app/Contents/MacOS/z"
           test -f "$app/Contents/Resources/LICENSE"
           test -f "$app/Contents/Resources/licenses/wasmtime-LICENSE"
+          test -f "$app/Contents/Resources/licenses/onnxruntime-LICENSE"
+          ls "$app"/Contents/Frameworks/libonnxruntime.*.dylib
           for kind in frag wasm; do
             expected=$(find plugins -type f -name "*.$kind" | wc -l)
             staged=$(find "$app/Contents/Resources/plugins" -type f -name "*.$kind" | wc -l)

@@ -838,8 +838,10 @@ bool MainWindow::exportFrameTo(const QString& path, QString* error) {
     int height = 0;
     if (!VideoEngine::instance().getVideoSize(front->mediaId.empty() ? front->id : front->mediaId, width, height) ||
         width <= 0 || height <= 0) {
-        width = glWidget->getLastFrameWidth();
-        height = glWidget->getLastFrameHeight();
+        // titles and scenes are drawn as large as the preview needs them
+        const QSize sequence = sequenceFrameSize();
+        width = sequence.width();
+        height = sequence.height();
     }
     if (width <= 0 || height <= 0) return fail("The frame size is unknown.");
 
@@ -851,7 +853,9 @@ bool MainWindow::exportFrameTo(const QString& path, QString* error) {
     const bool asyncDecode = VideoEngine::instance().isAsyncDecodeEnabled();
     VideoEngine::instance().setPlaybackQuality(1);
     VideoEngine::instance().setAsyncDecodeEnabled(false);
+    waitForModels = true;
     onTimelineScrubbed(currentPlayhead);
+    waitForModels = false;
     std::vector<uint8_t> rgba;
     const bool rendered = glWidget->renderExportFrame(width, height, rgba);
     glWidget->releaseExportTargets();
@@ -1014,7 +1018,7 @@ void MainWindow::audioGainDialog() {
         clipRanges.emplace_back(clip ? clip->timelineStart : 0.0, clip ? clip->sourceDuration : 0.0);
     }
     auto cancelLoudness = std::make_shared<std::atomic<bool>>(false);
-    std::future<std::vector<double>> loudnessJob = std::async(std::launch::async, [clipSegments, clipRanges, cancelLoudness] {
+    auto loudnessJob = runAsync([clipSegments, clipRanges, cancelLoudness] {
         std::vector<double> values;
         for (size_t i = 0; i < clipSegments.size(); ++i) {
             const Loudness::Result result = Loudness::measure(clipSegments[i], clipRanges[i].first, clipRanges[i].second, 1.0f,

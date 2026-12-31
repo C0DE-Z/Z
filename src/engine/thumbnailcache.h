@@ -3,6 +3,8 @@
 
 // use independent decoders so thumbnail seeks cannot disrupt playback
 
+#include "core/workerthread.h"
+
 #include <QImage>
 #include <QObject>
 #include <QString>
@@ -14,7 +16,6 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <thread>
 
 class VideoDecoder;
 
@@ -70,7 +71,7 @@ private:
     std::set<QString> notifyPending_;
     bool busy_ = false;
     bool stopping_ = false;
-    std::thread worker_;
+    WorkerThread worker_;
 
     // worker thread only
     std::map<QString, std::unique_ptr<VideoDecoder>> decoders_;

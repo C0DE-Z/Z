@@ -222,6 +222,10 @@ public:
     QString addGenerator(const std::string& generator, const QJsonObject& settings = {}) {
         return w.addGeneratorClip(generator, settings);
     }
+    void workspace(const QString& preset) { w.applyWorkspacePreset(preset); }
+    class SpatialEditor* spatialEditor() const { return w.spatialEditor; }
+    class SpatialView* spatialView() const { return w.spatialView; }
+    class SpatialPanel* spatialPanel() const { return w.spatialPanel; }
     void applyDefaultTransition() { w.applyDefaultTransition(); }
     class TransformOverlay* transformOverlay() const { return w.transformOverlay; }
     class ScopesPanel* scopesPanel() const { return w.scopesPanel; }

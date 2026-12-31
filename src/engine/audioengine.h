@@ -10,9 +10,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 #include "core/audiotimeline.h"
+#include "core/workerthread.h"
 #include "engine/audiovoice.h"
 
 class AudioSourceReader;
@@ -141,7 +141,7 @@ private:
     void shutdownNow();
     void awaitInit() const;
     // runs initNow, then parks until shutdown so portaudio is torn down on the thread that set it up
-    std::thread initThread;
+    WorkerThread initThread;
     mutable std::mutex initMutex;
     mutable std::condition_variable initCv;
     bool initFinished = false;
@@ -223,7 +223,7 @@ private:
     std::atomic<int> unreadableSources{0};
 
     // mixer thread
-    std::thread mixerThread;
+    WorkerThread mixerThread;
     std::atomic<bool> mixerRunning{false};
     std::mutex wakeMutex;
     std::condition_variable wake;

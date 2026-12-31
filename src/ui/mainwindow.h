@@ -3,6 +3,8 @@
 
 #include <QMainWindow>
 #include <functional>
+#include <list>
+#include <optional>
 #include <QTimer>
 #include <QListWidget>
 #include <QTabWidget>
@@ -22,6 +24,7 @@
 #include "core/timelineedit.h"
 #include "core/autoduck.h"
 #include "core/silence.h"
+#include "core/workerthread.h"
 #include "media/datamoshtransition.h"
 #include "engine/glwidget.h"
 #include "engine/videoengine.h"
@@ -47,7 +50,6 @@
 #include <QNetworkAccessManager>
 #include <QPointer>
 #include <atomic>
-#include <thread>
 #include <set>
 #include <map>
 #include <memory>
@@ -62,6 +64,14 @@ class AudioMixerPanel;
 class SourceMonitor;
 class ScopesPanel;
 class StackPreview;
+class SpatialEditor;
+class SpatialView;
+class SpatialPanel;
+namespace Spatial {
+struct Scene;
+struct DepthMap;
+class DepthStore;
+}
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -143,7 +153,7 @@ private:
     bool retryPlaybackSlot = false;
     PreviewPacing previewPacing;
     void samplePreviewPacing(int advance, double fps, double renderMs);
-    std::thread importThread;
+    WorkerThread importThread;
     struct ProxyJob {
         std::string mediaId;
         QString source;
@@ -175,6 +185,22 @@ private:
     QElapsedTimer previewWait;
     std::string failedPreviewSource;
     QString previewNotice;
+    struct SpatialPicture {
+        QJsonObject settings;
+        double time = 0.0, footageTime = 0.0;
+        QSize size;
+        bool draft = false;
+        int meshes = 0; // models that were there
+        bool whole = false; // waited for all of them
+        QRectF rect;
+        std::shared_ptr<const DecodedVideoFrame> footage;
+        std::shared_ptr<const Spatial::DepthMap> depth;
+        std::shared_ptr<const DecodedVideoFrame> picture;
+    };
+    int spatialMeshes = 0; // goes up when a model has loaded
+    bool waitForModels = false; // for a still, the preview shows up without them first
+    std::list<SpatialPicture> spatialPictures; // the last few, newest first
+    std::list<std::pair<QJsonObject, std::shared_ptr<const Spatial::Scene>>> spatialScenes;
     void clearProgramPicture();
     void clearPreviewNotice();
     void showPreviewFailure(const std::string& source, double time);
@@ -224,7 +250,39 @@ private:
     void refreshAutoSequenceSize();
     void openSequenceSettings();
     // file > new: text, color matte, bars, counting leader, adjustment layer
-    QString addGeneratorClip(const std::string& generator, QJsonObject settings);
+    // `range` is a start and a length on the timeline, five seconds at the playhead without one
+    QString addGeneratorClip(const std::string& generator, QJsonObject settings, std::optional<std::pair<double, double>> range = {});
+    // 3d scenes. the footage is the first video clip on the tracks below
+    struct SpatialFootage {
+        const ProjectClip* clip = nullptr;
+        double time = 0.0; // in the media
+        QRectF rect{0, 0, 1, 1};
+    };
+    SpatialFootage spatialFootageAt(const ProjectClip& scene, double time) const;
+    std::shared_ptr<const Spatial::Scene> spatialScene(const ProjectClip& clip);
+    std::shared_ptr<const Spatial::DepthMap> spatialDepth(const Spatial::Scene& scene, const SpatialFootage& footage);
+    struct SpatialCut {
+        std::shared_ptr<const Spatial::DepthMap> from;
+        double time = 0;
+        QJsonArray choice;
+        std::shared_ptr<const Spatial::DepthMap> made;
+    };
+    std::list<SpatialCut> spatialCuts; // newest first
+    std::shared_ptr<Spatial::DepthStore> spatialMaps;
+    QString spatialMapsKey;
+    std::shared_ptr<const DecodedVideoFrame> spatialLayer(const ProjectClip& clip, double time);
+    QString addSpatialScene(Spatial::Scene scene);
+    void addSpatialPreset(const QString& id);
+    void createSpatialPanels(QDockWidget* left, QDockWidget* right);
+    const ProjectClip* findClipById(const QString& id) const;
+    void refreshSpatialEditor();
+    void onSpatialEdited(const QJsonObject& settings, const QString& what, int gesture);
+    SpatialEditor* spatialEditor = nullptr;
+    SpatialView* spatialView = nullptr;
+    SpatialPanel* spatialPanel = nullptr;
+    int lastSpatialGesture = -1;
+    QString lastSpatialWhat;
+    quint64 spatialEditCounter = 0;
     void addColorMatte();
     void applyDefaultTransition();
     void applyDefaultAudioTransition();
@@ -470,6 +528,11 @@ private:
     QJsonObject automaticMaskSettings() const;
     void saveAutomaticMask();
     void restoreAutomaticMask(const ProjectClip& clip);
+    QJsonObject guideSettings() const;
+    void showGuides(const QJsonObject& settings);
+    void saveGuides();
+    const ProjectClip* scannedBelow(const TimelineTrack* top, const ProjectClip& front, double time) const;
+    QJsonObject looseGuides; // for everything without a saved scan
     QComboBox* detectionShapeCombo = nullptr;
     QComboBox* detectionOverlayStyleCombo = nullptr;
     QComboBox* detectionColorModeCombo = nullptr;

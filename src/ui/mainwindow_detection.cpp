@@ -3,6 +3,7 @@
 #include "core/effectmasks.h"
 #include "core/timelineedit.h"
 #include "engine/builtineffects.h"
+#include "engine/generators.h"
 #include "engine/yolomodel.h"
 
 #include <QApplication>
@@ -150,8 +151,65 @@ void MainWindow::saveAutomaticMask() {
     clip->detectionScan["effectMask"] = settings;
 }
 
+QJsonObject MainWindow::guideSettings() const {
+    return {{"show", showBoxesCheck->isChecked()}, {"names", showDetectionLabelsCheck->isChecked()},
+            {"confidence", showDetectionConfidenceCheck->isChecked()}, {"ids", showDetectionTrackIdsCheck->isChecked()},
+            {"style", detectionOverlayStyleCombo->currentData().toInt()}, {"colors", detectionColorModeCombo->currentData().toInt()},
+            {"line", detectionLineWidthSlider->value()}, {"fill", detectionFillOpacitySlider->value()}, {"text", detectionLabelSizeSlider->value()}};
+}
+
+void MainWindow::showGuides(const QJsonObject& settings) {
+    if (settings.isEmpty() || settings == guideSettings()) return;
+    const QScopedValueRollback<bool> restoring(restoringAutomaticMask, true);
+    showBoxesCheck->setChecked(settings.value("show").toBool(true));
+    showDetectionLabelsCheck->setChecked(settings.value("names").toBool(true));
+    showDetectionConfidenceCheck->setChecked(settings.value("confidence").toBool(true));
+    showDetectionTrackIdsCheck->setChecked(settings.value("ids").toBool());
+    detectionOverlayStyleCombo->setCurrentIndex(std::max(0, detectionOverlayStyleCombo->findData(settings.value("style").toInt(-1))));
+    detectionColorModeCombo->setCurrentIndex(std::max(0, detectionColorModeCombo->findData(settings.value("colors").toInt())));
+    detectionLineWidthSlider->setValue(settings.value("line").toInt(2));
+    detectionFillOpacitySlider->setValue(settings.value("fill").toInt());
+    detectionLabelSizeSlider->setValue(settings.value("text").toInt(15));
+}
+
+// theres nothing to find in a title or a scene, so the guides of the footage under it stay up
+const ProjectClip* MainWindow::scannedBelow(const TimelineTrack* top, const ProjectClip& front, double time) const {
+    if (!top || front.generator.empty() || layerCoversFrame(*top, front, layerCompositeFor(*top, front, time))) return nullptr;
+    const auto& tracks = Project::instance().getTracks();
+    for (auto track = std::make_reverse_iterator(tracks.begin() + (top - tracks.data())); track != tracks.rend(); ++track) {
+        if (track->type == TimelineTrackType::Audio || track->hidden) continue;
+        for (const auto& clip : track->clips) {
+            if (!clip.enabled || clip.generator == Generators::kAdjustment || time < clip.timelineStart || time >= clip.timelineStart + clip.sourceDuration) continue;
+            const double at = pictureSourceTime(clip, time);
+            if (clip.generator.empty() && !clip.detectionScan.isEmpty() && at >= clip.detectionScan.value("start").toDouble() - 0.0001 &&
+                at < clip.detectionScan.value("end").toDouble()) return &clip;
+            if (layerCoversFrame(*track, clip, layerCompositeFor(*track, clip, time))) return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+// guides end up in the export, so a scanned clip keeps its own
+void MainWindow::saveGuides() {
+    if (restoringAutomaticMask) return;
+    auto* clip = displayingScan ? detectionClip(detectionSourceClipId) : nullptr;
+    if (!clip || clip->detectionScan.isEmpty()) {
+        looseGuides = guideSettings();
+    } else if (detectionTrackLocked(detectionSourceClipId)) {
+        const auto saved = clip->detectionScan.value("guides").toObject();
+        showGuides(saved.isEmpty() ? looseGuides : saved);
+        statusBar()->showMessage("Unlock the video track to change its guides.", 3500);
+    } else if (guideSettings() != clip->detectionScan.value("guides").toObject()) {
+        AppState::instance().pushUndoState();
+        clip->detectionScan["guides"] = guideSettings();
+    }
+    applyDetectionOverlayOptions();
+}
+
 void MainWindow::restoreAutomaticMask(const ProjectClip& clip) {
     if (!applyMaskCheck) return;
+    const auto guides = clip.detectionScan.value("guides").toObject();
+    showGuides(guides.isEmpty() ? looseGuides : guides);
     const auto settings = clip.detectionScan.value("effectMask").toObject();
     const QSignalBlocker a(applyMaskCheck), b(detectionShapeCombo), c(invertMaskCheck);
     // leave slider signals connected to the numeric readouts, not to project edits
@@ -296,10 +354,12 @@ ProjectClip* MainWindow::detectionClip(const QString& id) {
 // playback only needs to read the two samples bracketing the playhead
 QJsonArray MainWindow::encodeSample(const DetectionWorkerResult& result) {
     const auto points = [](const auto& path) {
+        // a fiftieth of a pixel is plenty, all the digits made projects huge
+        const auto shorter = [](float v) { return std::round(double(v) * 1e5) / 1e5; };
         QJsonArray data;
         for (const auto& point : path) {
-            data.append(point.x);
-            data.append(point.y);
+            data.append(shorter(point.x));
+            data.append(shorter(point.y));
         }
         return data;
     };
@@ -617,6 +677,7 @@ bool MainWindow::applyPrecomputedDetectionsForClip(const ProjectClip& clip, doub
         if (displayingScan) {
             const QSignalBlocker blocker(applyMaskCheck);
             applyMaskCheck->setChecked(false);
+            showGuides(looseGuides);
             restoreClassFilter(QJsonValue::Undefined);
             applyDetectionResults({}, {}, -1, 0, 0);
         }
@@ -767,6 +828,7 @@ void MainWindow::handleDetectionWorkerResult(const std::shared_ptr<DetectionWork
                 auto maskOptions = automaticMaskSettings();
                 maskOptions["enabled"] = autoMaskOnBake->isChecked();
                 pendingScan["effectMask"] = maskOptions;
+                if (const auto guides = clip->detectionScan.value("guides").toObject(); !guides.isEmpty()) pendingScan["guides"] = guides;
                 int detached = 0;
                 const auto completed = marked ? ScanPages::replace(clip->detectionScan, ScanPages::View(pendingScan),
                     pendingScan.value("start").toDouble(), pendingScan.value("end").toDouble(), detached) : pendingScan;

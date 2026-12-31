@@ -778,21 +778,19 @@ void MainWindow::createDocks() {
     showBoxesCheck = new QCheckBox("Show detection overlay", detectTab);
     showBoxesCheck->setObjectName("showDetectionGuides");
     showBoxesCheck->setChecked(true);
-    connect(showBoxesCheck, &QCheckBox::toggled, this, [this](bool) {
-        applyDetectionOverlayOptions();
-    });
+    connect(showBoxesCheck, &QCheckBox::toggled, this, &MainWindow::saveGuides);
     detectLayout->addWidget(showBoxesCheck);
 
     showDetectionLabelsCheck = new QCheckBox("Show object names", detectTab);
     showDetectionLabelsCheck->setChecked(true);
-    connect(showDetectionLabelsCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
+    connect(showDetectionLabelsCheck, &QCheckBox::toggled, this, &MainWindow::saveGuides);
     detectLayout->addWidget(showDetectionLabelsCheck);
     showDetectionConfidenceCheck = new QCheckBox("Show confidence", detectTab);
     showDetectionConfidenceCheck->setChecked(true);
-    connect(showDetectionConfidenceCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
+    connect(showDetectionConfidenceCheck, &QCheckBox::toggled, this, &MainWindow::saveGuides);
     detectLayout->addWidget(showDetectionConfidenceCheck);
     showDetectionTrackIdsCheck = new QCheckBox("Show track IDs", detectTab);
-    connect(showDetectionTrackIdsCheck, &QCheckBox::toggled, this, [this](bool) { applyDetectionOverlayOptions(); });
+    connect(showDetectionTrackIdsCheck, &QCheckBox::toggled, this, &MainWindow::saveGuides);
     detectLayout->addWidget(showDetectionTrackIdsCheck);
     showDetectionTrailsCheck = new QCheckBox("Show motion tracers", detectTab);
     showDetectionTrailsCheck->setChecked(true);
@@ -817,14 +815,14 @@ void MainWindow::createDocks() {
     detectionOverlayStyleCombo->addItem("Rounded rectangle", static_cast<int>(DetectionOverlayStyle::RoundedRectangle));
     detectionOverlayStyleCombo->addItem("Ellipse", static_cast<int>(DetectionOverlayStyle::Ellipse));
     addCombo("Guide shape", detectionOverlayStyleCombo);
-    connect(detectionOverlayStyleCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { applyDetectionOverlayOptions(); });
+    connect(detectionOverlayStyleCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::saveGuides);
 
     detectionColorModeCombo = new FocusWheel<QComboBox>(detectTab);
     detectionColorModeCombo->addItem("Stable track colour", static_cast<int>(DetectionColorMode::ByTrack));
     detectionColorModeCombo->addItem("Class colour", static_cast<int>(DetectionColorMode::ByClass));
     detectionColorModeCombo->addItem("Fixed magenta", static_cast<int>(DetectionColorMode::Fixed));
     addCombo("Colour mode", detectionColorModeCombo);
-    connect(detectionColorModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { applyDetectionOverlayOptions(); });
+    connect(detectionColorModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::saveGuides);
 
     detectionTrackMotionCombo = new FocusWheel<QComboBox>(detectTab);
     detectionTrackMotionCombo->addItem("Stepped — hold each scan", static_cast<int>(DetectionTrackMotion::Stepped));
@@ -843,11 +841,14 @@ void MainWindow::createDocks() {
 
     detectLayout = disclosure(overlayLayout, "Guide appearance", "guideAppearance");
     detectionLineWidthSlider = addSlider("Line width", 1, 8, 2, " px");
-    connect(detectionLineWidthSlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
+    connect(detectionLineWidthSlider, &QSlider::valueChanged, this, [this](int) { if (detectionLineWidthSlider->isSliderDown()) applyDetectionOverlayOptions(); else saveGuides(); });
+    connect(detectionLineWidthSlider, &QSlider::sliderReleased, this, &MainWindow::saveGuides);
     detectionFillOpacitySlider = addSlider("Box fill", 0, 180, 0);
-    connect(detectionFillOpacitySlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
+    connect(detectionFillOpacitySlider, &QSlider::valueChanged, this, [this](int) { if (detectionFillOpacitySlider->isSliderDown()) applyDetectionOverlayOptions(); else saveGuides(); });
+    connect(detectionFillOpacitySlider, &QSlider::sliderReleased, this, &MainWindow::saveGuides);
     detectionLabelSizeSlider = addSlider("Name label size", 10, 36, 15, " pt");
-    connect(detectionLabelSizeSlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
+    connect(detectionLabelSizeSlider, &QSlider::valueChanged, this, [this](int) { if (detectionLabelSizeSlider->isSliderDown()) applyDetectionOverlayOptions(); else saveGuides(); });
+    connect(detectionLabelSizeSlider, &QSlider::sliderReleased, this, &MainWindow::saveGuides);
     detectionTrailLengthSlider = addSlider("Tracer history", 2, 120, 30, " points");
     connect(detectionTrailLengthSlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
     detectionTrailWidthSlider = addSlider("Tracer width", 1, 8, 2, " px");
@@ -856,6 +857,7 @@ void MainWindow::createDocks() {
     connect(detectionTrailOpacitySlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
     detectionLinkDistanceSlider = addSlider("Link distance", 5, 100, 25, "%");
     connect(detectionLinkDistanceSlider, &QSlider::valueChanged, this, [this](int) { applyDetectionOverlayOptions(); });
+    looseGuides = guideSettings();
 
     detectLayout = effectMaskLayout;
     auto* autoHelp = new QLabel("Auto follows an outline when available, otherwise the box.", detectTab);
@@ -1578,6 +1580,7 @@ void MainWindow::createDocks() {
     createAudioMixerPanel(inspectorDock);
     createHistoryPanel(inspectorDock);
     createMarkersPanel(inspectorDock);
+    createSpatialPanels(sidebarDock, inspectorDock);
     timelinePanel->setThumbnailMode(static_cast<Timeline::Thumbnails>(
         std::clamp(QSettings().value("Timeline/Thumbnails", 3).toInt(), 0, 3)));
     timelinePanel->setShowDuplicateFrames(QSettings().value("Timeline/DuplicateFrames", false).toBool());

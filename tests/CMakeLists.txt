@@ -235,6 +235,7 @@ function(z_add_editor_executable target_name)
     endif()
     set_target_properties(${target_name} PROPERTIES AUTOMOC ON)
     target_link_libraries(${target_name} PRIVATE
+        z_spatial
         z_stack_preview
         z_sandbox_plugins
         Qt6::Core Qt6::Widgets Qt6::Gui Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets OpenGL::GL
@@ -258,6 +259,7 @@ z_add_editor_executable(test_editor
     editor/test_interaction.cpp
     editor/test_polish.cpp
     editor/test_shortcuts.cpp
+    editor/test_spatial_fx.cpp
     editor/test_continuity.cpp)
 target_link_libraries(test_editor PRIVATE Qt6::Test)
 z_stage_plugins(z_test_plugins test_editor)
@@ -311,6 +313,25 @@ target_compile_definitions(test_premiere PRIVATE Z_PREMIERE_SAMPLES="${CMAKE_CUR
 target_link_libraries(test_premiere PRIVATE Qt6::Core Qt6::Gui OpenGL::GL ZLIB::ZLIB)
 add_test(NAME PremiereTests COMMAND test_premiere)
 
+# 3d scenes, geometry, model files and surface poses. no graphics card needed
+add_executable(test_spatial unit/test_spatial.cpp)
+target_link_libraries(test_spatial PRIVATE z_spatial)
+add_test(NAME SpatialTests COMMAND test_spatial)
+add_executable(test_tracking unit/test_tracking.cpp)
+target_link_libraries(test_tracking PRIVATE z_spatial)
+add_test(NAME TrackingTests COMMAND test_tracking)
+add_executable(test_reconstruct unit/test_reconstruct.cpp)
+target_link_libraries(test_reconstruct PRIVATE z_spatial)
+add_test(NAME ReconstructTests COMMAND test_reconstruct)
+add_executable(test_spatial_render unit/test_spatial_render.cpp)
+target_link_libraries(test_spatial_render PRIVATE z_spatial)
+add_test(NAME SpatialRenderTests COMMAND test_spatial_render)
+set_tests_properties(SpatialRenderTests PROPERTIES LABELS "gpu")
+if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
+    set_tests_properties(SpatialRenderTests PROPERTIES ENVIRONMENT
+        "PATH=${Z_RENDER_TEST_PATH};QT_PLUGIN_PATH=${Z_QT_PLUGIN_DIR}")
+endif()
+
 # clip time remapping, volume envelope and the edits that must preserve them
 add_executable(test_cliptime
     unit/test_cliptime.cpp
@@ -351,6 +372,32 @@ add_test(NAME AudioTests COMMAND test_audio)
 # the device part still runs (callbacks, clock, levels) but writes silence
 set_tests_properties(AudioTests PROPERTIES ENVIRONMENT "Z_AUDIO_MUTED=1")
 
+# depth maps: alignment, smoothing and the cache. the network itself only with Z_TEST_DEPTH_MODEL
+add_executable(test_depth
+    unit/test_depth.cpp
+    ../src/engine/depthmodel.cpp
+    ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
+    ../src/engine/cpueffects.cpp
+)
+target_link_libraries(test_depth PRIVATE z_spatial
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
+add_test(NAME DepthTests COMMAND test_depth)
+
+# from an encoded video to surface tracks, a solved camera and geometry
+add_executable(test_spatialjobs
+    unit/test_spatialjobs.cpp
+    ../src/engine/spatialjobs.cpp
+    ../src/engine/depthmodel.cpp
+    ../src/engine/videodecoder.cpp
+    ../src/engine/colourspace.cpp
+    ../src/engine/cpueffects.cpp
+)
+target_link_libraries(test_spatialjobs PRIVATE z_spatial
+    PkgConfig::AVFORMAT PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::SWSCALE PkgConfig::SWRESAMPLE)
+add_test(NAME SpatialJobTests COMMAND test_spatialjobs)
+set_tests_properties(SpatialJobTests PROPERTIES TIMEOUT 300)
+
 # skip codec transition tests without the FFmpeg cli
 add_executable(test_transitions
     unit/test_transitions.cpp
@@ -385,7 +432,7 @@ add_executable(test_plugins
 target_include_directories(test_plugins PRIVATE ../src)
 set_target_properties(test_plugins PROPERTIES AUTOMOC ON)
 target_compile_definitions(test_plugins PRIVATE Z_SOURCE_PLUGINS_DIR="${CMAKE_SOURCE_DIR}/plugins")
-target_link_libraries(test_plugins PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+target_link_libraries(test_plugins PRIVATE z_spatial Qt6::Core Qt6::Gui Qt6::Widgets)
 add_test(NAME PluginTests COMMAND test_plugins)
 if(WIN32 AND DEFINED QT6_INSTALL_PREFIX)
     set_tests_properties(PluginTests PROPERTIES ENVIRONMENT

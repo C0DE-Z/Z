@@ -15,6 +15,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QToolButton>
@@ -266,6 +267,12 @@ GeneratorPanel::GeneratorPanel(QWidget* parent) : QWidget(parent) {
     note->setWordWrap(true);
     note->setProperty("zRole", "hint");
     layout->addWidget(note);
+    openSpatial = new QPushButton("Open in Spatial FX", this);
+    openSpatial->setObjectName("openSpatial");
+    openSpatial->setProperty("zRole", "secondary");
+    openSpatial->setToolTip("Switches to the Spatial FX workspace, with the 3D viewport and the scene");
+    layout->addWidget(openSpatial);
+    connect(openSpatial, &QPushButton::clicked, this, &GeneratorPanel::spatialRequested);
     setClip(std::string(), {}, QString());
 }
 
@@ -321,6 +328,7 @@ void GeneratorPanel::setClip(const std::string& id, const QJsonObject& settings,
     matteGroup->setVisible(id == Generators::kColor);
     countdownGroup->setVisible(id == Generators::kCountdown);
     shapeGroup->setVisible(id == Generators::kShape);
+    openSpatial->setVisible(id == Generators::kSpatial);
     note->setVisible(id == Generators::kAdjustment || id == Generators::kBars);
     note->setText(id == Generators::kAdjustment
         ? QString("Effects applied to this layer change every track below it. Its Opacity and blend mode set how much.")

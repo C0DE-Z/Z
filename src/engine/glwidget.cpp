@@ -1037,6 +1037,17 @@ void GLWidget::uploadMaskPixels(const std::vector<uint8_t>& pixels, int width, i
     hasMaskTexture = true;
 }
 
+// the place in the list changes whenever somebody walks in, so it only counts without a name or number
+static QColor detectionColor(DetectionColorMode mode, const DetectionBox& box, int index) {
+    if (mode == DetectionColorMode::Fixed) return QColor(245, 158, 248);
+    const bool byClass = mode == DetectionColorMode::ByClass;
+    const std::string key = byClass ? box.label : "track_" + std::to_string(std::max(0, box.trackId));
+    uint32_t hash = 2166136261u;
+    for (const unsigned char ch : key) hash = (hash ^ ch) * 16777619u;
+    if (byClass ? key.empty() : box.trackId <= 0) hash ^= static_cast<uint32_t>(index) * 2654435761u;
+    return QColor::fromHsv(static_cast<int>(hash % 360u), 185 + static_cast<int>((hash >> 9) % 56u), 255);
+}
+
 // use exactly one geometry for each guide in preview and export. a model
 // contour is a data source, not an unconditional second drawing pass
 static QString detectionConfidence(const DetectionBox& box) {
@@ -1158,25 +1169,7 @@ void GLWidget::paintEvent(QPaintEvent* event) {
 
     if (m_showDetections && !detections.empty()) {
 
-    const auto stableColor = [](const std::string& key, int fallback) {
-        uint32_t hash = 2166136261u;
-        for (const unsigned char ch : key) {
-            hash = (hash ^ ch) * 16777619u;
-        }
-        hash ^= static_cast<uint32_t>(fallback) * 2654435761u;
-        return QColor::fromHsv(static_cast<int>(hash % 360u), 185 + static_cast<int>((hash >> 9) % 56u), 255);
-    };
-    const auto colorFor = [&](const DetectionBox& box, int fallback) {
-        switch (m_detectionOverlayOptions.colorMode) {
-        case DetectionColorMode::ByClass:
-            return stableColor(box.label, fallback);
-        case DetectionColorMode::Fixed:
-            return QColor(245, 158, 248);
-        case DetectionColorMode::ByTrack:
-        default:
-            return stableColor("track_" + std::to_string(std::max(0, box.trackId)), fallback);
-        }
-    };
+    const auto colorFor = [&](const DetectionBox& box, int index) { return detectionColor(m_detectionOverlayOptions.colorMode, box, index); };
     const auto centerOf = [](const DetectionBox& box) {
         return QPointF(box.x + box.w * 0.5, box.y + box.h * 0.5);
     };
@@ -1694,12 +1687,6 @@ void GLWidget::drawDetectionExportOverlay(QPainter& painter, int targetW, int ta
     if (targetW <= 0 || targetH <= 0 || width() <= 0 || height() <= 0 || detections.empty()) return;
     const qreal scaleX = static_cast<qreal>(targetW) / width();
     const qreal scaleY = static_cast<qreal>(targetH) / height();
-    const auto stableColor = [](const std::string& key, int fallback) {
-        uint32_t hash = 2166136261u;
-        for (const unsigned char ch : key) hash = (hash ^ ch) * 16777619u;
-        hash ^= static_cast<uint32_t>(fallback) * 2654435761u;
-        return QColor::fromHsv(static_cast<int>(hash % 360u), 185 + static_cast<int>((hash >> 9) % 56u), 255);
-    };
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
     std::vector<QRect> placedBadges;
@@ -1708,14 +1695,7 @@ void GLWidget::drawDetectionExportOverlay(QPainter& painter, int targetW, int ta
         const auto& box = detections[index];
         const QRectF rect(box.x * targetW, (1.0f - box.y - box.h) * targetH,
             box.w * targetW, box.h * targetH);
-        QColor color;
-        if (m_detectionOverlayOptions.colorMode == DetectionColorMode::Fixed) {
-            color = QColor(245, 158, 248);
-        } else if (m_detectionOverlayOptions.colorMode == DetectionColorMode::ByClass) {
-            color = stableColor(box.label, static_cast<int>(index));
-        } else {
-            color = stableColor("track_" + std::to_string(std::max(0, box.trackId)), static_cast<int>(index));
-        }
+        QColor color = detectionColor(m_detectionOverlayOptions.colorMode, box, static_cast<int>(index));
 
         paintDetectionShape(painter, m_detectionOverlayOptions, box, rect, color,
                             targetW, targetH, lineWidth, std::max(scaleX, scaleY));

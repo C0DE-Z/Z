@@ -78,6 +78,8 @@ set(Z_SOURCES
     src/engine/colourspace.cpp
     src/engine/cpueffects.cpp
     src/engine/detector.cpp
+    src/engine/depthmodel.cpp
+    src/engine/spatialjobs.cpp
     src/engine/yolomodel.cpp
     src/engine/detectionworker.cpp
     src/engine/videoengine.cpp
@@ -103,6 +105,14 @@ set(Z_SOURCES
     src/ui/mainwindow_editing.cpp
     src/ui/mainwindow_effectstack.cpp
     src/ui/mainwindow_compositing.cpp
+    src/ui/mainwindow_spatial.cpp
+    src/ui/spatial/spatialeditor.cpp
+    src/ui/spatial/spatialviewport.cpp
+    src/ui/spatial/spatialview.cpp
+    src/ui/spatial/spatialpanel.cpp
+    src/ui/spatial/footagepage.cpp
+    src/ui/spatial/spatialtask.cpp
+    src/ui/spatial/depthmodels.cpp
     src/ui/mainwindow_prerender.cpp
     src/ui/mainwindow_media.cpp
     src/ui/mainwindow_import.cpp
@@ -161,6 +171,7 @@ set(Z_HEADERS
     src/engine/colourspace.h
     src/engine/cpueffects.h
     src/engine/detector.h
+    src/engine/depthmodel.h
     src/engine/yolomodel.h
     src/engine/detectionworker.h
     src/engine/videoengine.h
@@ -194,6 +205,13 @@ set(Z_HEADERS
     src/ui/components/programmonitor.h
     src/ui/components/motionpanel.h
     src/ui/components/generatorpanel.h
+    src/ui/spatial/spatialeditor.h
+    src/ui/spatial/spatialviewport.h
+    src/ui/spatial/spatialview.h
+    src/ui/spatial/spatialpanel.h
+    src/ui/spatial/footagepage.h
+    src/ui/spatial/spatialtask.h
+    src/ui/spatial/depthmodels.h
     src/ui/components/audiomixerpanel.h
     src/ui/components/sourcemonitor.h
     src/ui/components/transformoverlay.h
@@ -236,6 +254,26 @@ endif()
 include(CompilerOptions)
 
 # private lossless frame store. use qt compression on systems without zstd
+add_library(z_spatial STATIC
+    src/spatial/scene.cpp
+    src/spatial/planepose.cpp
+    src/spatial/mesh.cpp
+    src/spatial/meshfile.cpp
+    src/spatial/particles.cpp
+    src/spatial/depthstore.cpp
+    src/spatial/subjects.cpp
+    src/spatial/tracking.cpp
+    src/spatial/solver.cpp
+    src/spatial/reconstruct.cpp
+    src/spatial/presets.cpp
+    src/spatial/lightmatch.cpp
+    src/spatial/renderer.cpp
+    # shared with the editor, the linker only takes it when nobody else has it
+    src/core/keyframe.cpp
+)
+target_include_directories(z_spatial PUBLIC src)
+target_link_libraries(z_spatial PUBLIC Qt6::Core Qt6::Gui Qt6::OpenGL)
+
 add_library(z_stack_preview STATIC src/engine/stackpreview.cpp src/engine/stackpreview.h)
 target_include_directories(z_stack_preview PUBLIC src)
 target_link_libraries(z_stack_preview PUBLIC Qt6::Core Qt6::Gui)
@@ -287,6 +325,7 @@ if(Z_SANDBOX_PLUGINS)
 endif()
 
 target_link_libraries(z PRIVATE
+    z_spatial
     z_stack_preview
     z_sandbox_plugins
     Qt6::Core
@@ -382,6 +421,42 @@ option(Z_BUILD_TESTS "Build the unit tests, editor tests and benchmarks" ON)
 if(Z_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+# depth models run through onnx runtime. windows gets it with DirectML below. elsewhere
+# the one from installer/fetch-onnxruntime.sh goes into the package, or an installed one is used
+set(Z_ONNXRUNTIME_ROOT "" CACHE PATH "Unpacked ONNX Runtime to build with and to ship (Linux, macOS)")
+if(NOT WIN32)
+    if(Z_ONNXRUNTIME_ROOT)
+        set(ONNXRUNTIME_INCLUDE_DIR "${Z_ONNXRUNTIME_ROOT}/include")
+        find_library(ONNXRUNTIME_LIBRARY onnxruntime PATHS "${Z_ONNXRUNTIME_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+        file(GLOB z_ort_files "${Z_ONNXRUNTIME_ROOT}/lib/libonnxruntime.so*" "${Z_ONNXRUNTIME_ROOT}/lib/libonnxruntime.*.dylib")
+        if(APPLE)
+            set(z_ort_place z.app/Contents/Frameworks)
+            set(z_ort_licenses z.app/Contents/Resources/licenses)
+            set_target_properties(z PROPERTIES INSTALL_RPATH "@executable_path/../Frameworks")
+        else()
+            set(z_ort_place ${CMAKE_INSTALL_LIBDIR}/z)
+            set(z_ort_licenses ${CMAKE_INSTALL_DATADIR}/licenses/z)
+            file(RELATIVE_PATH z_ort_from_bin "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}/z")
+            set_target_properties(z PROPERTIES INSTALL_RPATH "$ORIGIN/${z_ort_from_bin}")
+        endif()
+        install(FILES ${z_ort_files} DESTINATION ${z_ort_place} PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        install(FILES "${Z_ONNXRUNTIME_ROOT}/LICENSE" DESTINATION ${z_ort_licenses} RENAME onnxruntime-LICENSE)
+        install(FILES "${Z_ONNXRUNTIME_ROOT}/ThirdPartyNotices.txt" DESTINATION ${z_ort_licenses} RENAME onnxruntime-ThirdPartyNotices.txt)
+    endif()
+    find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntime onnxruntime/core/session)
+    find_library(ONNXRUNTIME_LIBRARY onnxruntime)
+    if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+        message(STATUS "ONNX Runtime: ${ONNXRUNTIME_LIBRARY}")
+        foreach(target z test_editor editor_bench test_depth test_spatialjobs)
+            if(TARGET ${target})
+                target_link_libraries(${target} PRIVATE "${ONNXRUNTIME_LIBRARY}")
+                set_source_files_properties("${CMAKE_SOURCE_DIR}/src/engine/depthmodel.cpp" TARGET_DIRECTORY ${target}
+                    PROPERTIES COMPILE_DEFINITIONS Z_ONNXRUNTIME=1 INCLUDE_DIRECTORIES "${ONNXRUNTIME_INCLUDE_DIR}")
+            endif()
+        endforeach()
+    endif()
 endif()
 
 if(WIN32 AND OpenCV_FOUND AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Rr][Mm]")
