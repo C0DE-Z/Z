@@ -145,6 +145,8 @@ struct DepthSettings {
     int detail = 518;       // short side the network sees
     QString maps;           // which stored maps belong to this, set when they are made
     std::optional<double> frozen; // hold the map of this footage time
+    enum class Subjects { Ignore, Whole, Only };
+    Subjects subjects = Subjects::Ignore; // what to do with the ones a scan found
 
     // view distance for a map value of 0 (far) to 1 (near)
     double distance(double value) const;

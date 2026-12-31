@@ -354,10 +354,12 @@ ProjectClip* MainWindow::detectionClip(const QString& id) {
 // playback only needs to read the two samples bracketing the playhead
 QJsonArray MainWindow::encodeSample(const DetectionWorkerResult& result) {
     const auto points = [](const auto& path) {
+        // a fiftieth of a pixel is plenty, all the digits made projects huge
+        const auto shorter = [](float v) { return std::round(double(v) * 1e5) / 1e5; };
         QJsonArray data;
         for (const auto& point : path) {
-            data.append(point.x);
-            data.append(point.y);
+            data.append(shorter(point.x));
+            data.append(shorter(point.y));
         }
         return data;
     };

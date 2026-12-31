@@ -233,6 +233,7 @@ public:
                 glDeleteBuffers(1, &particleBuffer);
                 if (footageTexture) glDeleteTextures(1, &footageTexture);
                 if (depthTexture) glDeleteTextures(1, &depthTexture);
+                if (subjectTexture) glDeleteTextures(1, &subjectTexture);
                 if (shadowTexture) glDeleteTextures(1, &shadowTexture);
                 if (shadowBuffer) glDeleteFramebuffers(1, &shadowBuffer);
                 for (auto* p : {&meshProgram, &wireProgram, &shadowProgram, &pointProgram, &particleProgram, &gridProgram, &backdropProgram,
@@ -241,7 +242,7 @@ public:
         }
         meshes.clear();
         textures.clear();
-        footageTexture = depthTexture = shadowTexture = shadowBuffer = 0;
+        footageTexture = depthTexture = subjectTexture = shadowTexture = shadowBuffer = 0;
         footageKey.reset();
         depthKey.reset();
         shadowSize = 0;
@@ -291,7 +292,7 @@ private:
     std::map<const Mesh*, GpuMesh> meshes;
     QHash<QString, Texture> textures;
     quint64 frame = 0;
-    GLuint footageTexture = 0, depthTexture = 0;
+    GLuint footageTexture = 0, depthTexture = 0, subjectTexture = 0;
     std::weak_ptr<const DecodedVideoFrame> footageKey;
     std::weak_ptr<const DepthMap> depthKey;
     GLuint shadowTexture = 0, shadowBuffer = 0;
@@ -772,8 +773,16 @@ bool Engine::draw(const RenderRequest& r, std::vector<uint8_t>& pixels) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, r.depth->width, r.depth->height, 0, GL_RED, GL_FLOAT, values.data());
         for (GLenum name : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER}) glTexParameteri(GL_TEXTURE_2D, name, GL_LINEAR);
         for (GLenum name : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, name, GL_CLAMP_TO_EDGE);
+        if (!r.depth->subjects.empty()) {
+            if (!subjectTexture) glGenTextures(1, &subjectTexture);
+            glBindTexture(GL_TEXTURE_2D, subjectTexture);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, r.depth->width, r.depth->height, 0, GL_RGB, GL_FLOAT, r.depth->subjects.data());
+            for (GLenum name : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER}) glTexParameteri(GL_TEXTURE_2D, name, GL_LINEAR);
+            for (GLenum name : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, name, GL_CLAMP_TO_EDGE);
+        }
         depthKey = r.depth;
     }
+    const bool cutOut = depthOn && !r.depth->subjects.empty();
     const auto footageUniforms = [&](QOpenGLShaderProgram& p) {
         const DepthSettings& d = scene.depth;
         p.setUniformValue("uDepth", 1);
@@ -785,6 +794,9 @@ bool Engine::draw(const RenderRequest& r, std::vector<uint8_t>& pixels) {
         const World& w = scene.world;
         p.setUniformValue("uFog", QVector4D(w.fogColor.redF(), w.fogColor.greenF(), w.fogColor.blueF(), w.fog && rendered ? 1.0f : 0.0f));
         p.setUniformValue("uFogShape", QVector2D(float(w.fogStart), float(w.fogDensity)));
+        p.setUniformValue("uSubjects", 4);
+        p.setUniformValue("uCutOut", cutOut ? int(d.subjects) : 0);
+        bind(4, cutOut ? subjectTexture : 0);
         bind(1, depthOn ? depthTexture : 0);
     };
 
@@ -917,6 +929,15 @@ bool Engine::draw(const RenderRequest& r, std::vector<uint8_t>& pixels) {
         p.setUniformValue("uDepthOn", occlude);
         p.setUniformValue("uOccluded", o.occluded);
         p.setUniformValue("uOcclusionBias", float(o.occlusionBias));
+        float closest = 1e9f, furthest = -1e9f;
+        for (int corner = 0; corner < 8; ++corner) {
+            const QVector3D at(corner & 1 ? d.mesh->high.x() : d.mesh->low.x(), corner & 2 ? d.mesh->high.y() : d.mesh->low.y(), corner & 4 ? d.mesh->high.z() : d.mesh->low.z());
+            const float away = -(view * d.model).map(at).z();
+            closest = std::min(closest, away);
+            furthest = std::max(furthest, away);
+        }
+        const float middle = (closest + furthest) / 2;
+        p.setUniformValue("uMiddle", closest > 0 && furthest - closest < middle * 0.25f && o.shading != Shading::ShadowCatcher ? middle : 0.0f);
         p.setUniformValue("uReceive", o.receiveShadow && shadows);
         const bool twoSided = o.doubleSided || part.doubleSided || o.geometry == "plane" || wire || o.shading == Shading::Hologram || d.model.determinant() < 0 ||
                               (o.geometry == "scan") || (!o.fromFile() && o.depth <= 0 && (o.geometry == "text" || o.geometry == "outline"));

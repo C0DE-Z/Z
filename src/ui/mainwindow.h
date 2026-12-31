@@ -261,6 +261,13 @@ private:
     SpatialFootage spatialFootageAt(const ProjectClip& scene, double time) const;
     std::shared_ptr<const Spatial::Scene> spatialScene(const ProjectClip& clip);
     std::shared_ptr<const Spatial::DepthMap> spatialDepth(const Spatial::Scene& scene, const SpatialFootage& footage);
+    struct SpatialCut {
+        std::shared_ptr<const Spatial::DepthMap> from;
+        double time = 0;
+        QJsonArray choice;
+        std::shared_ptr<const Spatial::DepthMap> made;
+    };
+    std::list<SpatialCut> spatialCuts; // newest first
     std::shared_ptr<Spatial::DepthStore> spatialMaps;
     QString spatialMapsKey;
     std::shared_ptr<const DecodedVideoFrame> spatialLayer(const ProjectClip& clip, double time);

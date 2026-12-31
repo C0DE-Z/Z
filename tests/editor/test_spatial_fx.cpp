@@ -309,6 +309,12 @@ void testStillWaits(EditorHarness& h, const QString& dir) {
     clip->generatorSettings = scene.toJson();
     h.scrub(1.2);
     check(pink(still(h, dir)) > 0, "a still waits for models that arent loaded yet");
+    const QSize whole = still(h, dir).size();
+    h.window().resize(h.window().size() * 0.7);
+    h.pump(200);
+    h.scrub(1.3);
+    check(still(h, dir).size() == whole && whole.width() >= 640, "a still is as large as the project, whatever the preview is");
+    h.window().resize(h.window().size() / 0.7);
     if ((clip = sceneClip())) clip->generatorSettings = before;
     h.scrub(1.0);
     h.pump(60);

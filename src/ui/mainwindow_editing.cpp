@@ -838,8 +838,10 @@ bool MainWindow::exportFrameTo(const QString& path, QString* error) {
     int height = 0;
     if (!VideoEngine::instance().getVideoSize(front->mediaId.empty() ? front->id : front->mediaId, width, height) ||
         width <= 0 || height <= 0) {
-        width = glWidget->getLastFrameWidth();
-        height = glWidget->getLastFrameHeight();
+        // titles and scenes are drawn as large as the preview needs them
+        const QSize sequence = sequenceFrameSize();
+        width = sequence.width();
+        height = sequence.height();
     }
     if (width <= 0 || height <= 0) return fail("The frame size is unknown.");
 

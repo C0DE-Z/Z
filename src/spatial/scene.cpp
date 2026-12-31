@@ -551,6 +551,7 @@ QJsonObject Scene::toJson() const {
     QJsonObject map{{"enabled", depth.enabled}, {"model", depth.model}, {"near", depth.nearest}, {"far", depth.farthest},
         {"low", depth.low}, {"high", depth.high}, {"gamma", depth.gamma}, {"softness", depth.softness}, {"bias", depth.bias},
         {"refine", depth.refineEdges}, {"smoothing", depth.smoothing}, {"interval", depth.interval}, {"detail", depth.detail}, {"maps", depth.maps}};
+    if (depth.subjects != DepthSettings::Subjects::Ignore) map["subjects"] = int(depth.subjects);
     if (depth.frozen) map["frozen"] = *depth.frozen;
     json["depth"] = map;
     json["footage"] = int(footage);
@@ -631,6 +632,7 @@ Scene Scene::fromJson(const QJsonObject& json) {
     d.interval = bounded(depth["interval"], 0, 0, 10);
     d.detail = int(bounded(depth["detail"], d.detail, 140, 1036));
     d.maps = depth["maps"].toString();
+    d.subjects = enumOf(depth["subjects"], DepthSettings::Subjects::Only);
     if (depth["frozen"].isDouble()) d.frozen = finite(depth["frozen"], 0);
     scene.footage = enumOf(json["footage"], FootageEffect::DepthColor);
     scene.footageAmount = bounded(json["footageAmount"], 0.5, 0, 1);

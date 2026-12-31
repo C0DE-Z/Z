@@ -254,6 +254,9 @@ void FootagePage::buildDepth() {
     form->addRow("Show", show);
 
     toggle("Footage hides what is behind it", "depthEnabled", [](const Scene& s) { return s.depth.enabled; }, [](Scene& s, bool on) { s.depth.enabled = on; });
+    choice("Scanned people", "depthSubjects", {"Like the rest of the footage", "Keep them whole", "Only they hide things"},
+           [](const Scene& s) { return int(s.depth.subjects); }, [](Scene& s, int i) { s.depth.subjects = DepthSettings::Subjects(std::clamp(i, 0, 2)); },
+           "Uses what a scan in Detect found in the clip below. Each one is in front of an object or behind it, never cut in half");
     number("Nearest", "depthNear", [](const Scene& s) { return s.depth.nearest; }, [](Scene& s, double v) { s.depth.nearest = std::min(v, s.depth.farthest - 0.01); }, 0.02, 100000, 0.1, 2,
            "How far away the closest things are, in scene units. A depth map only knows nearer and farther");
     number("Farthest", "depthFar", [](const Scene& s) { return s.depth.farthest; }, [](Scene& s, double v) { s.depth.farthest = std::max(v, s.depth.nearest + 0.01); }, 0.03, 100000, 1, 2);

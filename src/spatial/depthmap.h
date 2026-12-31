@@ -14,6 +14,9 @@ struct DepthMap {
     int height = 0;
     double time = 0.0;
     std::vector<uint16_t> values;
+    // people and things that were cut out, three a pixel: how much of one is here, that times
+    // its value, and the value behind it
+    std::vector<float> subjects;
 
     bool empty() const { return values.empty(); }
     // bilinear, x and y from 0 to 1

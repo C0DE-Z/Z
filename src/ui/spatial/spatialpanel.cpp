@@ -757,7 +757,7 @@ void SpatialPanel::rebuildProperties() {
         toggle(f, "Hidden behind nearer footage", "spatialOccluded", [](const Object& x) { return x.occluded; }, [](Object& x, bool on) { x.occluded = on; },
                "Needs a depth map, see the Footage page");
         number(f, "Depth offset", "spatialBias", [](const Object& x) { return x.occlusionBias; }, [](Object& x, double v) { x.occlusionBias = v; }, -100, 100, 0.1, 2,
-               "Pulls it forward when the depth map gets the edge wrong");
+               "How much nearer the footage has to be to hide it. Helps when the ground eats into the bottom. Scanned people are measured without it");
         if (mesh) {
             toggle(f, "Casts shadows", "spatialCast", [](const Object& x) { return x.castShadow; }, [](Object& x, bool on) { x.castShadow = on; });
             toggle(f, "Receives shadows", "spatialReceive", [](const Object& x) { return x.receiveShadow; }, [](Object& x, bool on) { x.receiveShadow = on; });

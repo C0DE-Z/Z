@@ -2,6 +2,7 @@
 #include "spatial/particles.h"
 #include "spatial/presets.h"
 #include "spatial/renderer.h"
+#include "spatial/subjects.h"
 #include "test_checks.h"
 
 #include <QDir>
@@ -118,6 +119,34 @@ void testOcclusion() {
     s.objects[2].values[PositionZ] = 0;
     s.depth.enabled = false;
     check(qAlpha(Renderer::render(r).pixel(250, 180)) == 255, "occlusion switches off");
+}
+
+// somebody the depth map puts half in front of the box and half behind it
+void testSubjects() {
+    Scene s = boxScene();
+    s.depth.nearest = 2;
+    s.depth.farthest = 40;
+    s.depth.softness = 0.02;
+    DepthMap map;
+    map.width = 320;
+    map.height = 180;
+    map.values.assign(320 * 180, uint16_t(s.depth.valueAt(12) * 65535));
+    for (int y = 40; y < 180; ++y) for (int x = 130; x < 190; ++x) map.values[size_t(y) * 320 + x] = uint16_t(s.depth.valueAt(y < 85 ? 4.0 : 7.5) * 65535);
+    QPolygonF body;
+    for (const QPointF& p : {QPointF(130, 40), QPointF(190, 40), QPointF(190, 180), QPointF(130, 180)}) body << QPointF(p.x() / 320, p.y() / 180);
+    const auto cut = withSubjects(map, {Subject{body, {}, {}}});
+    RenderRequest r = ask(s);
+    r.depth = cut;
+    const auto seen = [&](int x, int y) { return qAlpha(Renderer::render(r).pixel(x, y)); };
+    check(seen(320, 150) < 20 && seen(320, 200) > 235, "with depth alone the box cuts somebody in half");
+    for (const auto kind : {DepthSettings::Subjects::Whole, DepthSettings::Subjects::Only}) {
+        s.depth.subjects = kind;
+        const bool front = s.depth.distance(cut->subjects[(size_t(100) * 320 + 160) * 3 + 1]) < 6;
+        check(front ? seen(320, 150) < 20 && seen(320, 200) < 20 : seen(320, 150) > 235 && seen(320, 200) > 235, "a cut out subject is all in front or all behind");
+        check(seen(220, 180) > 235, "and only covers its own outline");
+    }
+    const auto gone = withSubjects(map, {Subject{{}, body, body}}), slip = withSubjects(map, {Subject{{}, body, {}}});
+    check(gone->subjects[(size_t(100) * 320 + 160) * 3] > 0.95f && slip->subjects[(size_t(100) * 320 + 160) * 3] == 0.0f, "a frame the scan missed is filled in from both sides");
 }
 
 void testShadow() {
@@ -339,6 +368,7 @@ int main(int argc, char** argv) {
     testBasics();
     testFootage();
     testOcclusion();
+    testSubjects();
     testShadow();
     testHoldout();
     testLighting();

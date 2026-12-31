@@ -23,9 +23,30 @@ vec2 footageUv() {
     vec2 p = vec2(gl_FragCoord.x / uCanvas.x, 1.0 - gl_FragCoord.y / uCanvas.y);
     return (p - uFootageRect.xy) / uFootageRect.zw;
 }
-float footageDistance(vec2 uv) {
-    float v = clamp((texture(uDepth, uv).r - uDepthRange.z) / max(1e-6, uDepthRange.w - uDepthRange.z), 0.0, 1.0);
+uniform sampler2D uSubjects; // how much of a cut out subject, times its value, the value behind
+uniform int uCutOut;         // 0 no, 1 whole subjects, 2 nothing else hides anything
+float distanceFor(float value) {
+    float v = clamp((value - uDepthRange.z) / max(1e-6, uDepthRange.w - uDepthRange.z), 0.0, 1.0);
     return 1.0 / mix(uDepthRange.x, uDepthRange.y, pow(v, uDepthShape.x)) + uDepthShape.y;
+}
+float footageDistance(vec2 uv) { return distanceFor(texture(uDepth, uv).r); }
+// what is left of something this far away. a subject is compared to the object as a whole, and
+// its distance is good enough to go without the offset
+float uncovered(vec2 uv, float mine, float whole, float softness) {
+    float open = 1.0;
+    if (uCutOut < 2) {
+        float wall = uCutOut == 1 ? distanceFor(texture(uSubjects, uv).b) : footageDistance(uv), edge = max(1e-4, wall * softness);
+        open = 1.0 - smoothstep(wall - edge, wall + edge, mine);
+    }
+    if (uCutOut > 0) {
+        vec3 s = texture(uSubjects, uv).rgb;
+        if (s.r > 0.004) {
+            // nobody stands inside the object, so a close call goes to the subject
+            float there = distanceFor(s.g / s.r) * 0.92, edge = max(1e-4, there * softness);
+            open *= 1.0 - clamp(s.r, 0.0, 1.0) * smoothstep(there - edge, there + edge, whole);
+        }
+    }
+    return open;
 }
 bool onFootage(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
 vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
@@ -93,6 +114,7 @@ uniform vec3 uEye;
 uniform float uTime;
 uniform bool uOccluded;
 uniform float uOcclusionBias;
+uniform float uMiddle; // distance of the whole object, 0 when it is too deep for one
 uniform float uDepthSoftness;
 uniform bool uReceive;
 uniform int uLights;
@@ -165,10 +187,9 @@ void main() {
     float cover = 1.0;
     vec2 seen = footageUv();
     if (uDepthOn && uOccluded && onFootage(seen)) {
-        float wall = footageDistance(seen), edge = max(1e-4, wall * uDepthSoftness);
         // a catcher lies on the footage itself so only things well in front of it count
         float mine = uShading == 5 ? i.distance * 0.82 : i.distance;
-        cover = 1.0 - smoothstep(wall - edge, wall + edge, mine - uOcclusionBias);
+        cover = uncovered(seen, mine - uOcclusionBias, uMiddle > 0.0 ? uMiddle : i.distance, uDepthSoftness);
         if (cover < 0.004) discard;
     }
     oGlow = vec4(0.0);
@@ -337,8 +358,7 @@ void main() {
     if (dot(vAt, vAt) > 1.0) a *= max(0.0, 1.0 - (dot(vAt, vAt) - 1.0) * 4.0);
     vec2 seen = footageUv();
     if (uDepthOn && uOccluded && onFootage(seen)) {
-        float wall = footageDistance(seen), edge = max(1e-4, wall * uDepthSoftness);
-        a *= 1.0 - smoothstep(wall - edge, wall + edge, vDistance - uOcclusionBias);
+        a *= uncovered(seen, vDistance - uOcclusionBias, vDistance, uDepthSoftness);
     }
     // dont slap a particle in the lens
     a *= smoothstep(0.05, 0.4, vDistance);
@@ -528,8 +548,7 @@ void main() {
     float cover = 1.0;
     vec2 seen = footageUv();
     if (uDepthOn && uOccluded && onFootage(seen)) {
-        float wall = footageDistance(seen);
-        cover = 1.0 - step(wall, i.distance - uOcclusionBias);
+        cover = uncovered(seen, i.distance - uOcclusionBias, i.distance, 1e-4);
         if (cover < 0.5) discard;
     }
     oColor = vec4(1.0);

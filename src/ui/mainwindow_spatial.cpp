@@ -5,6 +5,7 @@
 #include "spatial/mesh.h"
 #include "spatial/presets.h"
 #include "spatial/renderer.h"
+#include "spatial/subjects.h"
 #include "ui/components/generatorpanel.h"
 #include "ui/spatial/footagepage.h"
 #include "ui/spatial/spatialpanel.h"
@@ -13,11 +14,13 @@
 #include <QApplication>
 #include <QFileInfo>
 #include <QPointer>
+#include <QPolygonF>
 #include <QStandardPaths>
 #include <QStatusBar>
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 
 MainWindow::SpatialFootage MainWindow::spatialFootageAt(const ProjectClip& scene, double time) const {
     SpatialFootage found;
@@ -63,7 +66,38 @@ std::shared_ptr<const Spatial::DepthMap> MainWindow::spatialDepth(const Spatial:
         spatialMaps = Spatial::DepthStore::open(media, d.maps);
         spatialMapsKey = media + '|' + d.maps;
     }
-    return spatialMaps->at(d.frozen.value_or(footage.time), reach);
+    const double at = d.frozen.value_or(footage.time);
+    auto map = spatialMaps->at(at, reach);
+    if (!map || d.subjects == Spatial::DepthSettings::Subjects::Ignore) return map;
+    const auto& scan = footage.clip->detectionScan;
+    const QJsonArray choice{scan.value("revision"), scan.value("classFilter"), scan.value("hidden")};
+    for (auto it = spatialCuts.begin(); it != spatialCuts.end(); ++it) {
+        if (it->from != map || it->time != at || it->choice != choice) continue;
+        spatialCuts.splice(spatialCuts.begin(), spatialCuts, it);
+        return it->made;
+    }
+    const auto sample = sampleScan(*footage.clip, at);
+    if (sample.width <= 0) return map; // not scanned here
+    const auto classes = scan.value("classFilter");
+    const auto wanted = classes.toArray(), hidden = scan.value("hidden").toArray();
+    std::map<int, Spatial::Subject> found;
+    int loose = -1;
+    const auto collect = [&](const CachedDetectionSample& seen, QPolygonF Spatial::Subject::*into) {
+        for (const auto& box : seen.detections) {
+            if (!box.outlineIsSemantic || hidden.contains(box.trackId) || (classes.isArray() && !wanted.contains(QString::fromStdString(box.label)))) continue;
+            QPolygonF outline;
+            for (const auto& p : box.outline) outline << QPointF(p.x, 1.0 - p.y);
+            found[box.trackId > 0 ? box.trackId : loose--].*into = std::move(outline);
+        }
+    };
+    collect(sample, &Spatial::Subject::now);
+    collect(sampleScan(*footage.clip, at - frame), &Spatial::Subject::before);
+    collect(sampleScan(*footage.clip, at + frame), &Spatial::Subject::after);
+    std::vector<Spatial::Subject> subjects;
+    for (auto& [id, subject] : found) subjects.push_back(std::move(subject));
+    spatialCuts.push_front({map, at, choice, Spatial::withSubjects(*map, subjects)});
+    while (spatialCuts.size() > 4) spatialCuts.pop_back();
+    return spatialCuts.front().made;
 }
 
 std::shared_ptr<const Spatial::Scene> MainWindow::spatialScene(const ProjectClip& clip) {

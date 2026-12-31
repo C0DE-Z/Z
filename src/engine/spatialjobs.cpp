@@ -333,6 +333,60 @@ void releaseModels() {
     kept.reset();
 }
 
+namespace {
+
+struct Bars {
+    int left = 0, right = 0, low = 0, high = 0; // the first row is the bottom one
+    bool any() const { return left || right || low || high; }
+};
+
+Bars barsOf(const DecodedVideoFrame& f) {
+    const auto dark = [&](int x, int y) {
+        const uint8_t* p = &f.rgbData[(size_t(y) * f.width + x) * 3];
+        return p[0] < 20 && p[1] < 20 && p[2] < 20;
+    };
+    const auto side = [&](bool upright, bool fromEnd) {
+        const int length = upright ? f.height : f.width, across = upright ? f.width : f.height;
+        for (int n = 0; n < across / 4; ++n) {
+            const int at = fromEnd ? across - 1 - n : n;
+            int lit = 0;
+            for (int k = 0; k < length; ++k) lit += upright ? !dark(at, k) : !dark(k, at);
+            // two more, the last lines of a bar are half picture
+            if (lit * 50 > length) return n ? n + 2 : 0;
+        }
+        return 0; // just a dark picture
+    };
+    return {side(true, false), side(true, true), side(false, false), side(false, true)};
+}
+
+void crop(DecodedVideoFrame& f, const Bars& b) {
+    const int w = f.width - b.left - b.right, h = f.height - b.low - b.high;
+    if (w < 16 || h < 16) return;
+    std::vector<uint8_t> kept(size_t(w) * h * 3);
+    for (int y = 0; y < h; ++y) std::copy_n(&f.rgbData[(size_t(y + b.low) * f.width + b.left) * 3], size_t(w) * 3, &kept[size_t(y) * w * 3]);
+    f.rgbData = std::move(kept);
+    f.width = w;
+    f.height = h;
+}
+
+// back to the size of the picture, with the edges drawn out over the bars. maps have the top row first
+DepthMap overBars(const DepthMap& map, const Bars& b, int width, int height) {
+    const double sx = double(map.width) / width, sy = double(map.height) / height;
+    const int left = int(std::lround(b.left * sx)), right = int(std::lround(b.right * sx));
+    const int top = int(std::lround(b.high * sy)), bottom = int(std::lround(b.low * sy));
+    DepthMap out;
+    out.width = map.width + left + right;
+    out.height = map.height + top + bottom;
+    out.time = map.time;
+    out.values.resize(size_t(out.width) * out.height);
+    for (int y = 0; y < out.height; ++y) for (int x = 0; x < out.width; ++x) {
+        out.values[size_t(y) * out.width + x] = map.values[size_t(std::clamp(y - top, 0, map.height - 1)) * map.width + size_t(std::clamp(x - left, 0, map.width - 1))];
+    }
+    return out;
+}
+
+} // namespace
+
 DepthOutcome estimateDepth(const DepthJob& job, const Progress& progress) {
     DepthOutcome out;
     const auto tell = [&](double at, const QString& what) {
@@ -368,6 +422,17 @@ DepthOutcome estimateDepth(const DepthJob& job, const Progress& progress) {
     if (!job.single) store->erase(job.start, job.end);
 
     std::atomic<bool> stop{false}, full{false};
+    // black bars look like something right in front of the lens, so the network doesnt get to see them
+    Bars bars{1 << 20, 1 << 20, 1 << 20, 1 << 20};
+    for (const double part : {0.1, 0.5, 0.9}) {
+        DecodedVideoFrame look;
+        const double at = job.single ? job.start : job.start + (job.end - job.start) * part;
+        if (!decoder.decodeFrameAt(at, look) || look.rgbData.empty()) continue;
+        const Bars here = barsOf(look);
+        bars = {std::min(bars.left, here.left), std::min(bars.right, here.right), std::min(bars.low, here.low), std::min(bars.high, here.high)};
+        if (job.single) break;
+    }
+    if (bars.left > 1 << 16) bars = {};
     Belt<std::shared_ptr<DecodedVideoFrame>> frames;
     Belt<std::shared_ptr<Pictured>> results;
     // qt threads. it crashes quietly inside windows when a plain one that used qt objects ends
@@ -377,6 +442,7 @@ DepthOutcome estimateDepth(const DepthJob& job, const Progress& progress) {
             if (!decoder.decodeFrameAt(t, *frame, [&] { return stop.load(); }) || frame->rgbData.empty()) break;
             const double at = frame->timestamp;
             if (!job.single && at > job.end + frameLength * 0.25) break;
+            if (bars.any()) crop(*frame, bars);
             frames.push(std::move(frame));
             if (job.single || decoder.isStill()) break;
             const double next = std::max(at + frameLength, t + frameLength * 0.5) + std::max(0.0, job.interval - frameLength) + frameLength * 0.25;
@@ -390,7 +456,8 @@ DepthOutcome estimateDepth(const DepthJob& job, const Progress& progress) {
         std::shared_ptr<Pictured> one;
         while (results.pop(one)) {
             if (stop) continue;
-            const DepthMap map = line.next(one->raw.values, one->raw.width, one->raw.height, one->time, one->luma, one->width, one->height);
+            DepthMap map = line.next(one->raw.values, one->raw.width, one->raw.height, one->time, one->luma, one->width, one->height);
+            if (bars.any()) map = overBars(map, bars, one->width, one->height);
             if (!store->put(map)) {
                 full = true;
                 stop = true;

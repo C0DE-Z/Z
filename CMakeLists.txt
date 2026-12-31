@@ -261,6 +261,7 @@ add_library(z_spatial STATIC
     src/spatial/meshfile.cpp
     src/spatial/particles.cpp
     src/spatial/depthstore.cpp
+    src/spatial/subjects.cpp
     src/spatial/tracking.cpp
     src/spatial/solver.cpp
     src/spatial/reconstruct.cpp
